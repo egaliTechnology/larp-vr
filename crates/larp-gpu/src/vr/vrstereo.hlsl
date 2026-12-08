@@ -52,6 +52,18 @@ cbuffer PC : register(b0)
     uint tag_hi;       // 37: (pair_tag << 16) for `land` marks
     float far_z;       // 38: far plane in metres (for non-inverted depth)
     float conv_px;     // 39: convergence offset in eye_px (0 = parallel VIVR, >0 = converged dual-eye)
+    float asw_lx;      // 40: ASW left-eye camera move right (metres)
+    float asw_ly;      // 41: ASW left-eye camera move up (metres)
+    float asw_lz;      // 42: ASW left-eye camera move forward (metres)
+    uint  asw_stale;   // 43: older AER eye index (0 = left, 1 = right, 2 = none)
+    float asw_rx;      // 44: ASW right-eye camera move right (metres)
+    float asw_ry;      // 45: ASW right-eye camera move up (metres)
+    float asw_rz;      // 46: ASW right-eye camera move forward (metres)
+    float asw_qr_x;    // 47: AER right-eye relative TimeWarp quaternion x
+    float asw_qr_y;    // 48: AER right-eye relative TimeWarp quaternion y
+    float asw_qr_z;    // 49: AER right-eye relative TimeWarp quaternion z
+    float asw_qr_w;    // 50: AER right-eye relative TimeWarp quaternion w
+    float asw_pad0;    // 51
 };
 
 static const uint F_HDR            = 1u << 0;
@@ -62,11 +74,13 @@ static const uint F_HAS_UI         = 1u << 4;
 static const uint F_EDGE_GUIDE     = 1u << 5;
 static const uint F_FLAT           = 1u << 6;
 static const uint F_OUT_LINEAR     = 1u << 7;
+static const uint F_AER            = 1u << 8;
 
 Texture2D<float4> src      : register(t0);
 Texture2D<float>  dep      : register(t1);
 Texture2D<float4> ui_tex   : register(t2);
 Texture2D<float>  dmap_srv : register(t3);
+Texture2D<float4> src_r    : register(t4);
 
 RWTexture2D<float>      dmap_uav : register(u0);
 RWStructuredBuffer<uint> land    : register(u1);
@@ -171,8 +185,16 @@ float disparity_at(float2 q)
     return bd;
 }
 
+float4 frame_at_eye(int e, float2 p)
+{
+    float2 uv = p / float2((float)src_w, (float)src_h);
+    if ((flags & F_AER) != 0u && e == 1)
+        return src_r.SampleLevel(lin_clamp, uv, 0.0);
+    return src.SampleLevel(lin_clamp, uv, 0.0);
+}
+
 // 9-tap Catmull-Rom filter (same weights as VIVR vrstereo.comp).
-float4 catmull_rom(float2 q)
+float4 catmull_rom_eye(int e, float2 q)
 {
     float2 size = float2((float)src_w, (float)src_h);
     float2 p = q - 0.5;
@@ -187,6 +209,20 @@ float4 catmull_rom(float2 q)
     float2 b = (tc + w2 / w12) / size;
     float2 d = (tc + 2.0) / size;
 
+    if ((flags & F_AER) != 0u && e == 1)
+    {
+        float4 r = (src_r.SampleLevel(lin_clamp, float2(a.x, a.y), 0.0) * w0.x +
+                    src_r.SampleLevel(lin_clamp, float2(b.x, a.y), 0.0) * w12.x +
+                    src_r.SampleLevel(lin_clamp, float2(d.x, a.y), 0.0) * w3.x) * w0.y;
+        r += (src_r.SampleLevel(lin_clamp, float2(a.x, b.y), 0.0) * w0.x +
+              src_r.SampleLevel(lin_clamp, float2(b.x, b.y), 0.0) * w12.x +
+              src_r.SampleLevel(lin_clamp, float2(d.x, b.y), 0.0) * w3.x) * w12.y;
+        r += (src_r.SampleLevel(lin_clamp, float2(a.x, d.y), 0.0) * w0.x +
+              src_r.SampleLevel(lin_clamp, float2(b.x, d.y), 0.0) * w12.x +
+              src_r.SampleLevel(lin_clamp, float2(d.x, d.y), 0.0) * w3.x) * w3.y;
+        return saturate(r);
+    }
+
     float4 r = (src.SampleLevel(lin_clamp, float2(a.x, a.y), 0.0) * w0.x +
                 src.SampleLevel(lin_clamp, float2(b.x, a.y), 0.0) * w12.x +
                 src.SampleLevel(lin_clamp, float2(d.x, a.y), 0.0) * w3.x) * w0.y;
@@ -199,17 +235,17 @@ float4 catmull_rom(float2 q)
     return saturate(r);
 }
 
-float4 frame_fine(float2 q, float2 spp)
+float4 frame_fine_eye(int e, float2 q, float2 spp)
 {
     if (max(spp.x, spp.y) > 1.5)
     {
         float2 d = 0.25 * spp;
-        return 0.25 * (frame_at(q - d) + frame_at(q + float2(d.x, -d.y)) +
-                       frame_at(q + float2(-d.x, d.y)) + frame_at(q + d));
+        return 0.25 * (frame_at_eye(e, q - d) + frame_at_eye(e, q + float2(d.x, -d.y)) +
+                       frame_at_eye(e, q + float2(-d.x, d.y)) + frame_at_eye(e, q + d));
     }
     if ((flags & F_CATMULL_ROM) != 0u)
-        return catmull_rom(q);
-    return frame_at(q);
+        return catmull_rom_eye(e, q);
+    return frame_at_eye(e, q);
 }
 
 // HDR PQ (SMPTE ST 2084, BT.2020) -> SDR sRGB (BT.709), ported from VIVR.
@@ -303,6 +339,12 @@ void CS_Splat(uint3 tid : SV_DispatchThreadID)
     }
 }
 
+float3 q_rotate(float4 q, float3 v)
+{
+    float3 t = 2.0 * cross(q.xyz, v);
+    return v + q.w * t + cross(q.xyz, t);
+}
+
 // ---------------------------------------------------------------------------
 // Phase 1: Stereo warp per eye pixel into `eye_l` / `eye_r`.
 // ---------------------------------------------------------------------------
@@ -328,6 +370,10 @@ void CS_Warp(uint3 tid : SV_DispatchThreadID)
         dot(float3(rot3, rot4, rot5), ray),
         dot(float3(rot6, rot7, rot8), ray)
     );
+    if ((flags & F_AER) != 0u && e == (int)asw_stale)
+    {
+        wr = q_rotate(float4(asw_qr_x, asw_qr_y, asw_qr_z, asw_qr_w), wr);
+    }
 
     if (wr.z > -1e-4)
     {
@@ -372,7 +418,7 @@ void CS_Warp(uint3 tid : SV_DispatchThreadID)
     float hole_cut = 0.0;
     float hole_d = 0.0;
 
-    if ((flags & F_FLAT) == 0u && k > 0.0)
+    if ((flags & (F_FLAT | F_AER)) == 0u && k > 0.0)
     {
         // 1. Fixed-point backward disparity iteration (up to 4 steps).
         float pd = disparity_at(q0);
@@ -436,6 +482,34 @@ void CS_Warp(uint3 tid : SV_DispatchThreadID)
     }
 
     float2 q = q0 + (mm - ex) * dv;
+    // PureDark-style 72/90Hz translational ASW for True Stereo (AER):
+    // Extrapolate BOTH eyes forward by 3D depth-based camera velocity so walking/driving glides
+    // smoothly at full headset refresh rate even when GTA runs at 30 FPS!
+    // (Rotational 3-axis TimeWarp for both eyes is already applied above via `rot` + `asw_qr`.)
+    if ((flags & F_AER) != 0u)
+    {
+        float3 asw_d = (e == 0) ? float3(asw_lx, asw_ly, asw_lz) : float3(asw_rx, asw_ry, asw_rz);
+        if ((abs(asw_d.x) + abs(asw_d.y) + abs(asw_d.z)) > 1e-4)
+        {
+            float tx = ((q0.x / (float)src_w) - 0.5) * (2.0 * tw);
+            float ty = (0.5 - (q0.y / (float)src_h)) * (2.0 * th);
+            int2 dtc = texel_at(q0);
+            float raw_d = dep.Load(int3(dtc, 0));
+            float z;
+            if ((flags & F_DEPTH_INVERTED) != 0u)
+                z = (raw_d > 1e-6) ? (near_z / raw_d) : 10000.0;
+            else
+                z = (raw_d < 0.999999) ? (near_z * far_z / max(far_z - raw_d * (far_z - near_z), 1e-5)) : 10000.0;
+            z = clamp(z, near_z, 10000.0);
+            float z_s = max(z + asw_d.z, near_z);
+            tx = (tx * z + asw_d.x) / z_s;
+            ty = (ty * z + asw_d.y) / z_s;
+            float2 q_asw = float2((0.5 + tx / (2.0 * tw)) * (float)src_w,
+                                  (0.5 - ty / (2.0 * th)) * (float)src_h);
+            float2 d_asw = clamp(q_asw - q0, float2(-96.0, -96.0), float2(96.0, 96.0));
+            q = q0 + d_asw;
+        }
+    }
     if (q.x < 0.0 || q.x >= (float)src_w || q.y < 0.0 || q.y >= (float)src_h)
     {
         write_eye(e, op, float4(0.0, 0.0, 0.0, 1.0));
@@ -496,24 +570,27 @@ void CS_Warp(uint3 tid : SV_DispatchThreadID)
     }
     else
     {
-        c = frame_fine(q, spp);
+        c = frame_fine_eye(e, q, spp);
         if (sharp > 0.0)
         {
-            // Edge-aware FidelityFX CAS sharpening: suppress sharpening right on stereo depth
-            // discontinuities so foreground edges never get exaggerated ringing or halos.
-            float d_c = disparity_at(q);
-            float d_grad = max(
-                abs(disparity_at(q + 2.0 * dv) - d_c),
-                abs(disparity_at(q - 2.0 * dv) - d_c)
-            );
-            float edge_sharp = sharp * (1.0 - saturate((d_grad - 2.0) * 0.25));
+            // Edge-aware FidelityFX CAS sharpening (full strength in True Stereo AER / flat mode).
+            float edge_sharp = sharp;
+            if ((flags & (F_FLAT | F_AER)) == 0u)
+            {
+                float d_c = disparity_at(q);
+                float d_grad = max(
+                    abs(disparity_at(q + 2.0 * dv) - d_c),
+                    abs(disparity_at(q - 2.0 * dv) - d_c)
+                );
+                edge_sharp = sharp * (1.0 - saturate((d_grad - 2.0) * 0.25));
+            }
             if (edge_sharp > 0.01)
             {
                 float2 st = max(float2(1.0, 1.0), spp);
-                float3 nn = frame_at(q - float2(0.0, st.y)).rgb;
-                float3 so = frame_at(q + float2(0.0, st.y)).rgb;
-                float3 we = frame_at(q - float2(st.x, 0.0)).rgb;
-                float3 ea = frame_at(q + float2(st.x, 0.0)).rgb;
+                float3 nn = frame_at_eye(e, q - float2(0.0, st.y)).rgb;
+                float3 so = frame_at_eye(e, q + float2(0.0, st.y)).rgb;
+                float3 we = frame_at_eye(e, q - float2(st.x, 0.0)).rgb;
+                float3 ea = frame_at_eye(e, q + float2(st.x, 0.0)).rgb;
                 float3 mn = min(c.rgb, min(min(nn, so), min(we, ea)));
                 float3 mx = max(c.rgb, max(max(nn, so), max(we, ea)));
                 float3 amp = sqrt(saturate(min(mn, 1.0 - mx) / max(mx, 1e-5)));

@@ -325,8 +325,12 @@ fn fsr_version() -> String {
     })
 }
 
-/// What was asked for.
+/// What was asked for (auto-suppressed while VR True Stereo AER is active, since
+/// a single FG stream would interpolate between alternating Left and Right eyes).
 fn asked() -> u32 {
+    if crate::vr::active() && crate::vr::stereo_aer() {
+        return 0;
+    }
     ASKED.load(Relaxed)
 }
 
@@ -379,6 +383,11 @@ static CAMERA_SOURCE: OnceLock<fn() -> Option<Camera>> = OnceLock::new();
 /// upscaler dispatch. Without one no frame is generated.
 pub fn set_camera_source(source: fn() -> Option<Camera>) {
     let _ = CAMERA_SOURCE.set(source);
+}
+
+/// Reads the title's live `g_frame_viewports_q` camera directly (works even when DLSS/FSR is off).
+pub(crate) fn current_camera() -> Option<Camera> {
+    CAMERA_SOURCE.get().and_then(|source| source())
 }
 
 /// Asks each generator whether it is there, and keeps the answers for
@@ -1019,6 +1028,7 @@ pub(crate) fn submitted(lists: &[This]) {
                     fov_rad,
                     depth_inverted: inputs.depth_inverted,
                     game_pitch_rad,
+                    cam_mtx: inputs.camera.map(|c| c.matrix),
                 });
             }
             let mut submitted = held(&SUBMITTED);

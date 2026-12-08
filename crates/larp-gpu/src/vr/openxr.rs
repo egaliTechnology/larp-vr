@@ -74,8 +74,9 @@ const XR_TYPE_ACTION_SPACE_CREATE_INFO: i32 = 38;
 const XR_TYPE_VIEW_CONFIGURATION_VIEW: i32 = 41;
 const XR_TYPE_SPACE_LOCATION: i32 = 42;
 const XR_TYPE_EVENT_DATA_BUFFER: i32 = 16;
-const XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED: i32 = 18;
 const XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING: i32 = 17;
+const XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED: i32 = 18;
+const XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING: i32 = 25;
 const XR_TYPE_SESSION_BEGIN_INFO: i32 = 10;
 const XR_TYPE_FRAME_WAIT_INFO: i32 = 33;
 const XR_TYPE_FRAME_STATE: i32 = 44;
@@ -1217,6 +1218,10 @@ impl OpenXrSession {
                         }
                         _ => {}
                     }
+                }
+                XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING => {
+                    super::vr_log("vr: OpenXR recenter detected (REFERENCE_SPACE_CHANGE_PENDING)");
+                    super::recenter();
                 }
                 XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING => {
                     self.exit_requested = true;

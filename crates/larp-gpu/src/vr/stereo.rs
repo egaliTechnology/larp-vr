@@ -10,8 +10,8 @@ use crate::host::transition;
 
 const SOURCE: &str = include_str!("vrstereo.hlsl");
 
-const CONSTANTS: u32 = 40;
-const SRVS: u32 = 4;
+const CONSTANTS: u32 = 52;
+const SRVS: u32 = 5;
 const UAVS: u32 = 4;
 const TABLE: u32 = SRVS + UAVS;
 const TABLES: u32 = 32;
@@ -25,6 +25,7 @@ pub(crate) const F_HAS_UI: u32 = 1 << 4;
 pub(crate) const F_EDGE_GUIDE: u32 = 1 << 5;
 pub(crate) const F_FLAT: u32 = 1 << 6;
 pub(crate) const F_OUT_LINEAR: u32 = 1 << 7;
+pub(crate) const F_AER: u32 = 1 << 8;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -61,6 +62,15 @@ pub(crate) struct StereoConstants {
     pub tag_hi: u32,
     pub far_z: f32,
     pub conv_px: f32,
+    /// PureDark-style 72/90Hz extrapolative ASW translation (metres, camera-local +X right, +Y up, +Z forward)
+    /// for Left eye (`asw_l`) and Right eye (`asw_r`).
+    pub asw_l: [f32; 3],
+    pub asw_stale_eye: u32,
+    pub asw_r: [f32; 3],
+    /// Relative quaternion `q_conj(q_r_no_roll) * q_l_no_roll` (`[x, y, z, w]`) so Right eye in AER
+    /// also performs exact 3-axis 72/90Hz in-shader TimeWarp directly to `head_q`.
+    pub asw_qr: [f32; 4],
+    pub asw_pad: f32,
 }
 const _: () = assert!(size_of::<StereoConstants>() == CONSTANTS as usize * 4);
 
@@ -354,6 +364,7 @@ impl StereoResources {
         device: &ID3D12Device,
         list: &ID3D12GraphicsCommandList,
         src_color: &ID3D12Resource,
+        src_color_r: Option<&ID3D12Resource>,
         depth: Option<&ID3D12Resource>,
         ui_plane: Option<&ID3D12Resource>,
         xr_eyes: [&ID3D12Resource; 2],
@@ -418,12 +429,24 @@ impl StereoResources {
         };
         unsafe { device.CreateShaderResourceView(&self.dmap, Some(&dmap_srv_desc), slot(3)) };
 
+        let src_r_res = src_color_r.unwrap_or(src_color);
+        let src_r_desc = unsafe { src_r_res.GetDesc() };
+        let src_r_srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: color_srv_format(src_r_desc.Format),
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
+            },
+        };
+        unsafe { device.CreateShaderResourceView(src_r_res, Some(&src_r_srv), slot(4)) };
+
         let dmap_uav_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
             Format: DXGI_FORMAT_R32_FLOAT,
             ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
             Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV::default() },
         };
-        unsafe { device.CreateUnorderedAccessView(&self.dmap, None, Some(&dmap_uav_desc), slot(4)) };
+        unsafe { device.CreateUnorderedAccessView(&self.dmap, None, Some(&dmap_uav_desc), slot(5)) };
 
         let land_uav_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
             Format: DXGI_FORMAT_UNKNOWN,
@@ -437,7 +460,7 @@ impl StereoResources {
                 },
             },
         };
-        unsafe { device.CreateUnorderedAccessView(&self.land, None, Some(&land_uav_desc), slot(5)) };
+        unsafe { device.CreateUnorderedAccessView(&self.land, None, Some(&land_uav_desc), slot(6)) };
 
         let target_eyes: [&ID3D12Resource; 2] = match &self.staging_eyes {
             Some([l, r]) => [l, r],
@@ -455,7 +478,7 @@ impl StereoResources {
                 ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
                 Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV::default() },
             };
-            unsafe { device.CreateUnorderedAccessView(*eye_res, None, Some(&eye_uav_desc), slot(6 + i as u32)) };
+            unsafe { device.CreateUnorderedAccessView(*eye_res, None, Some(&eye_uav_desc), slot(7 + i as u32)) };
         }
 
         // If writing directly into OpenXR swapchains, transition RENDER_TARGET -> UNORDERED_ACCESS.
@@ -493,8 +516,8 @@ impl StereoResources {
                 list.ResourceBarrier(&[b]);
             }
 
-            // Phase 0: Splat depth into `dmap` + `land` (skip in flat mode).
-            if (constants.flags & F_FLAT) == 0 && constants.k > 0.0 && depth.is_some() {
+            // Phase 0: Splat depth into `dmap` + `land` (skip in flat / True Stereo AER mode).
+            if (constants.flags & (F_FLAT | F_AER)) == 0 && constants.k > 0.0 && depth.is_some() {
                 list.SetPipelineState(&sh.pso_splat);
                 list.Dispatch(constants.rw.div_ceil(8), constants.rh.div_ceil(8), 1);
                 list.ResourceBarrier(&[

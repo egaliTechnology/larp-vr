@@ -20,10 +20,16 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 const PROPAGATE_CAM_FRAME_RVA: usize = 0x04A2_47E0;
 /// `41 56 56 57 53 48 83 EC 48` = `push r14; push rsi; push rdi; push rbx; sub rsp, 48h` (9 bytes, zero RIP-rel).
 const PROPAGATE_CAM_FRAME_PROLOGUE: [u8; 9] = [0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x48];
+/// RVA of GTA VI's global published `camFrame` (`0x14A02CF40`, read by hair/cloth/groom & camera-to-viewport).
+const GLOBAL_CAM_FRAME_RVA: usize = 0x0A02_CF40;
 
+static BASE: AtomicUsize = AtomicUsize::new(0);
 static ORIG: AtomicUsize = AtomicUsize::new(0);
 static LOGGED_FIRST_6DOF: AtomicBool = AtomicBool::new(false);
+static LOGGED_FIRST_AER: AtomicBool = AtomicBool::new(false);
 static AIM_ANCHOR_BASIS: Mutex<Option<[[f32; 4]; 3]>> = Mutex::new(None);
+/// Last `(written_pos, applied_delta)` written to `GLOBAL_CAM_FRAME_RVA` so we never accumulate drift.
+static LAST_GLOBAL_SHIFT: Mutex<Option<([f32; 3], [f32; 3])>> = Mutex::new(None);
 
 type PropagateCamFrameFn = unsafe extern "C" fn(*mut [[f32; 4]; 4], *mut u8, *mut u8);
 
@@ -48,10 +54,17 @@ unsafe extern "C" fn propagate_cam_frame_hook(
     if !frame.is_null() && larp_gpu::vr::head_tracking_live() {
         let f = unsafe { &mut *frame };
 
+        // 0. Disable GTA VI's near-field camera Depth of Field (`[camFrame + 0xA0]`) in VR
+        //    so objects within 1-2 feet of your face stay sharp instead of bokeh-blurred.
+        let dof_ptr = unsafe { (frame as *mut u8).add(0xA0).cast::<f32>() };
+        unsafe { dof_ptr.write_unaligned(0.0) };
+
         // 1. Closed-loop decoupled head-vs-gun-aim view lock:
-        //    While aiming/firing with motion controls, latch the camera basis at trigger press and
-        //    drive the drawn camera ONLY from the user's real head `(dyaw, dpitch)` delta so right-hand
-        //    gun aiming never moves the head camera!
+        //    While aiming/firing with motion controls (`view_decouple_state`), latch the entry basis
+        //    and drive the drawn camera ONLY from head `(dyaw, dpitch)` so gun aim never moves the head.
+        //    (During normal play, `mousehook` drives GTA's camera natively so motion vectors, TAA,
+        //    RTGI, and DLSS-FG stay 100% consistent!)
+        let hd = larp_gpu::vr::head_drive_state();
         if let Some((dyaw, dpitch)) = larp_gpu::vr::view_decouple_state() {
             let anchor = {
                 let mut g = AIM_ANCHOR_BASIS.lock().unwrap_or_else(|e| e.into_inner());
@@ -86,6 +99,7 @@ unsafe extern "C" fn propagate_cam_frame_hook(
 
         // 2. True in-engine 6DoF head position offset along drawn camera basis:
         //    camFrame rows: [0]=right (+X), [1]=forward (-Z), [2]=up (+Y), [3]=position.
+        let mut total_delta = [0.0f32; 3];
         if larp_gpu::vr::six_dof() {
             let [dx, dy, dz] = larp_gpu::vr::six_dof_offset();
             if dx != 0.0 || dy != 0.0 || dz != 0.0 {
@@ -93,7 +107,9 @@ unsafe extern "C" fn propagate_cam_frame_hook(
                 let fwd = f[1];
                 let up = f[2];
                 for i in 0..3 {
-                    f[3][i] += right[i] * dx + up[i] * dy - fwd[i] * dz;
+                    let d = right[i] * dx + up[i] * dy - fwd[i] * dz;
+                    f[3][i] += d;
+                    total_delta[i] += d;
                 }
                 if !LOGGED_FIRST_6DOF.swap(true, Ordering::Relaxed) {
                     larp_gpu::vr::log_msg(&format!(
@@ -102,6 +118,58 @@ unsafe extern "C" fn propagate_cam_frame_hook(
                     ));
                 }
             }
+        }
+
+        // 3. True Geometric Stereo (AER — Alternate-Eye Rendering) + bit-exact pose tag:
+        //    Only touch `camFrame.near` (`[frame + 0x54]`) when AER is active so Depth 3D remains
+        //    100% untouched!
+        if let Some((eye, eye_shift_m)) = larp_gpu::vr::aer_next_eye_shift() {
+            let pose_tag = larp_gpu::vr::stamp_cam_render_pose_q(hd.head_q);
+            let eye_bit = eye & 1u32;
+            let right = f[0];
+            for i in 0..3 {
+                let d = right[i] * eye_shift_m;
+                f[3][i] += d;
+                total_delta[i] += d;
+            }
+            let near_ptr = unsafe { (frame as *mut u8).add(0x54).cast::<f32>() };
+            let near_val = unsafe { near_ptr.read_unaligned() };
+            if near_val.is_finite() && near_val > 0.0 {
+                let tagged = f32::from_bits((near_val.to_bits() & !0x1Fu32) | ((pose_tag & 0xFu32) << 1) | eye_bit);
+                unsafe { near_ptr.write_unaligned(tagged) };
+            }
+            if !LOGGED_FIRST_AER.swap(true, Ordering::Relaxed) {
+                larp_gpu::vr::log_msg(&format!(
+                    "vr: True Stereo (AER) active in PropagateFromCamFrame (eye={eye}, shift={:.1} mm, near={near_val:.4})",
+                    eye_shift_m * 1000.0
+                ));
+            }
+        }
+
+        // 4. Keep GTA VI's global published `camFrame` (`0x14A02CF40`) position in sync with our
+        //    6DoF + AER eye offset so NPC & player hair/groom (which read the published frame)
+        //    render at the exact same eye position as the world (fixes VIVR's hair-offset bug!).
+        let base = BASE.load(Ordering::Relaxed);
+        if base != 0 && (total_delta[0] != 0.0 || total_delta[1] != 0.0 || total_delta[2] != 0.0) {
+            let gpos_ptr = (base + GLOBAL_CAM_FRAME_RVA + 0x30) as *mut [f32; 3];
+            let mut gpos = unsafe { gpos_ptr.read_unaligned() };
+            let mut last = LAST_GLOBAL_SHIFT.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((prev_written, prev_delta)) = *last {
+                // If GTA did not overwrite the published frame since last call, remove our previous delta first.
+                let err = (gpos[0] - prev_written[0]).abs()
+                    + (gpos[1] - prev_written[1]).abs()
+                    + (gpos[2] - prev_written[2]).abs();
+                if err < 1e-3 {
+                    for i in 0..3 {
+                        gpos[i] -= prev_delta[i];
+                    }
+                }
+            }
+            for i in 0..3 {
+                gpos[i] += total_delta[i];
+            }
+            unsafe { gpos_ptr.write_unaligned(gpos) };
+            *last = Some((gpos, total_delta));
         }
     }
 
@@ -116,6 +184,7 @@ pub unsafe fn install(base: usize) {
     if !larp_gpu::vr::active() {
         return;
     }
+    BASE.store(base, Ordering::Relaxed);
     let target = base + PROPAGATE_CAM_FRAME_RVA;
     match unsafe {
         larp_loader::detour(

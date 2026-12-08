@@ -442,6 +442,9 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 };
             }
             crate::cardzones::own(list, card_name(runtime.library));
+            if crate::vr::active() && crate::vr::stereo_aer() {
+                d.reset = 1;
+            }
             let sharpness = crate::sharpen::strength();
             d.sharpen = u8::from(sharpness > 0.0);
             d.sharpness = sharpness;

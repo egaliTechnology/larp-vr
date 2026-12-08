@@ -1028,6 +1028,7 @@ impl State {
         let typed = if mapped { fallback(&keys) } else { PadState::default() };
         let capture = mapped && mouse::mouse_captured();
         let fallback = (!any_pad).then(PadState::default);
+        let mut any_right_stick = false;
         for (slot, pad) in pads.into_iter().chain([fallback]).enumerate() {
             // The keyboard also presses every connected pad: hosts list
             // pads that press nothing (a keyboard's analog-joystick
@@ -1036,7 +1037,15 @@ impl State {
             // start screen) never heard the keyboard.
             let keys = self.taps[slot].poll(typed, capture && pad.is_some(), now);
             let pad = pad.map(|p| with_keys(p, &keys));
+            if let Some(ref p) = pad {
+                if p.right_x.abs() > 0.08 || p.right_y.abs() > 0.08 {
+                    any_right_stick = true;
+                }
+            }
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
+        }
+        if larp_gpu::vr::active() {
+            larp_gpu::vr::set_gamepad_right_stick_active(any_right_stick);
         }
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events

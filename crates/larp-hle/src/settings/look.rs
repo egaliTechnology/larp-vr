@@ -67,6 +67,7 @@ pub(super) enum Item {
 pub(super) enum VrOpt {
     FirstPerson,
     StereoMode,
+    SwapAerEyes,
     FovScale,
     HeadTracking,
     SixDof,
@@ -111,7 +112,8 @@ fn vr_values(opt: VrOpt) -> Option<(usize, usize)> {
     use larp_gpu::vr;
     match opt {
         VrOpt::FirstPerson => Some((2, usize::from(crate::firstperson::on()))),
-        VrOpt::StereoMode => Some((2, usize::from(vr::stereo_converged()))),
+        VrOpt::StereoMode => Some((3, vr::stereo_mode() as usize)),
+        VrOpt::SwapAerEyes => Some((2, usize::from(vr::aer_swap_eyes()))),
         VrOpt::FovScale => Some((VR_FOV_STEPS.len(), nearest_f32(VR_FOV_STEPS, vr::fov_scale()))),
         VrOpt::HeadTracking => Some((5, vr::display_mode() as usize)),
         VrOpt::SixDof => Some((2, usize::from(vr::six_dof()))),
@@ -134,7 +136,8 @@ fn vr_set(opt: VrOpt, to: usize) {
     use larp_gpu::vr;
     match opt {
         VrOpt::FirstPerson => crate::firstperson::set(to != 0),
-        VrOpt::StereoMode => vr::set_stereo_converged(to != 0),
+        VrOpt::StereoMode => vr::set_stereo_mode(to as u32),
+        VrOpt::SwapAerEyes => vr::set_aer_swap_eyes(to != 0),
         VrOpt::FovScale => vr::set_fov_scale(VR_FOV_STEPS[to.min(VR_FOV_STEPS.len() - 1)]),
         VrOpt::HeadTracking => vr::set_display_mode(to as u32),
         VrOpt::SixDof => vr::set_six_dof(to != 0),
@@ -157,7 +160,8 @@ fn vr_default_idx(opt: VrOpt) -> usize {
     match opt {
         VrOpt::FirstPerson => 1,
         VrOpt::StereoMode => 0,
-        VrOpt::FovScale => nearest_f32(VR_FOV_STEPS, 1.20),
+        VrOpt::SwapAerEyes => 0,
+        VrOpt::FovScale => nearest_f32(VR_FOV_STEPS, 1.00),
         VrOpt::HeadTracking => 0,
         VrOpt::SixDof => 1,
         VrOpt::MotionControls => 1,
@@ -178,7 +182,12 @@ fn vr_default_idx(opt: VrOpt) -> usize {
 fn vr_choice_labels(opt: VrOpt) -> Vec<String> {
     match opt {
         VrOpt::FirstPerson => vec!["Third Person".into(), "First Person".into()],
-        VrOpt::StereoMode => vec!["Parallel (VIVR)".into(), "Converged Dual-Eye".into()],
+        VrOpt::StereoMode => vec![
+            "Parallel (Depth 3D)".into(),
+            "Converged (Depth 3D)".into(),
+            "True Stereo (AER)".into(),
+        ],
+        VrOpt::SwapAerEyes => vec!["Normal".into(), "Swapped".into()],
         VrOpt::FovScale => VR_FOV_STEPS
             .iter()
             .map(|&v| {
@@ -228,7 +237,11 @@ fn vr_label_and_about(opt: VrOpt) -> (&'static str, &'static str) {
         ),
         VrOpt::StereoMode => (
             "Stereo Projection",
-            "Parallel (VIVR): infinity at zero parallax. Converged Dual-Eye: converges at 3m so near objects pop out toward you.",
+            "Parallel/Converged: fast Depth 3D (requires DLSS/FSR enabled; works with DLSS-FG). True Stereo (AER): real alternating Left/Right 3D cameras (zero depth halos, true reflections/glass; auto-disables DLSS-FG).",
+        ),
+        VrOpt::SwapAerEyes => (
+            "Swap AER Eyes",
+            "Flips Left/Right eye assignment in True Stereo (AER) if near/far depth ever looks inverted.",
         ),
         VrOpt::FovScale => (
             "VR FOV Scale (Zoom)",
@@ -477,6 +490,7 @@ fn tabs(s: &State) -> Vec<Tab> {
                     Section {
                         title: "STEREO & DEPTH",
                         items: vec![
+                            Item::Vr(VrOpt::SwapAerEyes),
                             Item::Vr(VrOpt::Ipd),
                             Item::Vr(VrOpt::WorldScale),
                             Item::Vr(VrOpt::DisparityCap),

@@ -1729,7 +1729,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     );
                 }
             }
-            let reset = feature.history.needs_reset(dispatch, reset);
+            // AER ghosting fix: reset DLSS temporal history on alternating eye frames while
+            // keeping real motion vectors & jitter (zeroing MV.Scale causes DLAA to freeze old ghosts!).
+            let aer_reset = crate::vr::active() && crate::vr::stereo_aer();
+            let reset = feature.history.needs_reset(dispatch, reset || aer_reset);
             map.set_resource(c"Color", color);
             map.set_resource(c"Output", out);
             map.set_resource(c"Depth", depth);
