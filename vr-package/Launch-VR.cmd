@@ -26,8 +26,16 @@ if "%GAME_DIR%"=="" (
         set /p "GAME_DIR=Path to folder containing game_scarlett_master.exe: "
     )
 )
-:: Strip surrounding quotes if pasted
+:: Strip surrounding quotes and trailing backslash if pasted
 set "GAME_DIR=%GAME_DIR:"=%"
+if "%GAME_DIR:~-1%"=="\" set "GAME_DIR=%GAME_DIR:~0,-1%"
+
+:: If user dropped the outer GTA folder containing a "Game" subfolder, descend automatically
+if not exist "%GAME_DIR%\game_scarlett_master.exe" (
+    if exist "%GAME_DIR%\Game\game_scarlett_master.exe" (
+        set "GAME_DIR=%GAME_DIR%\Game"
+    )
+)
 
 if not exist "%GAME_DIR%\game_scarlett_master.exe" (
     echo ERROR: Could not find game_scarlett_master.exe in "%GAME_DIR%".
@@ -80,8 +88,10 @@ echo  FirstPers : F7
 echo ============================================================
 echo.
 
+if not defined RUST_LOG set "RUST_LOG=warn,larp_gpu::vr=info"
+
 pushd "%LARP_DIR%"
-"%LARP_EXE%" "%GAME_DIR%"
+"%LARP_EXE%" run "%GAME_DIR%\game_scarlett_master.exe" --console %LARP_CONSOLE% --execute
 set "RC=%ERRORLEVEL%"
 popd
 if not "%RC%"=="0" (
