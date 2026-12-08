@@ -1,0 +1,561 @@
+// vrstereo.hlsl - D3D12 HLSL port of VIVR's depth-based stereo warp (vrstereo.comp).
+//
+// Builds left and right OpenXR eye images from a single rendered game frame + its
+// reversed-Z depth buffer:
+//   Phase 0 (CS_Splat): computes per-depth-texel disparity into `dmap` and splats
+//                       foreground occlusion marks (`InterlockedMax`) into `land`.
+//   Phase 1 (CS_Warp) : per eye pixel, traces the OpenXR head-frame ray through
+//                       head-to-window rotation `rot` onto the game's true-size
+//                       window, runs VIVR's 4-step fixed-point backward disparity
+//                       warp + 6-step bisection edge finder + `land` occlusion
+//                       check, fills disocclusion holes (mirror or 4x4 blur),
+//                       samples via Catmull-Rom + FidelityFX CAS sharpening,
+//                       applies HDR PQ->SDR / gamma / edge fade / UI composite,
+//                       and writes directly to `eye_l` / `eye_r`.
+//   Phase 2 (CS_Clear): clears `land` on 16-bit tag wrap or initialization.
+
+cbuffer PC : register(b0)
+{
+    uint src_w;        // 0: source color width
+    uint src_h;        // 1: source color height
+    uint rw;           // 2: active depth render width
+    uint rh;           // 3: active depth render height
+    uint eye_w;        // 4: per-eye output width
+    uint eye_h;        // 5: per-eye output height
+    float sx;          // 6: src_w / rw
+    float sy;          // 7: src_h / rh
+    float near_z;      // 8: near plane in metres
+    float k;           // 9: eye_px * metres (disparity = k / z)
+    float cap;         // 10: max disparity in eye_px
+    float tw;          // 11: window half-width tangent
+    float th;          // 12: window half-height tangent
+    float out_l;       // 13: left eye temple tangent (positive)
+    float in_l;        // 14: left eye nose tangent (positive)
+    float top_l;       // 15: left eye up tangent (positive)
+    float bot_l;       // 16: left eye down tangent (positive)
+    float in_r;        // 17: right eye nose tangent (positive)
+    float out_r;       // 18: right eye temple tangent (positive)
+    float top_r;       // 19: right eye up tangent (positive)
+    float bot_r;       // 20: right eye down tangent (positive)
+    float rot0, rot1, rot2; // 21..23: head-to-window 3x3 row 0
+    float rot3, rot4, rot5; // 24..26: head-to-window 3x3 row 1
+    float rot6, rot7, rot8; // 27..29: head-to-window 3x3 row 2
+    float sharp;       // 30: CAS sharpening 0..1
+    float white_nits;  // 31: HDR white point in nits
+    float gamma_lift;  // 32: dark-scene gamma lift (1.0 = off)
+    float edge_fade;   // 33: window edge fade in radians
+    float roll_rad;    // 34: head roll for baseline tilt (radians)
+    float hud_pull;    // 35: HUD pull-in factor (0 = off, ~0.85 default)
+    uint flags;        // 36: bit 0 HDR PQ, bit 1 hole mirror, bit 2 Catmull-Rom,
+                       //     bit 3 depth_inverted (reversed-Z), bit 4 has_ui_plane,
+                       //     bit 5 edge-guided depth, bit 6 flat (no depth)
+    uint tag_hi;       // 37: (pair_tag << 16) for `land` marks
+    float far_z;       // 38: far plane in metres (for non-inverted depth)
+    float conv_px;     // 39: convergence offset in eye_px (0 = parallel VIVR, >0 = converged dual-eye)
+};
+
+static const uint F_HDR            = 1u << 0;
+static const uint F_HOLE_MIRROR    = 1u << 1;
+static const uint F_CATMULL_ROM    = 1u << 2;
+static const uint F_DEPTH_INVERTED = 1u << 3;
+static const uint F_HAS_UI         = 1u << 4;
+static const uint F_EDGE_GUIDE     = 1u << 5;
+static const uint F_FLAT           = 1u << 6;
+static const uint F_OUT_LINEAR     = 1u << 7;
+
+Texture2D<float4> src      : register(t0);
+Texture2D<float>  dep      : register(t1);
+Texture2D<float4> ui_tex   : register(t2);
+Texture2D<float>  dmap_srv : register(t3);
+
+RWTexture2D<float>      dmap_uav : register(u0);
+RWStructuredBuffer<uint> land    : register(u1);
+RWTexture2D<float4>     eye_l    : register(u2);
+RWTexture2D<float4>     eye_r    : register(u3);
+
+SamplerState lin_clamp : register(s0);
+
+uint land_index(int e, int col, int row)
+{
+    return (uint)row * (2u * eye_w) + (uint)e * eye_w + (uint)col;
+}
+
+float2 baseline_vec()
+{
+    return float2(cos(roll_rad), -sin(roll_rad));
+}
+
+int2 texel_at(float2 q)
+{
+    return clamp(int2(q / float2(sx, sy)), int2(0, 0), int2((int)rw - 1, (int)rh - 1));
+}
+
+// Reversed-Z (GTA6 default): z = near / d, so k / z = k * d / near.
+// Standard-Z fallback: linearize from [0, 1] using near_z, far_z.
+float texel_disparity(int2 r)
+{
+    if ((flags & F_FLAT) != 0u || k <= 0.0)
+        return 0.0;
+    float d = dep.Load(int3(r, 0)).x;
+    if ((flags & F_DEPTH_INVERTED) != 0u)
+    {
+        if (d <= 1e-7)
+            return 0.0;
+        return min(k * d / max(near_z, 1e-4), cap);
+    }
+    else
+    {
+        if (d >= 0.999999)
+            return 0.0;
+        float denom = max(far_z - d * (far_z - near_z), 1e-4);
+        float z = (near_z * far_z) / denom;
+        return min(k / max(z, near_z), cap);
+    }
+}
+
+float4 frame_at(float2 q)
+{
+    float2 uv = q / float2((float)src_w, (float)src_h);
+    return src.SampleLevel(lin_clamp, uv, 0.0);
+}
+
+float4 fetch_src(int2 p)
+{
+    int2 q = clamp(p, int2(0, 0), int2((int)src_w - 1, (int)src_h - 1));
+    return src.Load(int3(q, 0));
+}
+
+// VIVR's edge-guided disparity lookup from phase 0's dmap.
+float disparity_at(float2 q)
+{
+    if ((flags & F_FLAT) != 0u || k <= 0.0)
+        return 0.0;
+    if ((flags & F_EDGE_GUIDE) == 0u)
+        return dmap_srv.Load(int3(texel_at(q), 0)).x;
+
+    float2 s = float2(sx, sy);
+    float2 g = q / s - 0.5;
+    int2 i = int2(floor(g));
+    int2 last = int2((int)rw - 1, (int)rh - 1);
+    int2 t0 = clamp(i, int2(0, 0), last);
+    int2 t1 = clamp(i + int2(1, 0), int2(0, 0), last);
+    int2 t2 = clamp(i + int2(0, 1), int2(0, 0), last);
+    int2 t3 = clamp(i + int2(1, 1), int2(0, 0), last);
+
+    float d0 = dmap_srv.Load(int3(t0, 0)).x;
+    float d1 = dmap_srv.Load(int3(t1, 0)).x;
+    float d2 = dmap_srv.Load(int3(t2, 0)).x;
+    float d3 = dmap_srv.Load(int3(t3, 0)).x;
+    float dmax = max(max(d0, d1), max(d2, d3));
+    float dmin = min(min(d0, d1), min(d2, d3));
+    float2 f = g - float2(i);
+    if (dmax - dmin <= 0.5)
+        return lerp(lerp(d0, d1, f.x), lerp(d2, d3, f.x), f.y);
+
+    float3 c  = fetch_src(int2(q)).rgb;
+    float3 e0 = fetch_src(int2((float2(t0) + 0.5) * s)).rgb - c;
+    float3 e1 = fetch_src(int2((float2(t1) + 0.5) * s)).rgb - c;
+    float3 e2 = fetch_src(int2((float2(t2) + 0.5) * s)).rgb - c;
+    float3 e3 = fetch_src(int2((float2(t3) + 0.5) * s)).rgb - c;
+    float2 o0 = float2(t0) - g, o1 = float2(t1) - g, o2 = float2(t2) - g, o3 = float2(t3) - g;
+
+    float s0 = dot(e0, e0) + 0.02 * dot(o0, o0);
+    float s1 = dot(e1, e1) + 0.02 * dot(o1, o1);
+    float s2 = dot(e2, e2) + 0.02 * dot(o2, o2);
+    float s3 = dot(e3, e3) + 0.02 * dot(o3, o3);
+
+    float best = s0, bd = d0;
+    if (s1 < best) { best = s1; bd = d1; }
+    if (s2 < best) { best = s2; bd = d2; }
+    if (s3 < best) { bd = d3; }
+    return bd;
+}
+
+// 9-tap Catmull-Rom filter (same weights as VIVR vrstereo.comp).
+float4 catmull_rom(float2 q)
+{
+    float2 size = float2((float)src_w, (float)src_h);
+    float2 p = q - 0.5;
+    float2 tc = floor(p) + 0.5;
+    float2 f = p - floor(p);
+    float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    float2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    float2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    float2 w3 = f * f * (-0.5 + 0.5 * f);
+    float2 w12 = w1 + w2;
+    float2 a = (tc - 1.0) / size;
+    float2 b = (tc + w2 / w12) / size;
+    float2 d = (tc + 2.0) / size;
+
+    float4 r = (src.SampleLevel(lin_clamp, float2(a.x, a.y), 0.0) * w0.x +
+                src.SampleLevel(lin_clamp, float2(b.x, a.y), 0.0) * w12.x +
+                src.SampleLevel(lin_clamp, float2(d.x, a.y), 0.0) * w3.x) * w0.y;
+    r += (src.SampleLevel(lin_clamp, float2(a.x, b.y), 0.0) * w0.x +
+          src.SampleLevel(lin_clamp, float2(b.x, b.y), 0.0) * w12.x +
+          src.SampleLevel(lin_clamp, float2(d.x, b.y), 0.0) * w3.x) * w12.y;
+    r += (src.SampleLevel(lin_clamp, float2(a.x, d.y), 0.0) * w0.x +
+          src.SampleLevel(lin_clamp, float2(b.x, d.y), 0.0) * w12.x +
+          src.SampleLevel(lin_clamp, float2(d.x, d.y), 0.0) * w3.x) * w3.y;
+    return saturate(r);
+}
+
+float4 frame_fine(float2 q, float2 spp)
+{
+    if (max(spp.x, spp.y) > 1.5)
+    {
+        float2 d = 0.25 * spp;
+        return 0.25 * (frame_at(q - d) + frame_at(q + float2(d.x, -d.y)) +
+                       frame_at(q + float2(-d.x, d.y)) + frame_at(q + d));
+    }
+    if ((flags & F_CATMULL_ROM) != 0u)
+        return catmull_rom(q);
+    return frame_at(q);
+}
+
+// HDR PQ (SMPTE ST 2084, BT.2020) -> SDR sRGB (BT.709), ported from VIVR.
+float3 hdr_to_sdr(float3 e)
+{
+    const float m1 = 0.1593017578125;
+    const float m2 = 78.84375;
+    const float c1 = 0.8359375;
+    const float c2 = 18.8515625;
+    const float c3 = 18.6875;
+    float3 p = pow(saturate(e), 1.0 / m2);
+    float3 l = (10000.0 / max(white_nits, 80.0)) * pow(max(p - c1, 0.0) / max(c2 - c3 * p, 1e-6), 1.0 / m1);
+    float3x3 bt2020_to_709 = float3x3(
+         1.6605, -0.5876, -0.0728,
+        -0.1246,  1.1329, -0.0083,
+        -0.0182, -0.1006,  1.1187
+    );
+    l = max(mul(bt2020_to_709, l), 0.0);
+    float m = max(l.r, max(l.g, l.b));
+    if (m > 0.75)
+        l *= (0.75 + 0.25 * (m - 0.75) / (0.25 + (m - 0.75))) / m;
+    float3 lo = 12.92 * l;
+    float3 hi = 1.055 * pow(max(l, 1e-6), 1.0 / 2.4) - 0.055;
+    return lerp(lo, hi, step(0.0031308, l));
+}
+
+void write_eye(int e, uint2 p, float4 c)
+{
+    if (e == 0)
+        eye_l[p] = c;
+    else
+        eye_r[p] = c;
+}
+
+// ---------------------------------------------------------------------------
+// Phase 0: Splat depth texels into per-eye `land` occlusion buffer + `dmap`.
+// ---------------------------------------------------------------------------
+[numthreads(8, 8, 1)]
+void CS_Splat(uint3 tid : SV_DispatchThreadID)
+{
+    if (tid.x >= rw || tid.y >= rh)
+        return;
+
+    int2 r = int2(tid.xy);
+    float dc = texel_disparity(r);
+    // SuperDepth3D-style foreground silhouette dilation (3x3 neighborhood):
+    // When a strong depth jump (> 2.5 px) borders this texel, expand the foreground
+    // disparity ~1 render texel outward so anti-aliased / DLSS-upscaled foreground
+    // color fringes move WITH the foreground object instead of leaving ghost halos!
+    float d_max = dc;
+    d_max = max(d_max, texel_disparity(r + int2(-1,  0)));
+    d_max = max(d_max, texel_disparity(r + int2( 1,  0)));
+    d_max = max(d_max, texel_disparity(r + int2( 0, -1)));
+    d_max = max(d_max, texel_disparity(r + int2( 0,  1)));
+    d_max = max(d_max, texel_disparity(r + int2(-1, -1)));
+    d_max = max(d_max, texel_disparity(r + int2( 1, -1)));
+    d_max = max(d_max, texel_disparity(r + int2(-1,  1)));
+    d_max = max(d_max, texel_disparity(r + int2( 1,  1)));
+    float d = (d_max - dc > 2.5) ? lerp(dc, d_max, saturate((d_max - dc - 2.0) * 0.5)) : dc;
+    dmap_uav[tid.xy] = d;
+    if (d < 1.0)
+        return;
+
+    uint bits = tag_hi | min((uint)(d * 128.0), 0xffffu);
+    float2 f0 = float2(r) * float2(sx, sy);
+    float2 f1 = f0 + float2(sx, sy);
+    float e2s = (float)src_w / (float)eye_w;
+    float2 s2c = float2((float)eye_w / (float)src_w, (float)eye_h / (float)src_h);
+    float2 bl = baseline_vec() * e2s;
+
+    [unroll]
+    for (int e = 0; e < 2; ++e)
+    {
+        float2 sh = (e == 0 ? 0.5 : -0.5) * (d - conv_px) * bl;
+        if (texel_disparity(texel_at((f0 + f1) * 0.5 + sh)) >= d - 0.5)
+            continue;
+        float2 a = (f0 + sh) * s2c;
+        float2 b = (f1 + sh) * s2c - 0.001;
+        int c0 = max((int)floor(a.x), 0);
+        int c1 = min((int)floor(b.x), (int)eye_w - 1);
+        int r0 = max((int)floor(a.y), 0);
+        int r1 = min((int)floor(b.y), (int)eye_h - 1);
+        for (int row = r0; row <= r1; ++row)
+        {
+            for (int col = c0; col <= c1; ++col)
+            {
+                uint prev;
+                InterlockedMax(land[land_index(e, col, row)], bits, prev);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Phase 1: Stereo warp per eye pixel into `eye_l` / `eye_r`.
+// ---------------------------------------------------------------------------
+[numthreads(8, 8, 1)]
+void CS_Warp(uint3 tid : SV_DispatchThreadID)
+{
+    if (tid.x >= 2u * eye_w || tid.y >= eye_h)
+        return;
+
+    int e = tid.x < eye_w ? 0 : 1;
+    uint ox = tid.x - (uint)e * eye_w;
+    uint2 op = uint2(ox, tid.y);
+
+    float left_t  = (e == 0) ? out_l : in_r;
+    float right_t = (e == 0) ? in_l  : out_r;
+    float top_t   = (e == 0) ? top_l : top_r;
+    float bot_t   = (e == 0) ? bot_l : bot_r;
+
+    float2 wu = float2(((float)ox + 0.5) / (float)eye_w, ((float)tid.y + 0.5) / (float)eye_h);
+    float3 ray = float3(-left_t + wu.x * (left_t + right_t), top_t - wu.y * (top_t + bot_t), -1.0);
+    float3 wr = float3(
+        dot(float3(rot0, rot1, rot2), ray),
+        dot(float3(rot3, rot4, rot5), ray),
+        dot(float3(rot6, rot7, rot8), ray)
+    );
+
+    if (wr.z > -1e-4)
+    {
+        write_eye(e, op, float4(0.0, 0.0, 0.0, 1.0));
+        return;
+    }
+
+    float2 t = float2(wr.x, -wr.y) / max(-wr.z, 1e-6);
+    if (abs(t.x) >= tw || abs(t.y) >= th)
+    {
+        write_eye(e, op, float4(0.0, 0.0, 0.0, 1.0));
+        return;
+    }
+
+    float edge = 1.0;
+    if (edge_fade > 0.0)
+    {
+        edge = smoothstep(0.0, edge_fade, atan(tw) - atan(abs(t.x))) *
+               smoothstep(0.0, edge_fade, atan(th) - atan(abs(t.y)));
+    }
+
+    float e2s = (float)src_w / (float)eye_w;
+    float s2e = (float)eye_w / (float)src_w;
+    float sy2e = (float)eye_h / (float)src_h;
+    float fe = (e == 0 ? -0.5 : 0.5);
+
+    float2 f = (t / float2(tw, th) + 1.0) * 0.5 * float2((float)src_w, (float)src_h);
+    float ex = f.x * s2e;
+    float y = f.y;
+
+    int lcol = clamp((int)ex, 0, (int)eye_w - 1);
+    int lrow = clamp((int)(y * sy2e), 0, (int)eye_h - 1);
+    uint mark = land[land_index(e, lcol, lrow)];
+    float landed = ((mark & 0xffff0000u) == tag_hi) ? (float)(mark & 0xffffu) * (1.0 / 128.0) : 0.0;
+
+    float2 q0 = float2(ex * e2s, y);
+    float2 dv = baseline_vec() * e2s;
+
+    float mm = ex;
+    float shown = 0.0;
+    float hole = 0.0;
+    float hole_cut = 0.0;
+    float hole_d = 0.0;
+
+    if ((flags & F_FLAT) == 0u && k > 0.0)
+    {
+        // 1. Fixed-point backward disparity iteration (up to 4 steps).
+        float pd = disparity_at(q0);
+        if (pd > 0.0 || conv_px > 0.0)
+        {
+            float pm = ex, pdm = pd, dm = pd;
+            for (int i = 0; i < 4; ++i)
+            {
+                if (i >= 2 && abs(dm - pdm) <= 0.5)
+                    break;
+                pm = mm;
+                pdm = dm;
+                mm = ex + fe * (dm - conv_px);
+                dm = disparity_at(q0 + (mm - ex) * dv);
+            }
+            if (abs(dm - pdm) <= 0.5)
+            {
+                shown = dm;
+            }
+            else
+            {
+                // 2. Depth discontinuity: check farther surface or bisect edge.
+                float far_d = min(dm, pdm);
+                float cut = 0.5 * (far_d + max(dm, pdm));
+                float pf = ex + fe * (far_d - conv_px);
+                shown = far_d;
+                if (abs(disparity_at(q0 + (pf - ex) * dv) - far_d) <= 0.5)
+                {
+                    mm = pf;
+                }
+                else
+                {
+                    float a = (dm < pdm) ? mm : pm;
+                    float b = (dm < pdm) ? pm : mm;
+                    [unroll]
+                    for (int j = 0; j < 6; ++j)
+                    {
+                        float c = 0.5 * (a + b);
+                        if (disparity_at(q0 + (c - ex) * dv) > cut)
+                            b = c;
+                        else
+                            a = c;
+                    }
+                    mm = a;
+                    hole = (a > b) ? 1.0 : -1.0;
+                    hole_cut = cut;
+                    hole_d = abs(pf - a);
+                }
+            }
+        }
+        // 3. Foreground occlusion check from phase 0's splat marks.
+        if (landed > shown)
+        {
+            float pl = ex + fe * (landed - conv_px);
+            if (abs(disparity_at(q0 + (pl - ex) * dv) - landed) <= 2.0)
+            {
+                mm = pl;
+                hole = 0.0;
+            }
+        }
+    }
+
+    float2 q = q0 + (mm - ex) * dv;
+    if (q.x < 0.0 || q.x >= (float)src_w || q.y < 0.0 || q.y >= (float)src_h)
+    {
+        write_eye(e, op, float4(0.0, 0.0, 0.0, 1.0));
+        return;
+    }
+
+    float2 spp = float2(
+        ((float)src_w / (2.0 * tw)) / ((float)eye_w / (left_t + right_t)),
+        ((float)src_h / (2.0 * th)) / ((float)eye_h / (top_t + bot_t))
+    );
+
+    float4 c;
+    if (hole != 0.0 && (flags & F_HOLE_MIRROR) != 0u)
+    {
+        // SuperDepth3D-style clean background-only disocclusion inpainting:
+        // Blend mirrored + stepped background-only taps (strictly gated by `disparity <= hole_cut + 0.5`
+        // so foreground colors never bleed into disoccluded edges), eliminating hard stripe seams.
+        float2 across = float2(-dv.y, dv.x) / max(e2s, 1e-4);
+        float4 sum = 0.0;
+        float wsum = 0.0;
+        float bg_cut = hole_cut + 0.5;
+        float off0 = hole_d + 2.0;
+        float off1 = hole_d * 0.5 + 3.0;
+        float off2 = hole_d + 5.0;
+        float2 p0 = q0 + (mm + hole * off0 - ex) * dv;
+        float2 p1 = q0 + (mm + hole * off1 - ex) * dv;
+        float2 p2 = q0 + (mm + hole * off2 - ex) * dv;
+        float2 p3 = p0 + 2.5 * across;
+        float2 p4 = p0 - 2.5 * across;
+        if (disparity_at(p0) <= bg_cut) { sum += frame_at(p0) * 0.35; wsum += 0.35; }
+        if (disparity_at(p1) <= bg_cut) { sum += frame_at(p1) * 0.25; wsum += 0.25; }
+        if (disparity_at(p2) <= bg_cut) { sum += frame_at(p2) * 0.15; wsum += 0.15; }
+        if (disparity_at(p3) <= bg_cut) { sum += frame_at(p3) * 0.125; wsum += 0.125; }
+        if (disparity_at(p4) <= bg_cut) { sum += frame_at(p4) * 0.125; wsum += 0.125; }
+        c = (wsum > 0.0) ? (sum / wsum) : frame_at(q);
+    }
+    else if (hole != 0.0)
+    {
+        // VIVR 4x4 blurred background hole fill.
+        static const float cols[4] = { 2.0, 5.0, 9.0, 14.0 };
+        static const float rows[4] = { -12.0, -4.0, 4.0, 12.0 };
+        float2 across = float2(-dv.y, dv.x) / max(e2s, 1e-4);
+        float4 sum = 0.0;
+        float n = 0.0;
+        for (int j = 0; j < 4; ++j)
+        {
+            for (int i = 0; i < 4; ++i)
+            {
+                float2 qs = q0 + (mm + hole * cols[i] - ex) * dv + rows[j] * across;
+                if (disparity_at(qs) <= hole_cut)
+                {
+                    sum += frame_at(qs);
+                    n += 1.0;
+                }
+            }
+        }
+        c = (n > 0.0) ? (sum / n) : frame_at(q);
+    }
+    else
+    {
+        c = frame_fine(q, spp);
+        if (sharp > 0.0)
+        {
+            // Edge-aware FidelityFX CAS sharpening: suppress sharpening right on stereo depth
+            // discontinuities so foreground edges never get exaggerated ringing or halos.
+            float d_c = disparity_at(q);
+            float d_grad = max(
+                abs(disparity_at(q + 2.0 * dv) - d_c),
+                abs(disparity_at(q - 2.0 * dv) - d_c)
+            );
+            float edge_sharp = sharp * (1.0 - saturate((d_grad - 2.0) * 0.25));
+            if (edge_sharp > 0.01)
+            {
+                float2 st = max(float2(1.0, 1.0), spp);
+                float3 nn = frame_at(q - float2(0.0, st.y)).rgb;
+                float3 so = frame_at(q + float2(0.0, st.y)).rgb;
+                float3 we = frame_at(q - float2(st.x, 0.0)).rgb;
+                float3 ea = frame_at(q + float2(st.x, 0.0)).rgb;
+                float3 mn = min(c.rgb, min(min(nn, so), min(we, ea)));
+                float3 mx = max(c.rgb, max(max(nn, so), max(we, ea)));
+                float3 amp = sqrt(saturate(min(mn, 1.0 - mx) / max(mx, 1e-5)));
+                float3 wgt = amp * (-1.0 / lerp(8.0, 5.0, saturate(edge_sharp)));
+                c.rgb = saturate((c.rgb + (nn + so + we + ea) * wgt) / (1.0 + 4.0 * wgt));
+            }
+        }
+    }
+
+    if ((flags & F_HDR) != 0u)
+        c.rgb = hdr_to_sdr(c.rgb);
+
+    if (gamma_lift > 1.001)
+        c.rgb = pow(max(c.rgb, 0.0), 1.0 / gamma_lift);
+
+    c.rgb *= edge;
+
+    // Composite separate UI plane (if larp captured one) at zero disparity.
+    if ((flags & F_HAS_UI) != 0u)
+    {
+        float2 ui_uv = f / float2((float)src_w, (float)src_h);
+        float4 h = ui_tex.SampleLevel(lin_clamp, ui_uv, 0.0);
+        c.rgb = c.rgb * (1.0 - h.a) + h.rgb;
+    }
+
+    if ((flags & F_OUT_LINEAR) != 0u)
+    {
+        // Runtime gave a linear swapchain format: convert sRGB -> linear so compositor does not double-gamma.
+        float3 s = saturate(c.rgb);
+        c.rgb = lerp(s / 12.92, pow((s + 0.055) / 1.055, 2.4), step(0.04045, s));
+    }
+
+    write_eye(e, op, float4(saturate(c.rgb), 1.0));
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2: Clear `land` buffer on tag wrap or initial allocation.
+// ---------------------------------------------------------------------------
+[numthreads(8, 8, 1)]
+void CS_Clear(uint3 tid : SV_DispatchThreadID)
+{
+    if (tid.x >= 2u * eye_w || tid.y >= eye_h)
+        return;
+    land[tid.y * (2u * eye_w) + tid.x] = 0u;
+}

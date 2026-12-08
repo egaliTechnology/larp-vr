@@ -1,0 +1,1408 @@
+//! PCVR (OpenXR + D3D12) stereoscopic VR subsystem for `larp`, modeled on VIVR.
+//!
+//! Controlled by `LARP_VR=1` (off by default — zero overhead when disabled).
+//! Uses a **dedicated VR thread** and its own D3D12 direct command queue (`vr_queue`)
+//! so `xrCreateSession` / `xrWaitFrame` / `xrEndFrame` NEVER block the game's present
+//! thread or Windows message pump, and OpenXR's compositor never contends with `larp`'s
+//! main graphics queue.
+//!
+//! On each `Host::present`, the game copies its back buffer into a 2-slot GPU ring
+//! (`vr_src[0..2]`) and signals a fence; the VR thread waits on that fence on `vr_queue`,
+//! runs VIVR's 3-phase depth-based stereo warp (`vrstereo.hlsl`), and submits to OpenXR
+//! at the headset's native refresh rate.
+
+pub mod openxr;
+mod stereo;
+
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+pub(super) fn vr_log(msg: &str) {
+    static FILE: Mutex<Option<std::fs::File>> = Mutex::new(None);
+    let mut g = FILE.lock().unwrap_or_else(|e| e.into_inner());
+    if g.is_none() {
+        let path = std::env::var_os("LOCALAPPDATA")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join("larp")
+            .join("vr.log");
+        if let Some(p) = path.parent() {
+            let _ = std::fs::create_dir_all(p);
+        }
+        *g = std::fs::OpenOptions::new().create(true).write(true).truncate(true).open(&path).ok();
+    }
+    if let Some(f) = g.as_mut() {
+        let _ = writeln!(f, "{msg}");
+        let _ = f.flush();
+    }
+}
+
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC, D3D12_FENCE_FLAG_NONE, D3D12_HEAP_FLAG_NONE,
+    D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_FLAGS,
+    D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE,
+    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATES, ID3D12CommandAllocator,
+    ID3D12CommandQueue, ID3D12Device, ID3D12Fence, ID3D12GraphicsCommandList, ID3D12Resource,
+};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
+use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+use windows::core::Interface;
+
+use crate::host::{Host, transition};
+pub use openxr::VrControllerState;
+use openxr::{OpenXrSession, XrQuaternionf};
+use stereo::{
+    F_CATMULL_ROM, F_DEPTH_INVERTED, F_EDGE_GUIDE, F_FLAT, F_HAS_UI, F_HDR, F_HOLE_MIRROR, F_OUT_LINEAR,
+    StereoConstants, StereoResources,
+};
+
+// ---------------------------------------------------------------------------
+// Live-tunable VR configuration (env vars + F10 VR tab)
+// ---------------------------------------------------------------------------
+
+static ENABLED: OnceLock<bool> = OnceLock::new();
+
+static IPD_MM_X10: AtomicU32 = AtomicU32::new(630);        // 63.0 mm (0 = flat 2D)
+static WORLD_SCALE_X100: AtomicU32 = AtomicU32::new(100); // 1.00
+static CAP_PX: AtomicU32 = AtomicU32::new(128);           // max disparity (scale-1 eye px)
+static SHARP_X100: AtomicU32 = AtomicU32::new(30);        // 0.30 CAS sharpening (cleaner, less grain)
+static GAMMA_X100: AtomicU32 = AtomicU32::new(100);       // 1.00 dark-scene gamma lift
+static EDGE_FADE_X10: AtomicU32 = AtomicU32::new(30);     // 3.0 deg window edge fade
+static HEAD_DEAD_X100: AtomicU32 = AtomicU32::new(0);     // 0.00 deg TAA dead zone
+static EYE_SCALE_X100: AtomicU32 = AtomicU32::new(100);   // 1.00 OpenXR recommended scale
+static HEAD_TRACKING: AtomicBool = AtomicBool::new(true); // true = VR Head Tracked, false = 3D Screen
+/// 0 = VR (Head Tracked), 1 = 3D Screen Small (0.60x), 2 = Medium (0.85x), 3 = Large (1.15x), 4 = IMAX (1.50x).
+static DISPLAY_MODE: AtomicU32 = AtomicU32::new(0);
+static HOLE_MIRROR: AtomicBool = AtomicBool::new(true);   // mirror vs 4x4 blur hole fill
+static EDGE_GUIDE: AtomicBool = AtomicBool::new(true);    // edge-guided disparity lookup
+static CATMULL_ROM: AtomicBool = AtomicBool::new(true);   // Catmull-Rom vs bilinear
+static FOV_SCALE_X100: AtomicU32 = AtomicU32::new(120);   // 120 = 1.20x VR zoom scale
+static STEREO_CONVERGED: AtomicBool = AtomicBool::new(false); // false = Parallel (VIVR), true = Converged Dual-Eye
+static HEAD_GAIN_X100: AtomicU32 = AtomicU32::new(150);   // 1.50x head-tracking rotation gain for 1:1 GTA camera match
+static ATW_DELAY_MS: AtomicU32 = AtomicU32::new(35);      // OpenXR ATW render-pose latency compensation (ms)
+static FIXED_TW_X1000: AtomicU32 = AtomicU32::new(0);     // 0 = auto
+static RECENTER_REQ: AtomicBool = AtomicBool::new(false);
+static RECENTER_VK: AtomicI32 = AtomicI32::new(0x77);     // VK_F8
+
+/// Head-tracking yaw/pitch deltas (micro-radians) consumed by `larp-hle::mousehook`.
+static HEAD_DYAW_URAD: AtomicI32 = AtomicI32::new(0);
+static HEAD_DPITCH_URAD: AtomicI32 = AtomicI32::new(0);
+static HEAD_LIVE: AtomicBool = AtomicBool::new(false);
+
+/// Ring buffer of recent `(elapsed_ms, head_orientation)` samples so OpenXR `xrEndFrame`
+/// receives the exact historical head pose that the GPU frame was rendered for (true ATW!).
+static POSE_HISTORY: Mutex<std::collections::VecDeque<(u64, XrQuaternionf)>> =
+    Mutex::new(std::collections::VecDeque::new());
+
+/// Latest polled OpenXR VR controller state (sticks, triggers, grips, face/menu buttons).
+static VR_CONTROLLER: Mutex<VrControllerState> = Mutex::new(VrControllerState {
+    active: false,
+    left_x: 0.0,
+    left_y: 0.0,
+    right_x: 0.0,
+    right_y: 0.0,
+    left_trigger: 0.0,
+    right_trigger: 0.0,
+    left_grip: false,
+    right_grip: false,
+    a: false,
+    b: false,
+    x: false,
+    y: false,
+    left_stick_click: false,
+    right_stick_click: false,
+    menu: false,
+});
+
+pub fn controller_state() -> VrControllerState {
+    if !active() {
+        return VrControllerState::default();
+    }
+    *VR_CONTROLLER.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+static FRAMES_SUBMITTED: AtomicU64 = AtomicU64::new(0);
+
+fn parse_bool_env(name: &str, default: bool) -> bool {
+    match std::env::var(name) {
+        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "on" | "true" | "yes" => true,
+            "0" | "off" | "false" | "no" => false,
+            _ => default,
+        },
+        Err(_) => default,
+    }
+}
+
+fn parse_f32_env(name: &str, default: f32, lo: f32, hi: f32) -> f32 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(lo, hi))
+        .unwrap_or(default)
+}
+
+/// Initializes VR configuration from `LARP_VR*` environment variables (idempotent).
+pub fn active() -> bool {
+    *ENABLED.get_or_init(|| {
+        let on = parse_bool_env("LARP_VR", false);
+        if on {
+            let ipd = parse_f32_env("LARP_VR_IPD", 63.0, 0.0, 100.0);
+            let scale = parse_f32_env("LARP_VR_WORLD_SCALE", 1.0, 0.25, 3.0);
+            let cap = parse_f32_env("LARP_VR_CAP", 128.0, 16.0, 256.0);
+            let sharp = parse_f32_env("LARP_VR_SHARP", 0.3, 0.0, 1.0);
+            let gamma = parse_f32_env("LARP_VR_GAMMA", 1.0, 1.0, 2.5);
+            let fade = parse_f32_env("LARP_VR_EDGE_FADE", 3.0, 0.0, 15.0);
+            let dead = parse_f32_env("LARP_VR_HEAD_DEAD", 0.0, 0.0, 3.0);
+            let eye_scale = parse_f32_env("LARP_VR_EYE_SCALE", 1.0, 0.5, 1.5);
+            let head = parse_bool_env("LARP_VR_HEAD", true);
+            let mirror = !std::env::var("LARP_VR_FILL")
+                .is_ok_and(|v| v.trim().eq_ignore_ascii_case("blur"));
+            let edge_guide = parse_bool_env("LARP_VR_EDGE_GUIDE", true);
+            let catmull = parse_bool_env("LARP_VR_CATMULL_ROM", true);
+            let fov_scale = parse_f32_env("LARP_VR_FOV_SCALE", 1.20, 0.5, 2.5);
+            let converged = parse_bool_env("LARP_VR_CONVERGED", false);
+            let head_gain = parse_f32_env("LARP_VR_HEAD_GAIN", 1.50, 0.25, 6.0);
+            let atw_ms = parse_f32_env("LARP_VR_ATW_MS", 35.0, 0.0, 120.0);
+            let fixed_tw = std::env::var("LARP_VR_FOV")
+                .ok()
+                .and_then(|v| {
+                    let s = v.trim();
+                    if s.eq_ignore_ascii_case("auto") { None } else { s.parse::<f32>().ok() }
+                })
+                .filter(|v| v.is_finite() && (0.3..=3.0).contains(v))
+                .unwrap_or(0.0);
+
+            IPD_MM_X10.store((ipd * 10.0).round() as u32, Ordering::Relaxed);
+            WORLD_SCALE_X100.store((scale * 100.0).round() as u32, Ordering::Relaxed);
+            CAP_PX.store(cap.round() as u32, Ordering::Relaxed);
+            SHARP_X100.store((sharp * 100.0).round() as u32, Ordering::Relaxed);
+            GAMMA_X100.store((gamma * 100.0).round() as u32, Ordering::Relaxed);
+            EDGE_FADE_X10.store((fade * 10.0).round() as u32, Ordering::Relaxed);
+            HEAD_DEAD_X100.store((dead * 100.0).round() as u32, Ordering::Relaxed);
+            EYE_SCALE_X100.store((eye_scale * 100.0).round() as u32, Ordering::Relaxed);
+            HEAD_TRACKING.store(head, Ordering::Relaxed);
+            DISPLAY_MODE.store(if head { 0 } else { 2 }, Ordering::Relaxed);
+            HOLE_MIRROR.store(mirror, Ordering::Relaxed);
+            EDGE_GUIDE.store(edge_guide, Ordering::Relaxed);
+            CATMULL_ROM.store(catmull, Ordering::Relaxed);
+            FOV_SCALE_X100.store((fov_scale * 100.0).round() as u32, Ordering::Relaxed);
+            STEREO_CONVERGED.store(converged, Ordering::Relaxed);
+            HEAD_GAIN_X100.store((head_gain * 100.0).round() as u32, Ordering::Relaxed);
+            ATW_DELAY_MS.store(atw_ms.round() as u32, Ordering::Relaxed);
+            FIXED_TW_X1000.store((fixed_tw * 1000.0).round() as u32, Ordering::Relaxed);
+
+            tracing::info!(
+                ipd_mm = ipd,
+                world_scale = scale,
+                cap,
+                sharp,
+                gamma,
+                edge_fade_deg = fade,
+                eye_scale,
+                head_tracking = head,
+                hole_fill = if mirror { "mirror" } else { "blur" },
+                "vr: LARP_VR=1 enabled (VIVR-baseline PCVR stereo + OpenXR)"
+            );
+        }
+        on
+    })
+}
+
+pub fn ipd_mm() -> f32 {
+    IPD_MM_X10.load(Ordering::Relaxed) as f32 * 0.1
+}
+pub fn set_ipd_mm(mm: f32) {
+    IPD_MM_X10.store((mm.clamp(0.0, 100.0) * 10.0).round() as u32, Ordering::Relaxed);
+}
+pub fn head_tracking_enabled() -> bool {
+    active() && DISPLAY_MODE.load(Ordering::Relaxed) == 0 && HEAD_TRACKING.load(Ordering::Relaxed)
+}
+pub fn set_head_tracking(on: bool) {
+    HEAD_TRACKING.store(on, Ordering::Relaxed);
+    DISPLAY_MODE.store(if on { 0 } else { 2 }, Ordering::Relaxed);
+}
+pub fn display_mode() -> u32 {
+    DISPLAY_MODE.load(Ordering::Relaxed)
+}
+pub fn set_display_mode(mode: u32) {
+    let m = mode.min(4);
+    DISPLAY_MODE.store(m, Ordering::Relaxed);
+    HEAD_TRACKING.store(m == 0, Ordering::Relaxed);
+    if m != 0 {
+        RECENTER_REQ.store(true, Ordering::Release);
+    }
+}
+pub fn world_scale() -> f32 {
+    WORLD_SCALE_X100.load(Ordering::Relaxed) as f32 * 0.01
+}
+pub fn set_world_scale(scale: f32) {
+    WORLD_SCALE_X100.store((scale.clamp(0.25, 3.0) * 100.0).round() as u32, Ordering::Relaxed);
+}
+pub fn sharpness() -> f32 {
+    SHARP_X100.load(Ordering::Relaxed) as f32 * 0.01
+}
+pub fn set_sharpness(v: f32) {
+    SHARP_X100.store((v.clamp(0.0, 1.0) * 100.0).round() as u32, Ordering::Relaxed);
+}
+pub fn gamma_lift() -> f32 {
+    GAMMA_X100.load(Ordering::Relaxed) as f32 * 0.01
+}
+pub fn set_gamma_lift(v: f32) {
+    GAMMA_X100.store((v.clamp(1.0, 2.5) * 100.0).round() as u32, Ordering::Relaxed);
+}
+pub fn cap_px() -> u32 {
+    CAP_PX.load(Ordering::Relaxed)
+}
+pub fn set_cap_px(px: u32) {
+    CAP_PX.store(px.clamp(16, 256), Ordering::Relaxed);
+}
+pub fn hole_mirror() -> bool {
+    HOLE_MIRROR.load(Ordering::Relaxed)
+}
+pub fn set_hole_mirror(on: bool) {
+    HOLE_MIRROR.store(on, Ordering::Relaxed);
+}
+pub fn edge_fade_deg() -> f32 {
+    EDGE_FADE_X10.load(Ordering::Relaxed) as f32 * 0.1
+}
+pub fn set_edge_fade_deg(deg: f32) {
+    EDGE_FADE_X10.store((deg.clamp(0.0, 15.0) * 10.0).round() as u32, Ordering::Relaxed);
+}
+pub fn head_dead_deg() -> f32 {
+    HEAD_DEAD_X100.load(Ordering::Relaxed) as f32 * 0.01
+}
+pub fn set_head_dead_deg(deg: f32) {
+    HEAD_DEAD_X100.store((deg.clamp(0.0, 3.0) * 100.0).round() as u32, Ordering::Relaxed);
+}
+pub fn catmull_rom() -> bool {
+    CATMULL_ROM.load(Ordering::Relaxed)
+}
+pub fn set_catmull_rom(on: bool) {
+    CATMULL_ROM.store(on, Ordering::Relaxed);
+}
+pub fn edge_guide() -> bool {
+    EDGE_GUIDE.load(Ordering::Relaxed)
+}
+pub fn set_edge_guide(on: bool) {
+    EDGE_GUIDE.store(on, Ordering::Relaxed);
+}
+pub fn fov_scale() -> f32 {
+    FOV_SCALE_X100.load(Ordering::Relaxed) as f32 * 0.01
+}
+pub fn set_fov_scale(scale: f32) {
+    FOV_SCALE_X100.store((scale.clamp(0.0, 2.0) * 100.0).round() as u32, Ordering::Relaxed);
+}
+pub fn stereo_converged() -> bool {
+    STEREO_CONVERGED.load(Ordering::Relaxed)
+}
+pub fn set_stereo_converged(on: bool) {
+    STEREO_CONVERGED.store(on, Ordering::Relaxed);
+}
+pub fn head_gain() -> f32 {
+    HEAD_GAIN_X100.load(Ordering::Relaxed) as f32 * 0.01
+}
+pub fn set_head_gain(g: f32) {
+    HEAD_GAIN_X100.store((g.clamp(0.25, 6.0) * 100.0).round() as u32, Ordering::Relaxed);
+}
+pub fn atw_delay_ms() -> u32 {
+    ATW_DELAY_MS.load(Ordering::Relaxed)
+}
+pub fn set_atw_delay_ms(ms: u32) {
+    ATW_DELAY_MS.store(ms.clamp(0, 120), Ordering::Relaxed);
+}
+pub fn recenter() {
+    RECENTER_REQ.store(true, Ordering::Release);
+}
+pub fn frames_submitted() -> u64 {
+    FRAMES_SUBMITTED.load(Ordering::Relaxed)
+}
+
+pub fn log_msg(msg: &str) {
+    vr_log(msg);
+}
+
+static LAST_CAM_HOOK_MS: AtomicU64 = AtomicU64::new(0);
+static START_INSTANT: OnceLock<std::time::Instant> = OnceLock::new();
+
+fn elapsed_ms() -> u64 {
+    START_INSTANT.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
+}
+
+/// Called by `larp-hle::mousehook` whenever GTA VI's look camera polls input.
+pub fn mark_camera_hook_live() {
+    LAST_CAM_HOOK_MS.store(elapsed_ms(), Ordering::Relaxed);
+}
+
+fn camera_hook_recently_live() -> bool {
+    let last = LAST_CAM_HOOK_MS.load(Ordering::Relaxed);
+    last != 0 && elapsed_ms().saturating_sub(last) < 600
+}
+
+pub fn head_tracking_live() -> bool {
+    HEAD_LIVE.load(Ordering::Relaxed) && DISPLAY_MODE.load(Ordering::Relaxed) == 0 && !crate::overlay::shown()
+}
+
+pub fn take_head_delta() -> (f32, f32) {
+    if !head_tracking_live() {
+        return (0.0, 0.0);
+    }
+    let dy = HEAD_DYAW_URAD.swap(0, Ordering::AcqRel);
+    let dp = HEAD_DPITCH_URAD.swap(0, Ordering::AcqRel);
+    (dy as f32 * 1e-6, dp as f32 * 1e-6)
+}
+
+fn record_pose_sample(now_ms: u64, q: XrQuaternionf) {
+    let mut h = POSE_HISTORY.lock().unwrap_or_else(|e| e.into_inner());
+    h.push_back((now_ms, q));
+    while h.len() > 64 {
+        h.pop_front();
+    }
+}
+
+fn q_nlerp(a: XrQuaternionf, b: XrQuaternionf, t: f32) -> XrQuaternionf {
+    let dot = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+    let s = if dot < 0.0 { -1.0 } else { 1.0 };
+    let u = 1.0 - t;
+    let v = t * s;
+    q_norm(XrQuaternionf {
+        x: a.x * u + b.x * v,
+        y: a.y * u + b.y * v,
+        z: a.z * u + b.z * v,
+        w: a.w * u + b.w * v,
+    })
+}
+
+fn lookup_pose_at(target_ms: u64, fallback: XrQuaternionf) -> XrQuaternionf {
+    let h = POSE_HISTORY.lock().unwrap_or_else(|e| e.into_inner());
+    if h.is_empty() {
+        return fallback;
+    }
+    if target_ms <= h.front().unwrap().0 {
+        return h.front().unwrap().1;
+    }
+    if target_ms >= h.back().unwrap().0 {
+        return h.back().unwrap().1;
+    }
+    // Find bracketing samples (t0 <= target_ms <= t1) and smoothly interpolate
+    // so OpenXR ATW never sees 11-14 ms discrete pose quantization steps.
+    let mut prev: Option<(u64, XrQuaternionf)> = None;
+    for &(t, q) in h.iter().rev() {
+        if t <= target_ms {
+            if let Some((t1, q1)) = prev {
+                let span = t1.saturating_sub(t);
+                if span > 0 {
+                    let frac = (target_ms.saturating_sub(t) as f32 / span as f32).clamp(0.0, 1.0);
+                    return q_nlerp(q, q1, frac);
+                }
+            }
+            return q;
+        }
+        prev = Some((t, q));
+    }
+    fallback
+}
+
+pub fn clear_head_delta() {
+    HEAD_DYAW_URAD.store(0, Ordering::Relaxed);
+    HEAD_DPITCH_URAD.store(0, Ordering::Relaxed);
+}
+
+// ---------------------------------------------------------------------------
+// Depth snapshot passed from `crate::dlssfg` on each submitted upscaler dispatch
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+pub(crate) struct DepthSnapshot {
+    pub depth: ID3D12Resource,
+    pub render: [u32; 2],
+    pub near: f32,
+    pub far: f32,
+    pub fov_rad: f32,
+    pub depth_inverted: bool,
+    /// Actual in-game camera pitch (radians, +up / -down) read from GTA VI's live Camera matrix,
+    /// used for closed-loop absolute horizon locking so pitch never drifts after fights/animations.
+    pub game_pitch_rad: Option<f32>,
+}
+
+const DEPTH_RING_SLOTS: usize = 4;
+
+struct VrDepthRing {
+    ring: [Option<ID3D12Resource>; DEPTH_RING_SLOTS],
+    dims: (u32, u32, i32, i32),
+    next: usize,
+}
+
+unsafe impl Send for VrDepthRing {}
+
+static VR_DEPTH_RING: Mutex<Option<VrDepthRing>> = Mutex::new(None);
+static LATEST_DEPTH: Mutex<Option<DepthSnapshot>> = Mutex::new(None);
+
+/// Copies GTA VI's depth buffer directly into VR's own private 4-slot depth ring right inside
+/// `dlssfg::dispatched` (where `src_depth` is ALREADY in `COPY_SOURCE`), so VR NEVER touches
+/// `dlssfg`'s `copies.depth` (preventing DLSS-FG shadow flicker AND cross-queue GPU crashes!).
+pub(crate) fn record_depth_copy(
+    device: &ID3D12Device,
+    list: &ID3D12GraphicsCommandList,
+    src_depth: &ID3D12Resource,
+) -> Option<ID3D12Resource> {
+    if !active() {
+        return None;
+    }
+    let desc = unsafe { src_depth.GetDesc() };
+    let dw = desc.Width as u32;
+    let dh = desc.Height;
+    let dfmt = desc.Format;
+    let dflags = desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+
+    let mut guard = VR_DEPTH_RING.lock().unwrap_or_else(|e| e.into_inner());
+    let ring = guard.get_or_insert_with(|| VrDepthRing {
+        ring: std::array::from_fn(|_| None),
+        dims: (0, 0, 0, 0),
+        next: 0,
+    });
+    if ring.dims != (dw, dh, dfmt.0, dflags.0) {
+        ring.ring = std::array::from_fn(|_| None);
+        ring.dims = (dw, dh, dfmt.0, dflags.0);
+    }
+    let slot = ring.next;
+    ring.next = (slot + 1) % DEPTH_RING_SLOTS;
+    if ring.ring[slot].is_none() {
+        match create_copy_texture_with_flags(device, dw, dh, dfmt, dflags) {
+            Ok(tex) => ring.ring[slot] = Some(tex),
+            Err(e) => {
+                tracing::warn!(error = %e, "vr: depth ring texture create failed");
+                return None;
+            }
+        }
+    }
+    let dst = ring.ring[slot].as_ref()?.clone();
+    unsafe {
+        list.ResourceBarrier(&[transition(
+            &dst,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        )]);
+        list.CopyResource(&dst, src_depth);
+        list.ResourceBarrier(&[transition(
+            &dst,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        )]);
+    }
+    Some(dst)
+}
+
+pub(crate) fn update_depth(snap: DepthSnapshot) {
+    if !active() {
+        return;
+    }
+    let mut g = LATEST_DEPTH.lock().unwrap_or_else(|e| e.into_inner());
+    *g = Some(snap);
+}
+
+fn latest_depth() -> Option<DepthSnapshot> {
+    LATEST_DEPTH.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+// ---------------------------------------------------------------------------
+// Quaternion & orientation math (OpenXR right-handed Y-up, -Z forward)
+// ---------------------------------------------------------------------------
+
+fn q_norm(q: XrQuaternionf) -> XrQuaternionf {
+    let l = (q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w).sqrt();
+    if l < 1e-6 {
+        XrQuaternionf::IDENTITY
+    } else {
+        XrQuaternionf { x: q.x / l, y: q.y / l, z: q.z / l, w: q.w / l }
+    }
+}
+
+fn q_conj(q: XrQuaternionf) -> XrQuaternionf {
+    XrQuaternionf { x: -q.x, y: -q.y, z: -q.z, w: q.w }
+}
+
+fn q_mul(a: XrQuaternionf, b: XrQuaternionf) -> XrQuaternionf {
+    XrQuaternionf {
+        x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+        w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+    }
+}
+
+fn q_to_mat3(q: XrQuaternionf) -> [f32; 9] {
+    let q = q_norm(q);
+    let (x, y, z, w) = (q.x, q.y, q.z, q.w);
+    let (xx, yy, zz) = (x * x, y * y, z * z);
+    let (xy, xz, yz) = (x * y, x * z, y * z);
+    let (wx, wy, wz) = (w * x, w * y, w * z);
+    [
+        1.0 - 2.0 * (yy + zz), 2.0 * (xy - wz),       2.0 * (xz + wy),
+        2.0 * (xy + wz),       1.0 - 2.0 * (xx + zz), 2.0 * (yz - wx),
+        2.0 * (xz - wy),       2.0 * (yz + wx),       1.0 - 2.0 * (xx + yy),
+    ]
+}
+
+/// Extracts `(yaw, pitch, roll)` in radians from an OpenXR orientation quaternion.
+/// `yaw > 0` = looking left (+Y), `pitch > 0` = looking up (+X), `roll > 0` = tilting left (+Z).
+pub(crate) fn quat_to_ypr(q: XrQuaternionf) -> (f32, f32, f32) {
+    let m = q_to_mat3(q);
+    let fx = -m[2];
+    let fy = -m[5];
+    let fz = -m[8];
+    let yaw = (-fx).atan2(-fz);
+    let pitch = fy.clamp(-1.0, 1.0).asin();
+    // Right = col0 = (m[0], m[3], m[6]), Up = col1 = (m[1], m[4], m[7]).
+    // Tilting head left (+Z) raises right vector (+m[3] > 0).
+    let roll = m[3].atan2(m[4]);
+    (yaw, pitch, roll)
+}
+
+fn wrap_pi(mut a: f32) -> f32 {
+    while a > std::f32::consts::PI {
+        a -= std::f32::consts::TAU;
+    }
+    while a < -std::f32::consts::PI {
+        a += std::f32::consts::TAU;
+    }
+    a
+}
+
+fn q_from_z_roll(roll: f32) -> XrQuaternionf {
+    let h = roll * 0.5;
+    XrQuaternionf { x: 0.0, y: 0.0, z: h.sin(), w: h.cos() }
+}
+
+// ---------------------------------------------------------------------------
+// Async VR producer (Host::present) -> dedicated OpenXR consumer thread
+// ---------------------------------------------------------------------------
+
+struct SharedFrame {
+    color: ID3D12Resource,
+    ui: Option<ID3D12Resource>,
+    format: DXGI_FORMAT,
+    width: u32,
+    height: u32,
+    depth: Option<DepthSnapshot>,
+    fence_val: u64,
+    pose_ms: u64,
+    slot: usize,
+}
+
+unsafe impl Send for SharedFrame {}
+
+struct VrMailbox {
+    copy_fence: ID3D12Fence,
+    latest: Mutex<Option<SharedFrame>>,
+    /// Index of the `CopyRing` slot currently being read by `vr_queue` (`u32::MAX` = none).
+    /// Prevents `host`'s graphics queue from overwriting a slot while `vr_queue` is reading it!
+    active_slot: AtomicU32,
+}
+
+unsafe impl Send for VrMailbox {}
+unsafe impl Sync for VrMailbox {}
+
+const COPY_SLOTS: usize = 6;
+
+struct CopyRing {
+    ring: [Option<ID3D12Resource>; COPY_SLOTS],
+    dims: (u32, u32, i32),
+    ui_ring: [Option<ID3D12Resource>; COPY_SLOTS],
+    ui_dims: (u32, u32, i32),
+    /// Holds COM references to source textures (`shown`, `ui_plane`) until `sent[slot]` completes on GPU,
+    /// preventing D3D12 device-hung crashes when Frame Generation is toggled off or swapchain resizes.
+    held: [Vec<ID3D12Resource>; COPY_SLOTS],
+    allocs: [ID3D12CommandAllocator; COPY_SLOTS],
+    lists: [ID3D12GraphicsCommandList; COPY_SLOTS],
+    sent: [u64; COPY_SLOTS],
+    next: usize,
+    fence_val: u64,
+    mailbox: Arc<VrMailbox>,
+}
+
+static COPIES_DONE: AtomicU64 = AtomicU64::new(0);
+static COPIES_SKIPPED: AtomicU64 = AtomicU64::new(0);
+
+unsafe impl Send for CopyRing {}
+
+static COPY_RING: Mutex<Option<CopyRing>> = Mutex::new(None);
+static WORKER_STARTED: AtomicBool = AtomicBool::new(false);
+
+fn create_copy_texture_with_flags(
+    device: &ID3D12Device,
+    width: u32,
+    height: u32,
+    format: DXGI_FORMAT,
+    flags: D3D12_RESOURCE_FLAGS,
+) -> Result<ID3D12Resource, String> {
+    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: width as u64,
+        Height: height,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: format,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Flags: flags,
+        ..Default::default()
+    };
+    let mut out: Option<ID3D12Resource> = None;
+    unsafe {
+        device.CreateCommittedResource(
+            &heap,
+            D3D12_HEAP_FLAG_NONE,
+            &desc,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            None,
+            &mut out,
+        )
+    }
+    .map_err(|e| format!("vr copy texture create failed: {e}"))?;
+    out.ok_or_else(|| "vr copy texture returned None".to_string())
+}
+
+fn create_copy_texture(device: &ID3D12Device, width: u32, height: u32, format: DXGI_FORMAT) -> Result<ID3D12Resource, String> {
+    create_copy_texture_with_flags(device, width, height, format, D3D12_RESOURCE_FLAG_NONE)
+}
+
+/// Non-blocking handoff called from `Host::present` / `dlssfg::show`.
+/// Copies `shown` (and optional `ui_plane`) into a 4-slot GPU ring on `host`'s graphics queue
+/// and returns immediately without ever calling OpenXR on the game's present thread.
+pub(crate) fn submit_frame(
+    host: &Host,
+    shown: &ID3D12Resource,
+    shown_state: D3D12_RESOURCE_STATES,
+    ui_plane: Option<(&ID3D12Resource, D3D12_RESOURCE_STATES)>,
+    format: DXGI_FORMAT,
+    fg_age_ms: u64,
+) {
+    submit_frame_inner(host, shown, Some(shown_state), ui_plane.map(|(r, s)| (r, Some(s))), &[], &[], format, fg_age_ms);
+}
+
+/// Variant of [`submit_frame`] for `Host::present` (when Frame Generation is off and `shown` has a
+/// title-tracked resource state bracketed via `crate::barriers::bracket`).
+pub(crate) fn submit_frame_bracketed(
+    host: &Host,
+    shown: &ID3D12Resource,
+    ui_plane: Option<&ID3D12Resource>,
+    pre_barriers: &[crate::barriers::Texture],
+    post_barriers: &[crate::barriers::Texture],
+    format: DXGI_FORMAT,
+) {
+    submit_frame_inner(host, shown, None, ui_plane.map(|r| (r, None)), pre_barriers, post_barriers, format, 0);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn submit_frame_inner(
+    host: &Host,
+    shown: &ID3D12Resource,
+    shown_state: Option<D3D12_RESOURCE_STATES>,
+    ui_plane: Option<(&ID3D12Resource, Option<D3D12_RESOURCE_STATES>)>,
+    pre_barriers: &[crate::barriers::Texture],
+    post_barriers: &[crate::barriers::Texture],
+    format: DXGI_FORMAT,
+    fg_age_ms: u64,
+) {
+    if !active() {
+        return;
+    }
+
+    let mut ring_guard = COPY_RING.lock().unwrap_or_else(|e| e.into_inner());
+    if ring_guard.is_none() {
+        let init = (|| -> Result<CopyRing, String> {
+            let mut allocs_v = Vec::with_capacity(COPY_SLOTS);
+            let mut lists_v = Vec::with_capacity(COPY_SLOTS);
+            for i in 0..COPY_SLOTS {
+                let (a, l) = unsafe {
+                    let a: ID3D12CommandAllocator = host
+                        .device
+                        .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                        .map_err(|e| format!("vr copy alloc{i}: {e}"))?;
+                    let l: ID3D12GraphicsCommandList = host
+                        .device
+                        .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &a, None)
+                        .map_err(|e| format!("vr copy list{i}: {e}"))?;
+                    let _ = l.Close();
+                    (a, l)
+                };
+                allocs_v.push(a);
+                lists_v.push(l);
+            }
+            let fence: ID3D12Fence = unsafe {
+                host.device
+                    .CreateFence(0, D3D12_FENCE_FLAG_NONE)
+                    .map_err(|e| format!("vr copy fence: {e}"))?
+            };
+            let allocs: [ID3D12CommandAllocator; COPY_SLOTS] = allocs_v.try_into().ok().unwrap();
+            let lists: [ID3D12GraphicsCommandList; COPY_SLOTS] = lists_v.try_into().ok().unwrap();
+            let mailbox = Arc::new(VrMailbox {
+                copy_fence: fence,
+                latest: Mutex::new(None),
+                active_slot: AtomicU32::new(u32::MAX),
+            });
+            if !WORKER_STARTED.swap(true, Ordering::AcqRel) {
+                let device = host.device.clone();
+                let mb = Arc::clone(&mailbox);
+                let _ = std::thread::Builder::new()
+                    .name("larp-vr".into())
+                    .spawn(move || vr_worker_thread(device, mb));
+            }
+            Ok(CopyRing {
+                ring: std::array::from_fn(|_| None),
+                dims: (0, 0, 0),
+                ui_ring: std::array::from_fn(|_| None),
+                ui_dims: (0, 0, 0),
+                held: std::array::from_fn(|_| Vec::new()),
+                allocs,
+                lists,
+                sent: [0; COPY_SLOTS],
+                next: 0,
+                fence_val: 0,
+                mailbox,
+            })
+        })();
+        match init {
+            Ok(r) => *ring_guard = Some(r),
+            Err(e) => {
+                tracing::warn!(error = %e, "vr: copy ring init failed");
+                return;
+            }
+        }
+    }
+
+    let Some(ring) = ring_guard.as_mut() else { return };
+    let desc = unsafe { shown.GetDesc() };
+    let w = desc.Width as u32;
+    let h = desc.Height;
+    let fmt = desc.Format;
+
+    // Pick a slot whose previous copy has finished on GPU AND is not currently being read by `vr_queue`!
+    let completed = unsafe { ring.mailbox.copy_fence.GetCompletedValue() };
+    let active_vr = ring.mailbox.active_slot.load(Ordering::Acquire) as usize;
+    let mut chosen = None;
+    for step in 0..COPY_SLOTS {
+        let cand = (ring.next + step) % COPY_SLOTS;
+        if cand != active_vr && ring.sent[cand] <= completed {
+            chosen = Some(cand);
+            break;
+        }
+    }
+    let Some(slot) = chosen else {
+        COPIES_SKIPPED.fetch_add(1, Ordering::Relaxed);
+        return; // All slots busy; skip without stalling the game!
+    };
+    // Previous GPU copy in this slot is finished; safe to release held source COM refs.
+    ring.held[slot].clear();
+
+    if ring.dims != (w, h, fmt.0) || ring.ring[slot].is_none() {
+        if ring.dims != (w, h, fmt.0) {
+            ring.ring = std::array::from_fn(|_| None);
+            ring.dims = (w, h, fmt.0);
+        }
+        match create_copy_texture(&host.device, w, h, fmt) {
+            Ok(tex) => ring.ring[slot] = Some(tex),
+            Err(e) => {
+                tracing::warn!(error = %e, "vr: copy texture allocation failed");
+                return;
+            }
+        }
+    }
+
+    let ui_copy = if let Some((ui_src, ui_state)) = ui_plane {
+        let udesc = unsafe { ui_src.GetDesc() };
+        let uw = udesc.Width as u32;
+        let uh = udesc.Height;
+        let ufmt = udesc.Format;
+        if ring.ui_dims != (uw, uh, ufmt.0) || ring.ui_ring[slot].is_none() {
+            if ring.ui_dims != (uw, uh, ufmt.0) {
+                ring.ui_ring = std::array::from_fn(|_| None);
+                ring.ui_dims = (uw, uh, ufmt.0);
+            }
+            if let Ok(tex) = create_copy_texture(&host.device, uw, uh, ufmt) {
+                ring.ui_ring[slot] = Some(tex);
+            }
+        }
+        ring.ui_ring[slot].as_ref().map(|udst| (ui_src, ui_state, udst))
+    } else {
+        None
+    };
+
+    let dst = ring.ring[slot].as_ref().unwrap();
+    let alloc = &ring.allocs[slot];
+    let list = &ring.lists[slot];
+
+    let rec = unsafe {
+        alloc.Reset().and_then(|()| list.Reset(alloc, None)).and_then(|()| {
+            if !pre_barriers.is_empty() {
+                crate::barriers::record_textures(list, pre_barriers);
+            }
+            let mut pre = Vec::with_capacity(4);
+            if let Some(st) = shown_state {
+                if (st.0 & D3D12_RESOURCE_STATE_COPY_SOURCE.0) == 0 {
+                    pre.push(transition(shown, st, D3D12_RESOURCE_STATE_COPY_SOURCE));
+                }
+            }
+            pre.push(transition(dst, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST));
+            if let Some((ui_src, ui_state, udst)) = ui_copy {
+                if let Some(ust) = ui_state {
+                    if (ust.0 & D3D12_RESOURCE_STATE_COPY_SOURCE.0) == 0 {
+                        pre.push(transition(ui_src, ust, D3D12_RESOURCE_STATE_COPY_SOURCE));
+                    }
+                }
+                pre.push(transition(udst, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST));
+            }
+            list.ResourceBarrier(&pre);
+            list.CopyResource(dst, shown);
+            if let Some((ui_src, _, udst)) = ui_copy {
+                list.CopyResource(udst, ui_src);
+            }
+            let mut post = Vec::with_capacity(4);
+            if let Some(st) = shown_state {
+                if (st.0 & D3D12_RESOURCE_STATE_COPY_SOURCE.0) == 0 {
+                    post.push(transition(shown, D3D12_RESOURCE_STATE_COPY_SOURCE, st));
+                }
+            }
+            post.push(transition(dst, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
+            if let Some((ui_src, ui_state, udst)) = ui_copy {
+                if let Some(ust) = ui_state {
+                    if (ust.0 & D3D12_RESOURCE_STATE_COPY_SOURCE.0) == 0 {
+                        post.push(transition(ui_src, D3D12_RESOURCE_STATE_COPY_SOURCE, ust));
+                    }
+                }
+                post.push(transition(udst, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
+            }
+            list.ResourceBarrier(&post);
+            if !post_barriers.is_empty() {
+                crate::barriers::record_textures(list, post_barriers);
+            }
+            list.Close()
+        })
+    };
+    if let Err(e) = rec {
+        tracing::warn!(error = %e, "vr: copy list record failed");
+        return;
+    }
+
+    // Keep source COM references alive until `fval` completes on GPU!
+    ring.held[slot].push(shown.clone());
+    if let Some((ui_src, _, _)) = ui_copy {
+        ring.held[slot].push(ui_src.clone());
+    }
+
+    ring.fence_val += 1;
+    let fval = ring.fence_val;
+    if let Err(e) = host.run_own(list, &ring.mailbox.copy_fence, fval) {
+        ring.held[slot].clear();
+        tracing::warn!(error = %e, "vr: copy submit failed");
+        return;
+    }
+    ring.sent[slot] = fval;
+    ring.next = (slot + 1) % COPY_SLOTS;
+    COPIES_DONE.fetch_add(1, Ordering::Relaxed);
+    if fval == 1 {
+        vr_log(&format!("vr: first game frame copied into VR ring ({w}x{h}, fmt={})", fmt.0));
+    }
+
+    let pose_ms = elapsed_ms().saturating_sub(fg_age_ms);
+
+    let mut latest = ring.mailbox.latest.lock().unwrap_or_else(|e| e.into_inner());
+    *latest = Some(SharedFrame {
+        color: dst.clone(),
+        ui: ui_copy.map(|(_, _, udst)| udst.clone()),
+        format,
+        width: w,
+        height: h,
+        depth: latest_depth(),
+        fence_val: fval,
+        pose_ms,
+        slot,
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Dedicated OpenXR + Stereo compute worker thread
+// ---------------------------------------------------------------------------
+
+fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
+    vr_log("vr: starting dedicated OpenXR worker thread");
+    tracing::info!("vr: starting dedicated OpenXR worker thread");
+
+    // Create a dedicated D3D12 direct command queue for OpenXR so vrcompositor
+    // never contends with larp's main graphics queue.
+    let vr_queue: ID3D12CommandQueue = match unsafe {
+        device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            ..Default::default()
+        })
+    } {
+        Ok(q) => q,
+        Err(e) => {
+            vr_log(&format!("vr: failed to create dedicated D3D12 queue: {e}"));
+            tracing::warn!(error = %e, "vr: failed to create dedicated D3D12 queue");
+            return;
+        }
+    };
+    vr_log("vr: dedicated D3D12 queue created");
+
+    let eye_scale = EYE_SCALE_X100.load(Ordering::Relaxed) as f32 * 0.01;
+    let mut xr = match OpenXrSession::new(&device, &vr_queue, eye_scale) {
+        Ok(s) => s,
+        Err(e) => {
+            vr_log(&format!("vr: OpenXR init failed: {e}"));
+            tracing::warn!(error = %e, "vr: OpenXR init failed; continuing in flat mode");
+            return;
+        }
+    };
+    vr_log(&format!(
+        "vr: OpenXR session created: eye={}x{}, fmt={}, uav={}, images={}",
+        xr.eyes[0].width,
+        xr.eyes[0].height,
+        xr.eyes[0].format.0,
+        xr.eyes[0].uav_capable,
+        xr.eyes[0].images.len()
+    ));
+
+    let eye_w = xr.eyes[0].width;
+    let eye_h = xr.eyes[0].height;
+    let need_staging = !xr.eyes[0].uav_capable;
+    let mut stereo = match StereoResources::new(&device, eye_w, eye_h, 1920, 1080, need_staging, xr.eyes[0].format) {
+        Ok(s) => s,
+        Err(e) => {
+            vr_log(&format!("vr: stereo pipeline init failed: {e}"));
+            tracing::warn!(error = %e, "vr: stereo pipeline init failed");
+            return;
+        }
+    };
+    vr_log("vr: stereo resources created");
+
+    let (allocator, list, fence, fence_event) = match unsafe {
+        let alloc: ID3D12CommandAllocator = device
+            .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+            .map_err(|e| format!("alloc: {e}"))
+            .and_then(|a| Ok(a))
+            .unwrap();
+        let list: ID3D12GraphicsCommandList = device
+            .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
+            .unwrap();
+        let _ = list.Close();
+        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        let ev = windows::Win32::System::Threading::CreateEventW(None, false, false, None).unwrap();
+        Ok::<_, String>((alloc, list, fence, ev))
+    } {
+        Ok(t) => t,
+        Err(e) => {
+            tracing::warn!(error = %e, "vr: worker D3D12 objects failed");
+            return;
+        }
+    };
+
+    HEAD_LIVE.store(true, Ordering::Release);
+    let mut fence_val = 0u64;
+    let mut ref_quat: Option<XrQuaternionf> = None;
+    let mut overlay_ref_quat: Option<XrQuaternionf> = None;
+    let mut last_ypr: Option<(f32, f32)> = None;
+    let mut last_game_pitch: Option<f32> = None;
+    let mut last_atw_pitch: f32 = 0.0;
+    let mut pitch_still_frames: u32 = 0;
+    let mut recenter_was_down = false;
+
+    loop {
+        if xr.exit_requested {
+            tracing::info!("vr: OpenXR exit requested; stopping VR worker");
+            break;
+        }
+
+        // Poll F8 recenter hotkey.
+        let vk = RECENTER_VK.load(Ordering::Relaxed);
+        let down = unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 };
+        if down && !recenter_was_down {
+            RECENTER_REQ.store(true, Ordering::Release);
+            tracing::info!("vr: recentering headset view (F8)");
+        }
+        recenter_was_down = down;
+
+        let frame = match xr.begin_frame() {
+            Ok(Some(f)) => f,
+            Ok(None) => {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+            Err(e) => {
+                vr_log(&format!("vr: OpenXR begin_frame failed: {e}"));
+                tracing::warn!(error = %e, "vr: OpenXR begin_frame failed");
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+        };
+
+        // Poll OpenXR VR controllers (sticks, triggers, grips, buttons) into shared gamepad state.
+        {
+            let cs = xr.poll_controllers();
+            *VR_CONTROLLER.lock().unwrap_or_else(|e| e.into_inner()) = cs;
+        }
+
+        let head_q = q_norm(frame.views[0].pose.orientation);
+        let now_ms = elapsed_ms();
+        record_pose_sample(now_ms, head_q);
+        let overlay_open = crate::overlay::shown();
+        let mode = DISPLAY_MODE.load(Ordering::Relaxed);
+        if RECENTER_REQ.swap(false, Ordering::AcqRel) || ref_quat.is_none() {
+            ref_quat = Some(head_q);
+            if overlay_open {
+                overlay_ref_quat = Some(head_q);
+            }
+            last_ypr = None;
+            clear_head_delta();
+        }
+        // When the F10 overlay opens, anchor it directly in front of the user's current gaze
+        // as a room-fixed panel; on close, resync so VR resumes immediately.
+        if overlay_open {
+            if overlay_ref_quat.is_none() {
+                overlay_ref_quat = Some(head_q);
+                clear_head_delta();
+            }
+        } else if overlay_ref_quat.is_some() {
+            overlay_ref_quat = None;
+            last_ypr = None;
+            clear_head_delta();
+        }
+        let active_ref = if overlay_open {
+            overlay_ref_quat.unwrap_or(head_q)
+        } else {
+            ref_quat.unwrap_or(XrQuaternionf::IDENTITY)
+        };
+        let rel_q = q_norm(q_mul(q_conj(active_ref), head_q));
+        let (yaw, pitch, roll) = quat_to_ypr(rel_q);
+
+        let head_on = mode == 0 && camera_hook_recently_live() && !overlay_open;
+        let rot_mat = if head_on && frame.orientation_valid {
+            let dead_rad = (HEAD_DEAD_X100.load(Ordering::Relaxed) as f32 * 0.01).to_radians();
+            let gain = head_gain();
+            let mut dp_add = 0.0f32;
+            let mut dy_add = 0.0f32;
+            if let Some((ly, lp)) = last_ypr {
+                let dy = wrap_pi(yaw - ly);
+                let dp = pitch - lp;
+                if dp.abs() < 0.0025 {
+                    pitch_still_frames = pitch_still_frames.saturating_add(1);
+                } else {
+                    pitch_still_frames = 0;
+                }
+                if dy.abs() > dead_rad || dp.abs() > dead_rad {
+                    dy_add = dy * gain;
+                    dp_add = dp * gain;
+                    last_ypr = Some((yaw, pitch));
+                }
+            } else {
+                last_ypr = Some((yaw, pitch));
+                pitch_still_frames = 0;
+            }
+            // Critically-damped horizon pitch lock: only corrects drift AFTER head pitch settles
+            // (~150 ms still) and compares `last_game_pitch` against the time-aligned `last_atw_pitch`,
+            // so active up/down head movement is 100% pure `dp` with ZERO bounce or overshoot, while
+            // post-fight/animation pitch offsets still smoothly settle back to the true horizon!
+            if pitch_still_frames >= 12 {
+                if let Some(gp) = last_game_pitch {
+                    let err = (last_atw_pitch - gp).clamp(-1.2, 1.2);
+                    if err.abs() > 0.03 {
+                        let corr = (err * 0.045).clamp(-0.025, 0.025);
+                        dp_add += corr * gain;
+                    }
+                }
+            }
+            if dy_add != 0.0 || dp_add != 0.0 {
+                let dy_u = (dy_add * 1e6).round().clamp(-1_500_000.0, 1_500_000.0) as i32;
+                let dp_u = (dp_add * 1e6).round().clamp(-1_500_000.0, 1_500_000.0) as i32;
+                HEAD_DYAW_URAD.fetch_add(dy_u, Ordering::Relaxed);
+                HEAD_DPITCH_URAD.fetch_add(dp_u, Ordering::Relaxed);
+            }
+            // Keep world horizon level on roll; OpenXR ATW handles yaw/pitch reprojection cleanly via render_poses!
+            q_to_mat3(q_from_z_roll(roll))
+        } else {
+            last_ypr = Some((yaw, pitch));
+            pitch_still_frames = 0;
+            // F10 overlay / menus / title screen / 3D Screen mode: room-fixed 3D window.
+            q_to_mat3(rel_q)
+        };
+
+        // Wait for our previous VR frame on `vr_queue` to finish before releasing its `active_slot`
+        // and snapping the next frame.
+        if fence_val > 0 {
+            unsafe {
+                if fence.GetCompletedValue() < fence_val {
+                    let _ = fence.SetEventOnCompletion(fence_val, fence_event);
+                    windows::Win32::System::Threading::WaitForSingleObject(fence_event, 2000);
+                }
+            }
+            mailbox.active_slot.store(u32::MAX, Ordering::Release);
+        }
+
+        // Snapshot latest copied game frame (without holding lock during GPU work) and mark its slot active.
+        let src_snap = {
+            let g = mailbox.latest.lock().unwrap_or_else(|e| e.into_inner());
+            g.as_ref().map(|f| {
+                mailbox.active_slot.store(f.slot as u32, Ordering::Release);
+                (f.color.clone(), f.ui.clone(), f.format, f.width, f.height, f.depth.clone(), f.fence_val, f.pose_ms)
+            })
+        };
+
+        let mut atw_render_q = head_q;
+        if let Some((color, ui_tex, format, src_w, src_h, depth_snap, copy_val, frame_pose_ms)) = src_snap {
+            last_game_pitch = depth_snap.as_ref().and_then(|d| d.game_pitch_rad);
+            // Zero-latency OpenXR ATW: tag this frame with the historical head pose when GTA rendered it
+            // (`frame_pose_ms - eff_atw_ms`). Automatically trims 15 ms when Frame Generation is off
+            // so turning FG off doesn't overshoot.
+            let atw_ms = ATW_DELAY_MS.load(Ordering::Relaxed) as u64;
+            let eff_atw_ms = if crate::dlssfg::generated_each() == 0 {
+                atw_ms.saturating_sub(15)
+            } else {
+                atw_ms
+            };
+            if head_on {
+                atw_render_q = lookup_pose_at(frame_pose_ms.saturating_sub(eff_atw_ms), head_q);
+                last_atw_pitch = quat_to_ypr(atw_render_q).1;
+            }
+            let (rw, rh) = depth_snap
+                .as_ref()
+                .map(|d| (d.render[0].max(1), d.render[1].max(1)))
+                .unwrap_or((src_w.max(1), src_h.max(1)));
+
+            if stereo.rw != rw || stereo.rh != rh {
+                if fence_val > 0 {
+                    unsafe {
+                        if fence.GetCompletedValue() < fence_val {
+                            let _ = fence.SetEventOnCompletion(fence_val, fence_event);
+                            windows::Win32::System::Threading::WaitForSingleObject(fence_event, 2000);
+                        }
+                    }
+                }
+                if let Ok(s) = StereoResources::new(&device, eye_w, eye_h, rw, rh, need_staging, xr.eyes[0].format) {
+                    stereo = s;
+                }
+            }
+
+            let fl = frame.views[0].fov;
+            let fr = frame.views[1].fov;
+            let out_l = (-fl.angleLeft).tan().abs().max(0.1);
+            let in_l = fl.angleRight.tan().abs().max(0.1);
+            let top_l = fl.angleUp.tan().abs().max(0.1);
+            let bot_l = (-fl.angleDown).tan().abs().max(0.1);
+            let in_r = (-fr.angleLeft).tan().abs().max(0.1);
+            let out_r = fr.angleRight.tan().abs().max(0.1);
+            let top_r = fr.angleUp.tan().abs().max(0.1);
+            let bot_r = (-fr.angleDown).tan().abs().max(0.1);
+
+            let aspect = src_w as f32 / src_h.max(1) as f32;
+            let vfov = depth_snap
+                .as_ref()
+                .map(|d| d.fov_rad)
+                .filter(|&f| f.is_finite() && (0.2..=2.8).contains(&f))
+                .unwrap_or(70.0_f32.to_radians());
+            let fixed_tw = FIXED_TW_X1000.load(Ordering::Relaxed) as f32 * 0.001;
+            let fscale = fov_scale();
+            let (tw, th) = if overlay_open {
+                // F10 menu: compact 0.70x panel right in front of you.
+                let th = ((vfov * 0.5).tan() * 0.70).clamp(0.20, 2.0);
+                (th * aspect, th)
+            } else if mode != 0 {
+                // Explicit 3D Screen (Theater) mode with user-chosen screen size.
+                let screen_scale = match mode {
+                    1 => 0.60, // Small
+                    2 => 0.85, // Medium
+                    3 => 1.15, // Large
+                    _ => 1.50, // IMAX
+                };
+                let th = ((vfov * 0.5).tan() * screen_scale).clamp(0.20, 2.5);
+                (th * aspect, th)
+            } else if !head_on {
+                // In-game title/pause menus & cutscenes: 0.70x comfortable floating screen.
+                let th = ((vfov * 0.5).tan() * 0.70).clamp(0.20, 2.0);
+                (th * aspect, th)
+            } else if fixed_tw > 0.1 {
+                (fixed_tw, fixed_tw / aspect)
+            } else {
+                // Exact 1:1 pinhole perspective match to GTA VI's rendered frustum (`th = tan(vfov/2)`,
+                // `tw = th * aspect`). Matching the game's true focal length eliminates fisheye / pupil-swim
+                // distortion on head turns and aligns OpenXR ATW rotation 1:1 with the 3D world!
+                let th = ((vfov * 0.5).tan() * fscale.max(0.5)).clamp(0.25, 2.5);
+                let tw = (th * aspect).clamp(0.35, 3.0);
+                (tw, th)
+            };
+
+            let ipd_m = (IPD_MM_X10.load(Ordering::Relaxed) as f32 * 0.0001) * world_scale();
+            let f_eye = (eye_w as f32 * 0.5) / tw;
+            let k = f_eye * ipd_m;
+            let cap = (CAP_PX.load(Ordering::Relaxed) as f32) * (eye_w as f32 / 1920.0);
+
+            let is_hdr = matches!(
+                format,
+                windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R10G10B10A2_UNORM
+                    | windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16B16A16_FLOAT
+            ) && crate::hdr::hdr_enabled();
+
+            let mut flags = 0u32;
+            if is_hdr {
+                flags |= F_HDR;
+            }
+            if HOLE_MIRROR.load(Ordering::Relaxed) {
+                flags |= F_HOLE_MIRROR;
+            }
+            if CATMULL_ROM.load(Ordering::Relaxed) {
+                flags |= F_CATMULL_ROM;
+            }
+            if depth_snap.as_ref().is_none_or(|d| d.depth_inverted) {
+                flags |= F_DEPTH_INVERTED;
+            }
+            if EDGE_GUIDE.load(Ordering::Relaxed) {
+                flags |= F_EDGE_GUIDE;
+            }
+            if depth_snap.is_none() || ipd_m <= 1e-5 {
+                flags |= F_FLAT;
+            }
+            if ui_tex.is_some() {
+                flags |= F_HAS_UI;
+            }
+            if xr.eyes[0].format != windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM_SRGB {
+                flags |= F_OUT_LINEAR;
+            }
+
+            let constants = StereoConstants {
+                src_w,
+                src_h,
+                rw,
+                rh,
+                eye_w,
+                eye_h,
+                sx: src_w as f32 / rw as f32,
+                sy: src_h as f32 / rh as f32,
+                near_z: depth_snap.as_ref().map_or(0.05, |d| d.near.max(0.001)),
+                k,
+                cap,
+                tw,
+                th,
+                out_l,
+                in_l,
+                top_l,
+                bot_l,
+                in_r,
+                out_r,
+                top_r,
+                bot_r,
+                rot: rot_mat,
+                sharp: sharpness(),
+                white_nits: 250.0,
+                gamma_lift: gamma_lift(),
+                edge_fade: (EDGE_FADE_X10.load(Ordering::Relaxed) as f32 * 0.1).to_radians(),
+                roll_rad: if head_on { roll } else { 0.0 },
+                hud_pull: 0.0,
+                flags,
+                tag_hi: 0,
+                far_z: depth_snap.as_ref().map_or(10000.0, |d| d.far.max(1.0)),
+                conv_px: if stereo_converged() && (flags & F_FLAT) == 0 { (k / 3.0).min(cap * 0.45) } else { 0.0 },
+            };
+
+            let xr_eye_l = &xr.eyes[0].images[frame.image_indices[0] as usize];
+            let xr_eye_r = &xr.eyes[1].images[frame.image_indices[1] as usize];
+
+            let rec = (|| -> Result<(), String> {
+                unsafe {
+                    allocator.Reset().map_err(|e| format!("alloc reset: {e}"))?;
+                    list.Reset(&allocator, None).map_err(|e| format!("list reset: {e}"))?;
+                }
+                stereo.record(
+                    &device,
+                    &list,
+                    &color,
+                    depth_snap.as_ref().map(|d| &d.depth),
+                    ui_tex.as_ref(),
+                    [xr_eye_l, xr_eye_r],
+                    constants,
+                )?;
+                unsafe { list.Close().map_err(|e| format!("list close: {e}")) }
+            })();
+
+            if let Err(e) = rec {
+                vr_log(&format!("vr: stereo record failed: {e}"));
+                tracing::warn!(error = %e, "vr: stereo record failed");
+            } else {
+                fence_val += 1;
+                unsafe {
+                    // GPU-side wait for the copy from Host::present to finish before CS reads `color`.
+                    let _ = vr_queue.Wait(&mailbox.copy_fence, copy_val);
+                    if let Ok(cmd_list) = list.cast() {
+                        vr_queue.ExecuteCommandLists(&[Some(cmd_list)]);
+                        let _ = vr_queue.Signal(&fence, fence_val);
+                    }
+                }
+                let n = FRAMES_SUBMITTED.fetch_add(1, Ordering::Relaxed) + 1;
+                if n == 1 || n % 300 == 0 {
+                    let copied = COPIES_DONE.load(Ordering::Relaxed);
+                    let skipped = COPIES_SKIPPED.load(Ordering::Relaxed);
+                    vr_log(&format!(
+                        "vr: submitted frame #{n} (src={src_w}x{src_h}, eye={eye_w}x{eye_h}, depth={}, copied={copied}, skipped={skipped})",
+                        depth_snap.is_some()
+                    ));
+                    tracing::info!(src_w, src_h, eye_w, eye_h, "vr: stereo frame submitted to OpenXR");
+                }
+            }
+        }
+
+        let mut render_poses = [frame.views[0].pose, frame.views[1].pose];
+        if head_on {
+            render_poses[0].orientation = atw_render_q;
+            render_poses[1].orientation = atw_render_q;
+        }
+        if let Err(e) = xr.end_frame(&frame, render_poses) {
+            vr_log(&format!("vr: OpenXR end_frame failed: {e}"));
+            tracing::warn!(error = %e, "vr: OpenXR end_frame failed");
+        } else {
+            static LOGGED_END: AtomicBool = AtomicBool::new(false);
+            if !LOGGED_END.swap(true, Ordering::Relaxed) {
+                vr_log("vr: first xrEndFrame succeeded!");
+            }
+        }
+    }
+
+    HEAD_LIVE.store(false, Ordering::Release);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quat_ypr_identity_and_yaw_sign() {
+        let (y, p, r) = quat_to_ypr(XrQuaternionf::IDENTITY);
+        assert!(y.abs() < 1e-5 && p.abs() < 1e-5 && r.abs() < 1e-5);
+
+        let half = 30.0_f32.to_radians() * 0.5;
+        let q_left = XrQuaternionf { x: 0.0, y: half.sin(), z: 0.0, w: half.cos() };
+        let (yl, pl, rl) = quat_to_ypr(q_left);
+        assert!((yl - 30.0_f32.to_radians()).abs() < 1e-4);
+        assert!(pl.abs() < 1e-4 && rl.abs() < 1e-4);
+
+        let half_p = 20.0_f32.to_radians() * 0.5;
+        let q_up = XrQuaternionf { x: half_p.sin(), y: 0.0, z: 0.0, w: half_p.cos() };
+        let (yu, pu, ru) = quat_to_ypr(q_up);
+        assert!((pu - 20.0_f32.to_radians()).abs() < 1e-4);
+        assert!(yu.abs() < 1e-4 && ru.abs() < 1e-4);
+
+        // Rotate +30 deg around +Z (tilt head left): roll should be +30 deg,
+        // and `rot = R_z(+30)` maps head's +X ray to (+cos 30, +sin 30, 0) to keep horizon level.
+        let half_r = 30.0_f32.to_radians() * 0.5;
+        let q_tilt_left = XrQuaternionf { x: 0.0, y: 0.0, z: half_r.sin(), w: half_r.cos() };
+        let (yr, pr, rr) = quat_to_ypr(q_tilt_left);
+        assert!((rr - 30.0_f32.to_radians()).abs() < 1e-4, "expected +30 deg roll, got {}", rr.to_degrees());
+        assert!(yr.abs() < 1e-4 && pr.abs() < 1e-4);
+        let rot = q_to_mat3(q_from_z_roll(rr));
+        // rot * (1, 0, 0) = (rot[0], rot[3], rot[6]) -> (+cos 30, +sin 30, 0)
+        assert!((rot[0] - 30.0_f32.to_radians().cos()).abs() < 1e-4);
+        assert!((rot[3] - 30.0_f32.to_radians().sin()).abs() < 1e-4);
+    }
+}
