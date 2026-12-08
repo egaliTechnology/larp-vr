@@ -39,6 +39,7 @@ pub mod runtime;
 pub mod mapmouse;
 pub mod settings;
 pub mod vehicle;
+pub mod vrcam;
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};

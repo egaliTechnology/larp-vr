@@ -69,6 +69,8 @@ pub(super) enum VrOpt {
     StereoMode,
     FovScale,
     HeadTracking,
+    SixDof,
+    MotionControls,
     HeadGain,
     AtwDelay,
     Recenter,
@@ -112,6 +114,8 @@ fn vr_values(opt: VrOpt) -> Option<(usize, usize)> {
         VrOpt::StereoMode => Some((2, usize::from(vr::stereo_converged()))),
         VrOpt::FovScale => Some((VR_FOV_STEPS.len(), nearest_f32(VR_FOV_STEPS, vr::fov_scale()))),
         VrOpt::HeadTracking => Some((5, vr::display_mode() as usize)),
+        VrOpt::SixDof => Some((2, usize::from(vr::six_dof()))),
+        VrOpt::MotionControls => Some((2, usize::from(vr::motion_controls()))),
         VrOpt::HeadGain => Some((VR_GAIN_STEPS.len(), nearest_f32(VR_GAIN_STEPS, vr::head_gain()))),
         VrOpt::AtwDelay => Some((VR_ATW_STEPS.len(), nearest_u32(VR_ATW_STEPS, vr::atw_delay_ms()))),
         VrOpt::Recenter => None,
@@ -133,6 +137,8 @@ fn vr_set(opt: VrOpt, to: usize) {
         VrOpt::StereoMode => vr::set_stereo_converged(to != 0),
         VrOpt::FovScale => vr::set_fov_scale(VR_FOV_STEPS[to.min(VR_FOV_STEPS.len() - 1)]),
         VrOpt::HeadTracking => vr::set_display_mode(to as u32),
+        VrOpt::SixDof => vr::set_six_dof(to != 0),
+        VrOpt::MotionControls => vr::set_motion_controls(to != 0),
         VrOpt::HeadGain => vr::set_head_gain(VR_GAIN_STEPS[to.min(VR_GAIN_STEPS.len() - 1)]),
         VrOpt::AtwDelay => vr::set_atw_delay_ms(VR_ATW_STEPS[to.min(VR_ATW_STEPS.len() - 1)]),
         VrOpt::Recenter => vr::recenter(),
@@ -153,6 +159,8 @@ fn vr_default_idx(opt: VrOpt) -> usize {
         VrOpt::StereoMode => 0,
         VrOpt::FovScale => nearest_f32(VR_FOV_STEPS, 1.20),
         VrOpt::HeadTracking => 0,
+        VrOpt::SixDof => 1,
+        VrOpt::MotionControls => 1,
         VrOpt::HeadGain => nearest_f32(VR_GAIN_STEPS, 1.50),
         VrOpt::AtwDelay => nearest_u32(VR_ATW_STEPS, 35),
         VrOpt::Recenter => 0,
@@ -190,6 +198,8 @@ fn vr_choice_labels(opt: VrOpt) -> Vec<String> {
             "3D Screen (Large)".into(),
             "3D Screen (IMAX)".into(),
         ],
+        VrOpt::SixDof => vec!["Off (3DoF)".into(), "On (In-Engine 6DoF)".into()],
+        VrOpt::MotionControls => vec!["Off".into(), "On (Gun Aim + Fist Punch)".into()],
         VrOpt::HeadGain => VR_GAIN_STEPS.iter().map(|&v| format!("{v:.2}x")).collect(),
         VrOpt::AtwDelay => VR_ATW_STEPS
             .iter()
@@ -227,6 +237,14 @@ fn vr_label_and_about(opt: VrOpt) -> (&'static str, &'static str) {
         VrOpt::HeadTracking => (
             "VR Display Mode",
             "VR (Head Tracked) is the default. Or choose a room-fixed 3D Screen (Small / Medium / Large / IMAX).",
+        ),
+        VrOpt::SixDof => (
+            "6DoF Head Position",
+            "Moves the in-game 3D camera when you lean, crouch, or step in real life (with 1 cm TAA dead zone).",
+        ),
+        VrOpt::MotionControls => (
+            "Motion Controls (Guns/Fists)",
+            "Point your right VR controller to aim while holding LT/RT, and swing either fist fast to punch (B).",
         ),
         VrOpt::HeadGain => (
             "Head Tracking Speed",
@@ -443,6 +461,8 @@ fn tabs(s: &State) -> Vec<Tab> {
         }
         cam_items.extend([
             Item::Vr(VrOpt::HeadTracking),
+            Item::Vr(VrOpt::SixDof),
+            Item::Vr(VrOpt::MotionControls),
             Item::Vr(VrOpt::HeadGain),
             Item::Vr(VrOpt::AtwDelay),
             Item::Vr(VrOpt::Recenter),

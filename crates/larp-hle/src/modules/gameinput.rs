@@ -1799,7 +1799,7 @@ mod host {
         if vr.a {
             buttons |= A;
         }
-        if vr.b {
+        if vr.b || larp_gpu::vr::punch_active() {
             buttons |= B;
         }
         if vr.x {

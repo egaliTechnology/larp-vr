@@ -70,7 +70,9 @@ const XR_TYPE_SYSTEM_GET_INFO: i32 = 4;
 const XR_TYPE_SESSION_CREATE_INFO: i32 = 8;
 const XR_TYPE_SWAPCHAIN_CREATE_INFO: i32 = 9;
 const XR_TYPE_REFERENCE_SPACE_CREATE_INFO: i32 = 37;
+const XR_TYPE_ACTION_SPACE_CREATE_INFO: i32 = 38;
 const XR_TYPE_VIEW_CONFIGURATION_VIEW: i32 = 41;
+const XR_TYPE_SPACE_LOCATION: i32 = 42;
 const XR_TYPE_EVENT_DATA_BUFFER: i32 = 16;
 const XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED: i32 = 18;
 const XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING: i32 = 17;
@@ -100,6 +102,7 @@ const XR_TYPE_ACTIONS_SYNC_INFO: i32 = 61;
 const XR_ACTION_TYPE_BOOLEAN_INPUT: i32 = 1;
 const XR_ACTION_TYPE_FLOAT_INPUT: i32 = 2;
 const XR_ACTION_TYPE_VECTOR2F_INPUT: i32 = 3;
+const XR_ACTION_TYPE_POSE_INPUT: i32 = 4;
 
 // XR_KHR_D3D12_enable structure types
 const XR_TYPE_GRAPHICS_BINDING_D3D12_KHR: i32 = 1000028000;
@@ -129,6 +132,8 @@ const XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT: XrFlags64 = 0x0000_0010;
 
 const XR_VIEW_STATE_ORIENTATION_VALID_BIT: XrFlags64 = 0x0000_0001;
 const XR_VIEW_STATE_POSITION_VALID_BIT: XrFlags64 = 0x0000_0002;
+const XR_SPACE_LOCATION_ORIENTATION_VALID_BIT: XrFlags64 = 0x0000_0001;
+const XR_SPACE_LOCATION_POSITION_VALID_BIT: XrFlags64 = 0x0000_0002;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -529,6 +534,23 @@ struct XrActionStateVector2f {
     isActive: XrBool32,
 }
 
+#[repr(C)]
+struct XrActionSpaceCreateInfo {
+    ty: i32,
+    next: *const c_void,
+    action: XrAction,
+    subactionPath: XrPath,
+    poseInActionSpace: XrPosef,
+}
+
+#[repr(C)]
+struct XrSpaceLocation {
+    ty: i32,
+    next: *mut c_void,
+    locationFlags: XrFlags64,
+    pose: XrPosef,
+}
+
 // Function pointer typedefs
 type PfnVoid = unsafe extern "system" fn();
 type PfnGetInstanceProcAddr = unsafe extern "system" fn(XrInstance, *const c_char, *mut Option<PfnVoid>) -> XrResult;
@@ -572,6 +594,10 @@ type PfnGetActionStateFloat =
     unsafe extern "system" fn(XrSession, *const XrActionStateGetInfo, *mut XrActionStateFloat) -> XrResult;
 type PfnGetActionStateVector2f =
     unsafe extern "system" fn(XrSession, *const XrActionStateGetInfo, *mut XrActionStateVector2f) -> XrResult;
+type PfnCreateActionSpace =
+    unsafe extern "system" fn(XrSession, *const XrActionSpaceCreateInfo, *mut XrSpace) -> XrResult;
+type PfnLocateSpace =
+    unsafe extern "system" fn(XrSpace, XrSpace, XrTime, *mut XrSpaceLocation) -> XrResult;
 
 struct Functions {
     destroy_instance: PfnDestroyInstance,
@@ -606,6 +632,8 @@ struct Functions {
     get_bool: PfnGetActionStateBoolean,
     get_float: PfnGetActionStateFloat,
     get_vec2: PfnGetActionStateVector2f,
+    create_action_space: PfnCreateActionSpace,
+    locate_space: PfnLocateSpace,
 }
 
 unsafe fn load_proc<T>(get_proc: PfnGetInstanceProcAddr, instance: XrInstance, name: &CStr) -> Result<T, String> {
@@ -688,7 +716,7 @@ pub struct AcquiredFrame {
     pub image_indices: [u32; 2],
 }
 
-/// Polled VR controller sticks, triggers, grips, and face/menu buttons (gamepad-style).
+/// Polled VR controller sticks, triggers, grips, face/menu buttons, and 6DoF hand poses.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct VrControllerState {
     pub active: bool,
@@ -707,6 +735,12 @@ pub struct VrControllerState {
     pub left_stick_click: bool,
     pub right_stick_click: bool,
     pub menu: bool,
+    pub left_pos: XrVector3f,
+    pub left_pos_valid: bool,
+    pub right_pos: XrVector3f,
+    pub right_pos_valid: bool,
+    pub right_aim_quat: XrQuaternionf,
+    pub right_aim_valid: bool,
 }
 
 struct ControllerActions {
@@ -724,6 +758,10 @@ struct ControllerActions {
     btn_x: XrAction,
     btn_y: XrAction,
     btn_menu: XrAction,
+    left_pose: XrAction,
+    right_pose: XrAction,
+    left_space: XrSpace,
+    right_space: XrSpace,
 }
 
 /// Live OpenXR D3D12 session.
@@ -828,6 +866,8 @@ impl OpenXrSession {
                     get_bool: load_proc(get_proc, instance, c"xrGetActionStateBoolean")?,
                     get_float: load_proc(get_proc, instance, c"xrGetActionStateFloat")?,
                     get_vec2: load_proc(get_proc, instance, c"xrGetActionStateVector2f")?,
+                    create_action_space: load_proc(get_proc, instance, c"xrCreateActionSpace")?,
+                    locate_space: load_proc(get_proc, instance, c"xrLocateSpace")?,
                 })
             }
         };
@@ -1360,8 +1400,8 @@ impl OpenXrSession {
         Ok(())
     }
 
-    /// Syncs the OpenXR action set and returns the latest VR controller sticks, triggers, grips, and buttons.
-    pub fn poll_controllers(&self) -> VrControllerState {
+    /// Syncs the OpenXR action set and returns the latest VR controller sticks, triggers, grips, buttons, and hand poses.
+    pub fn poll_controllers(&self, display_time: XrTime) -> VrControllerState {
         let Some(ref a) = self.actions else {
             return VrControllerState::default();
         };
@@ -1432,6 +1472,27 @@ impl OpenXrSession {
                 false
             }
         };
+        let locate = |space: XrSpace| -> (XrPosef, bool, bool) {
+            if space == XR_NULL_HANDLE || display_time == 0 {
+                return (XrPosef::IDENTITY, false, false);
+            }
+            let mut loc = XrSpaceLocation {
+                ty: XR_TYPE_SPACE_LOCATION,
+                next: ptr::null_mut(),
+                locationFlags: 0,
+                pose: XrPosef::IDENTITY,
+            };
+            if xr_succeeded(unsafe { (self.fns.locate_space)(space, self.space, display_time, &mut loc) }) {
+                let pos_ok = (loc.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) != 0;
+                let ori_ok = (loc.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) != 0;
+                if pos_ok || ori_ok {
+                    any_active.set(true);
+                }
+                (loc.pose, pos_ok, ori_ok)
+            } else {
+                (XrPosef::IDENTITY, false, false)
+            }
+        };
 
         let (left_x, left_y) = get_v2(a.left_stick);
         let (right_x, right_y) = get_v2(a.right_stick);
@@ -1446,6 +1507,8 @@ impl OpenXrSession {
         let left_stick_click = get_b(a.left_stick_click);
         let right_stick_click = get_b(a.right_stick_click);
         let menu = get_b(a.btn_menu);
+        let (left_pose, left_pos_valid, _) = locate(a.left_space);
+        let (right_pose, right_pos_valid, right_aim_valid) = locate(a.right_space);
 
         VrControllerState {
             active: any_active.get(),
@@ -1464,6 +1527,12 @@ impl OpenXrSession {
             left_stick_click,
             right_stick_click,
             menu,
+            left_pos: left_pose.position,
+            left_pos_valid,
+            right_pos: right_pose.position,
+            right_pos_valid,
+            right_aim_quat: right_pose.orientation,
+            right_aim_valid,
         }
     }
 }
@@ -1515,7 +1584,29 @@ fn init_controller_actions(
         Ok(act)
     };
 
+    let make_space = |action: XrAction, label: &str| -> XrSpace {
+        let ci = XrActionSpaceCreateInfo {
+            ty: XR_TYPE_ACTION_SPACE_CREATE_INFO,
+            next: ptr::null(),
+            action,
+            subactionPath: XR_NULL_PATH,
+            poseInActionSpace: XrPosef::IDENTITY,
+        };
+        let mut sp: XrSpace = XR_NULL_HANDLE;
+        let r = unsafe { (fns.create_action_space)(session, &ci, &mut sp) };
+        if xr_succeeded(r) && sp != XR_NULL_HANDLE {
+            sp
+        } else {
+            super::vr_log(&format!("vr: xrCreateActionSpace({label}) failed: {r}"));
+            XR_NULL_HANDLE
+        }
+    };
+
     let res = (|| -> Result<ControllerActions, String> {
+        let left_pose = make_action(b"left_pose", b"Left Hand Pose", XR_ACTION_TYPE_POSE_INPUT)?;
+        let right_pose = make_action(b"right_pose", b"Right Hand Aim Pose", XR_ACTION_TYPE_POSE_INPUT)?;
+        let left_space = make_space(left_pose, "left_pose");
+        let right_space = make_space(right_pose, "right_pose");
         let a = ControllerActions {
             set,
             left_stick: make_action(b"left_stick", b"Left Stick", XR_ACTION_TYPE_VECTOR2F_INPUT)?,
@@ -1531,6 +1622,10 @@ fn init_controller_actions(
             btn_x: make_action(b"btn_x", b"X Button", XR_ACTION_TYPE_BOOLEAN_INPUT)?,
             btn_y: make_action(b"btn_y", b"Y Button", XR_ACTION_TYPE_BOOLEAN_INPUT)?,
             btn_menu: make_action(b"btn_menu", b"Menu Button", XR_ACTION_TYPE_BOOLEAN_INPUT)?,
+            left_pose,
+            right_pose,
+            left_space,
+            right_space,
         };
 
         let suggest = |profile: &str, pairs: &[(XrAction, &str)]| {
@@ -1567,6 +1662,8 @@ fn init_controller_actions(
             (a.btn_x, "/user/hand/left/input/x/click"),
             (a.btn_y, "/user/hand/left/input/y/click"),
             (a.btn_menu, "/user/hand/left/input/menu/click"),
+            (a.left_pose, "/user/hand/left/input/grip/pose"),
+            (a.right_pose, "/user/hand/right/input/aim/pose"),
         ]);
 
         // Valve Index Controllers (Knuckles)
@@ -1583,6 +1680,8 @@ fn init_controller_actions(
             (a.btn_b, "/user/hand/right/input/b/click"),
             (a.btn_x, "/user/hand/left/input/a/click"),
             (a.btn_y, "/user/hand/left/input/b/click"),
+            (a.left_pose, "/user/hand/left/input/grip/pose"),
+            (a.right_pose, "/user/hand/right/input/aim/pose"),
         ]);
 
         // Windows Mixed Reality / HP Reverb G2
@@ -1597,6 +1696,8 @@ fn init_controller_actions(
             (a.right_grip, "/user/hand/right/input/squeeze/click"),
             (a.btn_menu, "/user/hand/left/input/menu/click"),
             (a.btn_b, "/user/hand/right/input/menu/click"),
+            (a.left_pose, "/user/hand/left/input/grip/pose"),
+            (a.right_pose, "/user/hand/right/input/aim/pose"),
         ]);
 
         // HTC Vive Wands
@@ -1611,6 +1712,17 @@ fn init_controller_actions(
             (a.right_grip, "/user/hand/right/input/squeeze/click"),
             (a.btn_menu, "/user/hand/left/input/menu/click"),
             (a.btn_b, "/user/hand/right/input/menu/click"),
+            (a.left_pose, "/user/hand/left/input/grip/pose"),
+            (a.right_pose, "/user/hand/right/input/aim/pose"),
+        ]);
+
+        // Generic OpenXR Simple Controller fallback (poses + triggers/menu)
+        suggest("/interaction_profiles/khr/simple_controller", &[
+            (a.left_trigger, "/user/hand/left/input/select/click"),
+            (a.right_trigger, "/user/hand/right/input/select/click"),
+            (a.btn_menu, "/user/hand/left/input/menu/click"),
+            (a.left_pose, "/user/hand/left/input/grip/pose"),
+            (a.right_pose, "/user/hand/right/input/aim/pose"),
         ]);
 
         let attach = XrSessionActionSetsAttachInfo {
@@ -1645,6 +1757,12 @@ impl Drop for OpenXrSession {
                 }
             }
             if let Some(a) = self.actions.take() {
+                if a.left_space != XR_NULL_HANDLE {
+                    let _ = (self.fns.destroy_space)(a.left_space);
+                }
+                if a.right_space != XR_NULL_HANDLE {
+                    let _ = (self.fns.destroy_space)(a.right_space);
+                }
                 if a.set != XR_NULL_HANDLE {
                     let _ = (self.fns.destroy_action_set)(a.set);
                 }
@@ -1688,6 +1806,8 @@ mod tests {
         assert_eq!(size_of::<XrActionStateFloat>(), 40);
         assert_eq!(size_of::<XrActionStateVector2f>(), 48);
         assert_eq!(size_of::<XrActiveActionSet>(), 16);
+        assert_eq!(size_of::<XrActionSpaceCreateInfo>(), 64);
+        assert_eq!(size_of::<XrSpaceLocation>(), 56);
         assert_eq!(xr_make_version(1, 0, 34), (1u64 << 48) | 34u64);
     }
 }
