@@ -1266,13 +1266,148 @@ pub fn render_phases_create(blake3_hex: &str, base: usize) {
 
 /// `frame_game_state_ingame_tick_q` as it was.
 static INGAME_TICK: AtomicUsize = AtomicUsize::new(0);
+static INGAME_IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
+/// `fwTimer::sm_bUserPause` in GTA VI (1.0.2.1): setting to 1 for Pass 1 of Synced Sequential
+/// Stereo freezes simulation (`dt = 0`) so Left and Right eyes render the exact same world instant!
+const USER_PAUSE_RVA: usize = 0x0ABB_E2E0;
+/// `fwTimer`'s `seconds_per_tick` (`1.0 / QPC_freq`, multiplied into raw QPC delta at `0x0222_66D4`
+/// BEFORE any `sm_fTimeScale <= 1.0` clamp): doubling this on Pass 0 gives exact 1.00x real-time
+/// speed across `(Pass 0 = 2*dt, Pass 1 = 0)`!
+const TIMER_SEC_PER_TICK_RVA: usize = 0x09E4_F5C0;
+const TIMER_CAP_RVAS: [usize; 2] = [0x0684_7660, 0x0684_9844];
+const TIMER_MS_RVA: usize = 0x0ABB_EF40;
+const TIMER_STEP_RVA: usize = 0x0ABB_EF4C;
+static SAVED_BASE_SPT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static SAVED_BASE_CAPS: [std::sync::atomic::AtomicU32; 2] = [
+    std::sync::atomic::AtomicU32::new(0),
+    std::sync::atomic::AtomicU32::new(0),
+];
+static LOGGED_SYNCED_TIMER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SYNCED_MEAS: std::sync::Mutex<Option<(std::time::Instant, u32, u32)>> = std::sync::Mutex::new(None);
+/// Closed-loop Synced Sequential speed controller: `(last_t, last_game_ms, current_mult)`.
+static SYNCED_CTRL: std::sync::Mutex<(Option<(std::time::Instant, u32)>, f32)> =
+    std::sync::Mutex::new((None, 1.45));
 
 /// In place of `frame_game_state_ingame_tick_q(state)`: the function,
 /// between the driver's sleep with the start of a frame's simulation and
-/// that simulation's end (`larp_gpu::reflex`).
+/// that simulation's end (`larp_gpu::reflex`), plus Synced Sequential Stereo's
+/// alternating live / frozen simulation pass when `LARP_VR_STEREO=synced` is active.
 extern "system" fn ingame_ticking(state: usize) -> usize {
     // SAFETY: the function as it was; its caller passes the state alone.
     let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(INGAME_TICK.load(Ordering::Acquire)) };
+    let base = INGAME_IMAGE_BASE.load(Ordering::Acquire);
+    let synced_live = base != 0
+        && larp_gpu::vr::active()
+        && larp_gpu::vr::stereo_synced()
+        && larp_gpu::vr::head_tracking_live();
+
+    if base != 0 {
+        let spt_ptr = (base + TIMER_SEC_PER_TICK_RVA) as *mut f32;
+        if synced_live {
+            // Capture base `seconds_per_tick` (0x09E4_F5C0) and `UpdateSingleTimer`'s 1/30 s clamps
+            // (0x0684_7660, 0x0684_9844) once, then alternate `seconds_per_tick` between:
+            //   - Pass 0 (Left eye):  `2.0 * base_spt` -> advances simulation by `2 * dt`
+            //   - Pass 1 (Right eye): `0.0`            -> freezes simulation (`dt = 0`) WITHOUT
+            //     ever touching `USER_PAUSE`, so GTA VI's audio engine NEVER pauses or stutters!
+            let mut base_bits = SAVED_BASE_SPT.load(Ordering::Acquire);
+            if base_bits == 0 {
+                let cur = unsafe { spt_ptr.read_volatile() };
+                if cur.is_finite() && cur > 0.0 && cur < 1.0 {
+                    base_bits = cur.to_bits();
+                    SAVED_BASE_SPT.store(base_bits, Ordering::Release);
+                }
+            }
+            for (i, &rva) in TIMER_CAP_RVAS.iter().enumerate() {
+                let cap_ptr = (base + rva) as *mut f32;
+                let mut cb = SAVED_BASE_CAPS[i].load(Ordering::Acquire);
+                if cb == 0 {
+                    let cur = unsafe { cap_ptr.read_volatile() };
+                    if cur.is_finite() && (0.01..=0.1).contains(&cur) {
+                        cb = cur.to_bits();
+                        SAVED_BASE_CAPS[i].store(cb, Ordering::Release);
+                    }
+                }
+                if cb != 0 {
+                    unsafe { cap_ptr.write_volatile(f32::from_bits(cb) * 2.0) };
+                }
+            }
+            let pause_ptr = (base + USER_PAUSE_RVA) as *const u8;
+            let real_paused = unsafe { pause_ptr.read_volatile() } != 0;
+            if !real_paused && base_bits != 0 {
+                let base_spt = f32::from_bits(base_bits);
+                let pass = larp_gpu::vr::synced_next_pass();
+                larp_gpu::vr::set_synced_freeze_active(pass == 1);
+                if pass == 1 {
+                    // Pass 1 (Right eye): zero `seconds_per_tick` -> `dt = 0` with smooth uninterrupted audio!
+                    unsafe { spt_ptr.write_volatile(0.0) };
+                } else {
+                    // Pass 0 (Left eye): closed-loop multiplier keeps `game_ms / wall_ms == 1.00x`
+                    // regardless of Pass 0 vs Pass 1 asymmetry.
+                    let mult = if let Ok(mut ctrl) = SYNCED_CTRL.try_lock() {
+                        let g_ms = unsafe { ((base + TIMER_MS_RVA) as *const u32).read_volatile() };
+                        let now = std::time::Instant::now();
+                        match ctrl.0 {
+                            Some((t0, g0)) if now.duration_since(t0).as_millis() >= 250 => {
+                                let w_ms = now.duration_since(t0).as_millis() as f32;
+                                let dg = g_ms.wrapping_sub(g0) as f32;
+                                if dg > 20.0 && w_ms > 20.0 {
+                                    let ratio = dg / w_ms;
+                                    // Smoothly steer `mult` toward exact 1.00x real-time.
+                                    let target = (ctrl.1 / ratio).clamp(0.8, 2.2);
+                                    ctrl.1 = (ctrl.1 * 0.6 + target * 0.4).clamp(0.8, 2.2);
+                                }
+                                ctrl.0 = Some((now, g_ms));
+                            }
+                            None => ctrl.0 = Some((now, g_ms)),
+                            _ => {}
+                        }
+                        ctrl.1
+                    } else {
+                        1.45
+                    };
+                    unsafe { spt_ptr.write_volatile(base_spt * mult) };
+                }
+                if !LOGGED_SYNCED_TIMER.swap(true, Ordering::Relaxed) {
+                    let dt = unsafe { ((base + TIMER_STEP_RVA) as *const f32).read_volatile() };
+                    larp_gpu::vr::log_msg(&format!(
+                        "vr: Synced Sequential 1.00x audio-safe timer active (base_spt={base_spt:.3e}, cur_dt={dt:.4})"
+                    ));
+                }
+            }
+            if let Ok(mut g) = SYNCED_MEAS.try_lock() {
+                let g_ms = unsafe { ((base + TIMER_MS_RVA) as *const u32).read_volatile() };
+                let now = std::time::Instant::now();
+                match *g {
+                    Some((t0, g0, n)) if now.duration_since(t0).as_millis() >= 2000 && n < 5 => {
+                        let w_ms = now.duration_since(t0).as_millis() as f32;
+                        let dg = g_ms.wrapping_sub(g0) as f32;
+                        let dt = unsafe { ((base + TIMER_STEP_RVA) as *const f32).read_volatile() };
+                        larp_gpu::vr::log_msg(&format!(
+                            "vr: Synced speed check #{}: game_ms={dg:.0} / wall_ms={w_ms:.0} => ratio={:.2}x (dt={dt:.4})",
+                            n + 1,
+                            dg / w_ms.max(1.0)
+                        ));
+                        *g = Some((now, g_ms, n + 1));
+                    }
+                    None => *g = Some((now, g_ms, 0)),
+                    _ => {}
+                }
+            }
+        } else {
+            larp_gpu::vr::set_synced_freeze_active(false);
+            let base_bits = SAVED_BASE_SPT.swap(0, Ordering::AcqRel);
+            if base_bits != 0 {
+                unsafe { spt_ptr.write_volatile(f32::from_bits(base_bits)) };
+            }
+            for (i, &rva) in TIMER_CAP_RVAS.iter().enumerate() {
+                let cb = SAVED_BASE_CAPS[i].swap(0, Ordering::AcqRel);
+                if cb != 0 {
+                    unsafe { ((base + rva) as *mut f32).write_volatile(f32::from_bits(cb)) };
+                }
+            }
+        }
+    }
+
     larp_hle::reflex::tick_begin();
     let result = original(state);
     larp_hle::reflex::tick_end();
@@ -1304,6 +1439,7 @@ extern "system" fn frame_token_posting(token: u64) -> u64 {
 /// (the third place, the frame heaps' flip, is a heap event's hook). Call
 /// before the title runs.
 pub fn reflex(blake3_hex: &str, base: usize) {
+    INGAME_IMAGE_BASE.store(base, Ordering::Release);
     let hooks = larp_game::hooks::hooks(blake3_hex);
     const NO_TICK: &str = "Reflex's markers have no simulation and its sleep is not called";
     const NO_POST: &str = "no present carries its tick's frame number, and a change of upscaler waits for the next start";

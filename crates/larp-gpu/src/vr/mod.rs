@@ -56,7 +56,7 @@ pub use openxr::VrControllerState;
 use openxr::{OpenXrSession, XrQuaternionf, XrVector3f};
 use stereo::{
     F_AER, F_CATMULL_ROM, F_DEPTH_INVERTED, F_EDGE_GUIDE, F_FLAT, F_HAS_UI, F_HDR, F_HOLE_MIRROR, F_OUT_LINEAR,
-    StereoConstants, StereoResources,
+    F_RETICLE, StereoConstants, StereoResources,
 };
 
 // ---------------------------------------------------------------------------
@@ -79,11 +79,20 @@ static DISPLAY_MODE: AtomicU32 = AtomicU32::new(0);
 static HOLE_MIRROR: AtomicBool = AtomicBool::new(true);   // mirror vs 4x4 blur hole fill
 static EDGE_GUIDE: AtomicBool = AtomicBool::new(true);    // edge-guided disparity lookup
 static CATMULL_ROM: AtomicBool = AtomicBool::new(true);   // Catmull-Rom vs bilinear
-static FOV_SCALE_X100: AtomicU32 = AtomicU32::new(100);   // 100 = 1.00x native 1:1 angular FOV (zero swim in 72/90Hz TimeWarp)
-/// 0 = Parallel (Depth 3D / VIVR), 1 = Converged (Depth 3D), 2 = True Stereo (AER).
+static FOV_SCALE_X100: AtomicU32 = AtomicU32::new(100);   // 100 = 1.00x native 1:1 angular FOV (zero distortion)
+/// In-engine vertical camera FOV in degrees written to `camFrame + 0x50` (0 = game default, 95 = full VR FOV).
+static CAM_FOV_DEG: AtomicU32 = AtomicU32::new(95);
+/// Explicit Horizontal FOV in degrees (`0` = Auto 1:1 aspect match to Vertical FOV).
+static HFOV_CLAMP_DEG: AtomicU32 = AtomicU32::new(0);
+/// Unused legacy atomic kept for API compatibility (Vertical FOV is controlled by `CAM_FOV_DEG`).
+static VFOV_CLAMP_DEG: AtomicU32 = AtomicU32::new(95);
+/// 0 = Parallel (Depth 3D / VIVR), 1 = Converged (Depth 3D), 2 = True Stereo (AER), 3 = Synced Stereo (Non-AER).
 static STEREO_MODE: AtomicU32 = AtomicU32::new(0);
 static AER_SWAP_EYES: AtomicBool = AtomicBool::new(false);
 static AER_EYE_SEQ: AtomicU32 = AtomicU32::new(0);
+/// Synced Sequential Stereo (Non-AER): `0` = Left eye (live sim tick), `1` = Right eye (frozen sim tick `dt = 0`).
+static SYNCED_PASS: AtomicU32 = AtomicU32::new(0);
+static SYNCED_FREEZE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static HEAD_GAIN_X100: AtomicU32 = AtomicU32::new(150);   // 1.50x head-tracking rotation gain for 1:1 GTA camera match
 static ATW_DELAY_MS: AtomicU32 = AtomicU32::new(35);      // OpenXR ATW render-pose latency compensation (ms)
 static FIXED_TW_X1000: AtomicU32 = AtomicU32::new(0);     // 0 = auto
@@ -119,6 +128,24 @@ static SIX_DOF_OFFSET_01MM: [AtomicI32; 3] = [AtomicI32::new(0), AtomicI32::new(
 static GUN_AIM_DECOUPLED: AtomicBool = AtomicBool::new(false);
 static VIEW_DECOUPLE_YAW_URAD: AtomicI32 = AtomicI32::new(0);
 static VIEW_DECOUPLE_PITCH_URAD: AtomicI32 = AtomicI32::new(0);
+/// Projected `(tx, ty)` tangent coordinates (`* 1e6`) of GTA VI's real weapon aim ray inside the
+/// decoupled head view, rendered as a 3D holographic aiming reticle in `vrstereo.hlsl`.
+static AIM_RETICLE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static AIM_RETICLE_TX_1E6: AtomicI32 = AtomicI32::new(0);
+static AIM_RETICLE_TY_1E6: AtomicI32 = AtomicI32::new(0);
+
+pub fn set_aim_reticle(pos: Option<(f32, f32)>) {
+    match pos {
+        Some((tx, ty)) if tx.is_finite() && ty.is_finite() => {
+            AIM_RETICLE_TX_1E6.store((tx * 1e6).round().clamp(-3_000_000.0, 3_000_000.0) as i32, Ordering::Relaxed);
+            AIM_RETICLE_TY_1E6.store((ty * 1e6).round().clamp(-3_000_000.0, 3_000_000.0) as i32, Ordering::Relaxed);
+            AIM_RETICLE_ACTIVE.store(true, Ordering::Release);
+        }
+        _ => {
+            AIM_RETICLE_ACTIVE.store(false, Ordering::Release);
+        }
+    }
+}
 /// Timestamp (`elapsed_ms`) until which a motion-detected fist punch holds `B` (melee).
 static PUNCH_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
 
@@ -269,7 +296,9 @@ pub fn active() -> bool {
             let edge_guide = parse_bool_env("LARP_VR_EDGE_GUIDE", true);
             let catmull = parse_bool_env("LARP_VR_CATMULL_ROM", true);
             let fov_scale = parse_f32_env("LARP_VR_FOV_SCALE", 1.00, 0.5, 2.5);
+            let cam_fov = parse_f32_env("LARP_VR_CAM_FOV", 95.0, 0.0, 115.0);
             let stereo_mode = match std::env::var("LARP_VR_STEREO").ok().map(|s| s.trim().to_ascii_lowercase()) {
+                Some(ref s) if s == "synced" || s == "seq" || s == "3" => 3u32,
                 Some(ref s) if s == "aer" || s == "true" || s == "geo" || s == "2" => 2u32,
                 Some(ref s) if s == "converged" || s == "1" => 1u32,
                 Some(ref s) if s == "parallel" || s == "0" => 0u32,
@@ -302,6 +331,7 @@ pub fn active() -> bool {
             EDGE_GUIDE.store(edge_guide, Ordering::Relaxed);
             CATMULL_ROM.store(catmull, Ordering::Relaxed);
             FOV_SCALE_X100.store((fov_scale * 100.0).round() as u32, Ordering::Relaxed);
+            CAM_FOV_DEG.store(cam_fov.round() as u32, Ordering::Relaxed);
             STEREO_MODE.store(stereo_mode, Ordering::Relaxed);
             HEAD_GAIN_X100.store((head_gain * 100.0).round() as u32, Ordering::Relaxed);
             ATW_DELAY_MS.store(atw_ms.round() as u32, Ordering::Relaxed);
@@ -410,17 +440,54 @@ pub fn fov_scale() -> f32 {
 pub fn set_fov_scale(scale: f32) {
     FOV_SCALE_X100.store((scale.clamp(0.0, 2.0) * 100.0).round() as u32, Ordering::Relaxed);
 }
+pub fn cam_fov_deg() -> f32 {
+    CAM_FOV_DEG.load(Ordering::Relaxed) as f32
+}
+pub fn set_cam_fov_deg(deg: u32) {
+    CAM_FOV_DEG.store(if deg == 0 { 0 } else { deg.clamp(60, 115) }, Ordering::Relaxed);
+}
+pub fn hfov_clamp_deg() -> u32 {
+    HFOV_CLAMP_DEG.load(Ordering::Relaxed)
+}
+pub fn set_hfov_clamp_deg(deg: u32) {
+    HFOV_CLAMP_DEG.store(if deg == 0 { 0 } else { deg.clamp(50, 130) }, Ordering::Relaxed);
+}
+pub fn vfov_clamp_deg() -> u32 {
+    CAM_FOV_DEG.load(Ordering::Relaxed)
+}
+pub fn set_vfov_clamp_deg(deg: u32) {
+    let v = if deg == 0 { 0 } else { deg.clamp(55, 115) };
+    CAM_FOV_DEG.store(v, Ordering::Relaxed);
+    VFOV_CLAMP_DEG.store(v, Ordering::Relaxed);
+}
 pub fn stereo_mode() -> u32 {
     STEREO_MODE.load(Ordering::Relaxed)
 }
 pub fn set_stereo_mode(mode: u32) {
-    STEREO_MODE.store(mode.min(2), Ordering::Relaxed);
+    STEREO_MODE.store(mode.min(3), Ordering::Relaxed);
 }
 pub fn stereo_converged() -> bool {
     STEREO_MODE.load(Ordering::Relaxed) == 1
 }
 pub fn stereo_aer() -> bool {
     STEREO_MODE.load(Ordering::Relaxed) == 2
+}
+pub fn stereo_synced() -> bool {
+    STEREO_MODE.load(Ordering::Relaxed) == 3
+}
+/// True when either True Geometric Stereo mode (AER or Synced Sequential) is active.
+pub fn stereo_true() -> bool {
+    STEREO_MODE.load(Ordering::Relaxed) >= 2
+}
+pub fn synced_next_pass() -> u32 {
+    let next = SYNCED_PASS.fetch_add(1, Ordering::AcqRel) & 1;
+    next
+}
+pub fn set_synced_freeze_active(on: bool) {
+    SYNCED_FREEZE_ACTIVE.store(on, Ordering::Release);
+}
+pub fn synced_freeze_active() -> bool {
+    SYNCED_FREEZE_ACTIVE.load(Ordering::Acquire)
 }
 pub fn aer_swap_eyes() -> bool {
     AER_SWAP_EYES.load(Ordering::Relaxed)
@@ -432,17 +499,22 @@ pub fn set_stereo_converged(on: bool) {
     STEREO_MODE.store(u32::from(on), Ordering::Relaxed);
 }
 /// Called once per game frame from `larp-hle::vrcam::propagate_cam_frame_hook`.
-/// When True Stereo (AER) is active, returns `Some((eye_0_or_1, signed_half_ipd_metres))`
+/// When True Stereo (AER or Synced Sequential) is active, returns `Some((eye_0_or_1, signed_half_ipd_metres))`
 /// so GTA VI renders alternating Left (`-IPD/2`) and Right (`+IPD/2`) geometric eye cameras!
 pub fn aer_next_eye_shift() -> Option<(u32, f32)> {
-    if !stereo_aer() || !head_tracking_live() {
+    if !stereo_true() || !head_tracking_live() {
         return None;
     }
     let ipd_m = (IPD_MM_X10.load(Ordering::Relaxed) as f32 * 0.0001) * world_scale();
     if ipd_m <= 1e-5 {
         return None;
     }
-    let eye = AER_EYE_SEQ.fetch_add(1, Ordering::Relaxed) & 1;
+    let eye = if stereo_synced() {
+        // In Synced Sequential, Pass 0 = Left (live sim tick) and Pass 1 = Right (frozen sim tick).
+        (SYNCED_PASS.load(Ordering::Acquire).wrapping_sub(1)) & 1
+    } else {
+        AER_EYE_SEQ.fetch_add(1, Ordering::Relaxed) & 1
+    };
     let shift = if eye == 0 { -0.5 * ipd_m } else { 0.5 * ipd_m };
     Some((eye, shift))
 }
@@ -892,7 +964,21 @@ pub(crate) fn submit_frame(
     format: DXGI_FORMAT,
     fg_age_ms: u64,
 ) {
-    submit_frame_inner(host, shown, Some(shown_state), ui_plane.map(|(r, s)| (r, Some(s))), &[], &[], format, fg_age_ms);
+    submit_frame_inner(host, shown, Some(shown_state), ui_plane.map(|(r, s)| (r, Some(s))), &[], &[], format, fg_age_ms, None);
+}
+
+/// Variant of [`submit_frame`] from Dual Per-Eye DLSS-FG carrying the explicit eye (`0` = Left, `1` = Right)
+/// so both real and DLSS-FG generated frames feed their matching eye cleanly!
+pub(crate) fn submit_frame_eye(
+    host: &Host,
+    shown: &ID3D12Resource,
+    shown_state: D3D12_RESOURCE_STATES,
+    ui_plane: Option<(&ID3D12Resource, D3D12_RESOURCE_STATES)>,
+    format: DXGI_FORMAT,
+    fg_age_ms: u64,
+    explicit_eye: Option<usize>,
+) {
+    submit_frame_inner(host, shown, Some(shown_state), ui_plane.map(|(r, s)| (r, Some(s))), &[], &[], format, fg_age_ms, explicit_eye);
 }
 
 /// Variant of [`submit_frame`] for `Host::present` (when Frame Generation is off and `shown` has a
@@ -905,7 +991,7 @@ pub(crate) fn submit_frame_bracketed(
     post_barriers: &[crate::barriers::Texture],
     format: DXGI_FORMAT,
 ) {
-    submit_frame_inner(host, shown, None, ui_plane.map(|r| (r, None)), pre_barriers, post_barriers, format, 0);
+    submit_frame_inner(host, shown, None, ui_plane.map(|r| (r, None)), pre_barriers, post_barriers, format, 0, None);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -918,6 +1004,7 @@ fn submit_frame_inner(
     post_barriers: &[crate::barriers::Texture],
     format: DXGI_FORMAT,
     fg_age_ms: u64,
+    explicit_eye: Option<usize>,
 ) {
     if !active() {
         return;
@@ -1139,7 +1226,12 @@ fn submit_frame_inner(
         .map(|c| c.fov_degrees)
         .filter(|f| f.is_finite() && (5.0..=160.0).contains(f))
         .map(f32::to_radians);
-    let stamped_q = if depth_fresh {
+    // When Dual Per-Eye DLSS-FG is active (`explicit_eye.is_some()`), leave `stamped_q = None`
+    // so `vr_worker_thread` uses the smooth continuous `lookup_pose_at(pose_ms - eff_atw_ms)`
+    // across `Generated(0..N)` and `Kept` instead of jumping between stale `CAM_POSE_RING` slots!
+    let stamped_q = if explicit_eye.is_some() {
+        None
+    } else if depth_fresh {
         depth.as_ref().and_then(|d| lookup_stamped_pose(d.near))
     } else if let Some(cam) = live_cam {
         lookup_stamped_pose_prev(cam.near.abs().max(0.001))
@@ -1161,12 +1253,14 @@ fn submit_frame_inner(
         slot,
     };
 
-    // In True Stereo (AER), ONLY real rendered game frames (`fg_age_ms == 0`) go into `aer_eyes[eye]`!
-    // - When DLSS/FSR is on (`depth_fresh`), `d.near` bit 0 was captured at GPU recording time -> exact eye.
-    // - When DLSS/FSR is off (`!depth_fresh`), `live_cam` is 1 CPU frame ahead of Present -> flip `^ 1`!
-    // - Optional `aer_swap_eyes()` toggle in F10 -> VR lets the user override parity live if ever needed.
-    if stereo_aer() && fg_age_ms == 0 {
-        let raw_eye = if depth_fresh {
+    // In True Stereo (AER or Synced Sequential):
+    // - When Dual Per-Eye DLSS-FG is active (`explicit_eye == Some(e)`), BOTH real (`fg_age_ms == 0`)
+    //   and generated (`fg_age_ms > 0`) frames belong cleanly to eye `e` and feed `aer_eyes[e]`!
+    // - Otherwise, only real frames (`fg_age_ms == 0`) go into `aer_eyes[eye]` using the bit-0 eye tag.
+    if stereo_true() && (explicit_eye.is_some() || fg_age_ms == 0) {
+        let raw_eye = if let Some(e) = explicit_eye {
+            e & 1
+        } else if depth_fresh {
             if let Some(ref d) = depth {
                 (d.near.to_bits() & 1) as usize
             } else {
@@ -1183,7 +1277,7 @@ fn submit_frame_inner(
         while aer[eye].len() > 3 {
             aer[eye].pop_front();
         }
-    } else if !stereo_aer() {
+    } else if !stereo_true() {
         let mut aer = ring.mailbox.aer_eyes.lock().unwrap_or_else(|e| e.into_inner());
         if !aer[0].is_empty() || !aer[1].is_empty() {
             aer[0].clear();
@@ -1282,12 +1376,14 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
     let mut hold_pos: [f32; 3] = [0.0; 3];
     let mut last_ypr: Option<(f32, f32)> = None;
     let mut last_aim_ypr: Option<(f32, f32)> = None;
+    let mut last_aim_hand_local: Option<[f32; 3]> = None;
     let mut aim_anchor_head_yp: Option<(f32, f32)> = None;
     let mut was_head_on = false;
     let mut prev_left_hand: Option<(u64, XrVector3f)> = None;
     let mut prev_right_hand: Option<(u64, XrVector3f)> = None;
     let mut last_punch_ms: u64 = 0;
     let mut last_game_pitch: Option<f32> = None;
+    let mut recenter_level_frames: u32 = 0;
     let mut pitch_still_frames: u32 = 0;
     let mut recenter_was_down = false;
 
@@ -1337,6 +1433,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
         let mode = DISPLAY_MODE.load(Ordering::Relaxed);
         if RECENTER_REQ.swap(false, Ordering::AcqRel) || ref_quat.is_none() {
             RECENTER_GEN.fetch_add(1, Ordering::Relaxed);
+            recenter_level_frames = 45;
             ref_quat = Some(head_q);
             if frame.position_valid {
                 ref_pos = Some(head_pos);
@@ -1420,10 +1517,12 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
                 pitch_still_frames = 0;
             }
             let (dy_add, mut dp_add) = if gun_aiming {
-                // Closed-loop decoupled VR gun aiming:
-                // - Right hand steers GTA's gun/aim via `look_pull` (`dy_add`, `dp_add`).
+                // Closed-loop 6DoF decoupled VR gun aiming:
+                // - Right hand 3D orientation (`right_aim_quat`) + 6DoF physical hand translation
+                //   (`right_pos - head_pos` in head-local space) steer GTA's weapon aim via `look_pull`.
                 // - Drawn camera in `PropagateFromCamFrame` is locked to its entry anchor rotated
-                //   ONLY by `(yaw - anchor_y, pitch - anchor_p)` so aiming the gun NEVER moves your head!
+                //   ONLY by `(yaw - anchor_y, pitch - anchor_p)` so aiming the gun NEVER moves your head,
+                //   while `vrstereo.hlsl` draws a 3D holographic reticle at the exact bullet ray!
                 let (ay, ap, _) = quat_to_ypr(q_norm(cs.right_aim_quat));
                 let mut d_aim_y = 0.0f32;
                 let mut d_aim_p = 0.0f32;
@@ -1436,6 +1535,30 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
                     }
                 }
                 last_aim_ypr = Some((ay, ap));
+                // 6DoF hand-position parallax: moving the right controller physically left/right/up/down
+                // shifts the weapon aim naturally (as if sweeping the muzzle in 3D space at ~1.6 m leverage).
+                if cs.right_pos_valid && frame.position_valid {
+                    let rel_room = [
+                        cs.right_pos.x - head_pos[0],
+                        cs.right_pos.y - head_pos[1],
+                        cs.right_pos.z - head_pos[2],
+                    ];
+                    let (_, _, head_roll) = quat_to_ypr(head_q);
+                    let head_nr = q_norm(q_mul(head_q, q_from_z_roll(-head_roll)));
+                    let hand_local = q_rotate(q_conj(head_nr), rel_room);
+                    if let Some(prev_h) = last_aim_hand_local {
+                        let dx = hand_local[0] - prev_h[0]; // +right
+                        let dy = hand_local[1] - prev_h[1]; // +up
+                        if dx.abs() > 0.0008 || dy.abs() > 0.0008 {
+                            const PARALLAX_ARM_M: f32 = 1.6;
+                            d_aim_y += (-dx / PARALLAX_ARM_M).clamp(-0.15, 0.15);
+                            d_aim_p += (dy / PARALLAX_ARM_M).clamp(-0.15, 0.15);
+                        }
+                    }
+                    last_aim_hand_local = Some(hand_local);
+                } else {
+                    last_aim_hand_local = None;
+                }
                 let (hy0, hp0) = *aim_anchor_head_yp.get_or_insert((yaw, pitch));
                 let rel_hy = wrap_pi(yaw - hy0).clamp(-1.4, 1.4);
                 let rel_hp = (pitch - hp0).clamp(-1.0, 1.0);
@@ -1445,21 +1568,25 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
                 (d_aim_y * gain, d_aim_p * gain)
             } else {
                 last_aim_ypr = None;
+                last_aim_hand_local = None;
                 aim_anchor_head_yp = None;
                 GUN_AIM_DECOUPLED.store(false, Ordering::Release);
+                AIM_RETICLE_ACTIVE.store(false, Ordering::Release);
                 VIEW_DECOUPLE_YAW_URAD.store(0, Ordering::Relaxed);
                 VIEW_DECOUPLE_PITCH_URAD.store(0, Ordering::Relaxed);
                 (dy_head * gain, dp_head * gain)
             };
-            // Closed-loop horizon pitch sync (active when head is steady and right stick isn't held):
-            // gently brings GTA's camera pitch to match `pitch` (0.0 at your recentered gaze angle)
-            // so vertical gaze never stays stuck high or low after recentering or animations!
-            if !gun_aiming && !right_stick_active && pitch_still_frames >= 8 {
+            // One-shot horizon pitch leveling right after VR Recenter (never runs during normal
+            // up/down head movement so vertical look has zero bounce or overshoot!).
+            if recenter_level_frames > 0 && !gun_aiming && !right_stick_active {
+                recenter_level_frames -= 1;
                 if let Some(gp) = last_game_pitch {
                     let err = (pitch - gp).clamp(-1.2, 1.2);
-                    if err.abs() > 0.025 {
-                        let corr = (err * 0.07).clamp(-0.04, 0.04);
+                    if err.abs() > 0.03 {
+                        let corr = (err * 0.06).clamp(-0.035, 0.035);
                         dp_add += corr * gain;
+                    } else {
+                        recenter_level_frames = 0;
                     }
                 }
             }
@@ -1578,7 +1705,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
             }
             q.iter().rev().find(|f| f.fence_val <= copy_done).cloned().or_else(|| q.front().cloned())
         };
-        let use_aer = stereo_aer() && head_on && !overlay_open && ipd_mm() > 0.0;
+        let use_aer = stereo_true() && head_on && !overlay_open && ipd_mm() > 0.0;
         let ipd_m_now = (IPD_MM_X10.load(Ordering::Relaxed) as f32 * 0.0001) * world_scale();
         let aer_pair = if use_aer {
             let mut g = mailbox.aer_eyes.lock().unwrap_or_else(|e| e.into_inner());
@@ -1597,35 +1724,37 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
                     let dt_game_ms = fresh.pose_ms.saturating_sub(stale.pose_ms).clamp(8, 80);
                     let mut asw_l = [0.0f32; 3];
                     let mut asw_r = [0.0f32; 3];
-                    if let (Some(sd), Some(fd)) = (&stale.depth, &fresh.depth) {
-                        if let (Some(sm), Some(fm)) = (sd.cam_mtx, fd.cam_mtx) {
-                            let raw_d = [
-                                fm[3][0] - sm[3][0],
-                                fm[3][1] - sm[3][1],
-                                fm[3][2] - sm[3][2],
-                            ];
-                            let raw_len2 = raw_d[0] * raw_d[0] + raw_d[1] * raw_d[1] + raw_d[2] * raw_d[2];
-                            if raw_len2 > 1e-6 && raw_len2 < 4.0 {
-                                let base_sign = if stale_eye == 0 { 1.0f32 } else { -1.0f32 };
-                                let dw = [
-                                    raw_d[0] - base_sign * ipd_m_now * fm[0][0],
-                                    raw_d[1] - base_sign * ipd_m_now * fm[0][1],
-                                    raw_d[2] - base_sign * ipd_m_now * fm[0][2],
+                    if crate::dlssfg::generated_each() == 0 {
+                        if let (Some(sd), Some(fd)) = (&stale.depth, &fresh.depth) {
+                            if let (Some(sm), Some(fm)) = (sd.cam_mtx, fd.cam_mtx) {
+                                let raw_d = [
+                                    fm[3][0] - sm[3][0],
+                                    fm[3][1] - sm[3][1],
+                                    fm[3][2] - sm[3][2],
                                 ];
-                                let d2 = dw[0] * dw[0] + dw[1] * dw[1] + dw[2] * dw[2];
-                                // 5 mm deadzone keeps close objects rock-solid while standing still.
-                                if d2.is_finite() && d2 > 2.5e-5 && d2 < 2.25 {
-                                    let dot = |a: [f32; 3], b: [f32; 4]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-                                    let dt_s = dt_game_ms as f32 * 0.001;
-                                    // Camera-local velocity (m/s)
-                                    let vx = dot(dw, fm[0]) / dt_s;
-                                    let vy = dot(dw, fm[1]) / dt_s;
-                                    let vz = -dot(dw, fm[2]) / dt_s;
-                                    // Extrapolate BOTH eyes forward to `now_ms` (72/90Hz smooth motion!)
-                                    let age_l = (now_ms.saturating_sub(fl.pose_ms) as f32 * 0.001).clamp(0.0, 0.055);
-                                    let age_r = (now_ms.saturating_sub(fr.pose_ms) as f32 * 0.001).clamp(0.0, 0.055);
-                                    asw_l = [(vx * age_l).clamp(-0.4, 0.4), (vy * age_l).clamp(-0.4, 0.4), (vz * age_l).clamp(-0.4, 0.4)];
-                                    asw_r = [(vx * age_r).clamp(-0.4, 0.4), (vy * age_r).clamp(-0.4, 0.4), (vz * age_r).clamp(-0.4, 0.4)];
+                                let raw_len2 = raw_d[0] * raw_d[0] + raw_d[1] * raw_d[1] + raw_d[2] * raw_d[2];
+                                if raw_len2 > 1e-6 && raw_len2 < 4.0 {
+                                    let base_sign = if stale_eye == 0 { 1.0f32 } else { -1.0f32 };
+                                    let dw = [
+                                        raw_d[0] - base_sign * ipd_m_now * fm[0][0],
+                                        raw_d[1] - base_sign * ipd_m_now * fm[0][1],
+                                        raw_d[2] - base_sign * ipd_m_now * fm[0][2],
+                                    ];
+                                    let d2 = dw[0] * dw[0] + dw[1] * dw[1] + dw[2] * dw[2];
+                                    // 5 mm deadzone keeps close objects rock-solid while standing still.
+                                    if d2.is_finite() && d2 > 2.5e-5 && d2 < 2.25 {
+                                        let dot = |a: [f32; 3], b: [f32; 4]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+                                        let dt_s = dt_game_ms as f32 * 0.001;
+                                        // Camera-local velocity (m/s)
+                                        let vx = dot(dw, fm[0]) / dt_s;
+                                        let vy = dot(dw, fm[1]) / dt_s;
+                                        let vz = -dot(dw, fm[2]) / dt_s;
+                                        // Extrapolate BOTH eyes forward to `now_ms` (72/90Hz smooth motion!)
+                                        let age_l = (now_ms.saturating_sub(fl.pose_ms) as f32 * 0.001).clamp(0.0, 0.055);
+                                        let age_r = (now_ms.saturating_sub(fr.pose_ms) as f32 * 0.001).clamp(0.0, 0.055);
+                                        asw_l = [(vx * age_l).clamp(-0.4, 0.4), (vy * age_l).clamp(-0.4, 0.4), (vz * age_l).clamp(-0.4, 0.4)];
+                                        asw_r = [(vx * age_r).clamp(-0.4, 0.4), (vy * age_r).clamp(-0.4, 0.4), (vz * age_r).clamp(-0.4, 0.4)];
+                                    }
                                 }
                             }
                         }
@@ -1709,23 +1838,30 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
             let mut asw_qr = [0.0f32, 0.0, 0.0, 1.0];
             if head_on && frame.orientation_valid {
                 if color_r.is_some() {
-                    let q_l = stamped_l.unwrap_or_else(|| lookup_pose_at(pose_ms_l.saturating_sub(eff_atw_ms), head_q));
-                    let q_r = stamped_r.unwrap_or_else(|| {
-                        if pose_ms_r == pose_ms_l {
-                            q_l
-                        } else {
-                            lookup_pose_at(pose_ms_r.saturating_sub(eff_atw_ms), head_q)
+                    if stereo_synced() {
+                        // In Synced Sequential Stereo, Pass 1 (Right eye) runs with `dt = 0` and
+                        // shares Pass 0's (Left eye's) exact head pose — use a single unified ATW
+                        // pose with zero artificial cross-eye rotation (`asw_qr = identity`)!
+                        atw_render_q = stamped_l.unwrap_or_else(|| lookup_pose_at(pose_ms_l.saturating_sub(eff_atw_ms), head_q));
+                    } else {
+                        let q_l = stamped_l.unwrap_or_else(|| lookup_pose_at(pose_ms_l.saturating_sub(eff_atw_ms), head_q));
+                        let q_r = stamped_r.unwrap_or_else(|| {
+                            if pose_ms_r == pose_ms_l {
+                                q_l
+                            } else {
+                                lookup_pose_at(pose_ms_r.saturating_sub(eff_atw_ms), head_q)
+                            }
+                        });
+                        let (q_stale, q_fresh) = if asw_stale == 0 { (q_l, q_r) } else { (q_r, q_l) };
+                        atw_render_q = q_fresh;
+                        if asw_stale < 2 && pose_ms_l != pose_ms_r {
+                            let q_no_roll = |q: XrQuaternionf| {
+                                let (_, _, r) = quat_to_ypr(q);
+                                q_norm(q_mul(q, q_from_z_roll(-r)))
+                            };
+                            let q_f2s = q_norm(q_mul(q_conj(q_no_roll(q_stale)), q_no_roll(q_fresh)));
+                            asw_qr = [q_f2s.x, q_f2s.y, q_f2s.z, q_f2s.w];
                         }
-                    });
-                    let (q_stale, q_fresh) = if asw_stale == 0 { (q_l, q_r) } else { (q_r, q_l) };
-                    atw_render_q = q_fresh;
-                    if asw_stale < 2 && pose_ms_l != pose_ms_r {
-                        let q_no_roll = |q: XrQuaternionf| {
-                            let (_, _, r) = quat_to_ypr(q);
-                            q_norm(q_mul(q, q_from_z_roll(-r)))
-                        };
-                        let q_f2s = q_norm(q_mul(q_conj(q_no_roll(q_stale)), q_no_roll(q_fresh)));
-                        asw_qr = [q_f2s.x, q_f2s.y, q_f2s.z, q_f2s.w];
                     }
                 } else {
                     // Depth 3D (+ DLSS-FG): use exact smoothly interpolated `pose_ms - eff_atw_ms`
@@ -1793,11 +1929,15 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
             } else if fixed_tw > 0.1 {
                 (fixed_tw, fixed_tw / aspect)
             } else {
-                // Exact 1:1 pinhole perspective match to GTA VI's rendered frustum (`th = tan(vfov/2)`,
-                // `tw = th * aspect`). Matching the game's true focal length eliminates fisheye / pupil-swim
-                // distortion on head turns and aligns OpenXR ATW rotation 1:1 with the 3D world!
+                // Exact 1:1 pinhole match to GTA VI's rendered Vertical FOV (`th = tan(vfov/2)`),
+                // with optional direct Horizontal FOV override (`hfov_clamp_deg`).
                 let th = ((vfov * 0.5).tan() * fscale.max(0.5)).clamp(0.25, 2.5);
-                let tw = (th * aspect).clamp(0.35, 3.0);
+                let hfov_deg = hfov_clamp_deg();
+                let tw = if hfov_deg > 0 {
+                    (hfov_deg as f32 * 0.5).to_radians().tan().clamp(0.35, 3.0)
+                } else {
+                    (th * aspect).clamp(0.35, 3.0)
+                };
                 (tw, th)
             };
 
@@ -1839,7 +1979,15 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
             if xr.eyes[0].format != windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM_SRGB {
                 flags |= F_OUT_LINEAR;
             }
+            let reticle_on = head_on && !overlay_open && AIM_RETICLE_ACTIVE.load(Ordering::Acquire);
+            if reticle_on {
+                flags |= F_RETICLE;
+            }
+            let reticle_tx = if reticle_on { AIM_RETICLE_TX_1E6.load(Ordering::Relaxed) as f32 * 1e-6 } else { 0.0 };
+            let reticle_ty = if reticle_on { AIM_RETICLE_TY_1E6.load(Ordering::Relaxed) as f32 * 1e-6 } else { 0.0 };
 
+            let clamp_tw = tw;
+            let clamp_th = th;
             let constants = StereoConstants {
                 src_w,
                 src_h,
@@ -1868,7 +2016,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
                 gamma_lift: gamma_lift(),
                 edge_fade: (EDGE_FADE_X10.load(Ordering::Relaxed) as f32 * 0.1).to_radians(),
                 roll_rad: if head_on { roll } else { 0.0 },
-                hud_pull: 0.0,
+                reticle_tx,
                 flags,
                 tag_hi: 0,
                 far_z: depth_snap.as_ref().map_or(10000.0, |d| d.far.max(1.0)),
@@ -1877,7 +2025,9 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
                 asw_stale_eye: asw_stale,
                 asw_r,
                 asw_qr,
-                asw_pad: 0.0,
+                reticle_ty,
+                clamp_tw,
+                clamp_th,
             };
 
             let xr_eye_l = &xr.eyes[0].images[frame.image_indices[0] as usize];
@@ -1923,7 +2073,8 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
                     let skipped = COPIES_SKIPPED.load(Ordering::Relaxed);
                     let off = six_dof_offset();
                     vr_log(&format!(
-                        "vr: submitted frame #{n} (src={src_w}x{src_h}, eye={eye_w}x{eye_h}, depth={}, aer={}, copied={copied}, skipped={skipped}, pos_ok={}, off=[{:.3},{:.3},{:.3}], ctrl={}, hands={}/{}/{})",
+                        "vr: submitted frame #{n} (src={src_w}x{src_h}, ren={rw}x{rh}, eye={eye_w}x{eye_h}, fov={:.0}, depth={}, aer={}, copied={copied}, skipped={skipped}, pos_ok={}, off=[{:.3},{:.3},{:.3}], ctrl={}, hands={}/{}/{})",
+                        vfov.to_degrees(),
                         depth_snap.is_some(),
                         color_r.is_some(),
                         frame.position_valid,

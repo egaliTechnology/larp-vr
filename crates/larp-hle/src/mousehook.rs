@@ -43,6 +43,14 @@ const HUD_STD_STATE_VFN: usize = 0x04df_8430;
 const HUD_QUICK_SELECT: u32 = 0x2c79_0e9c; // joaat("hud_quick_select"): weapon / equipment / radio wheel
 const HUD_PAUSE_MENU: u32 = 0x01c4_6ad2; // joaat("pause_menu")
 const HUD_SHOP_MENU: u32 = 0x4ce0_2008; // joaat("shop_menu")
+const HUD_RETICLE_HASHES: [u32; 6] = [
+    0xe3e0_c0b9, // joaat("hud_reticle")
+    0xfca6_754d, // joaat("reticle")
+    0x47d3_b568, // joaat("hud_weapon_reticle")
+    0x861b_249b, // joaat("weapon_reticle")
+    0xc3a6_4ce3, // joaat("hud_crosshair")
+    0x76b0_52ea, // joaat("crosshair")
+];
 
 /// Radians per mouse count at `sensitivity = 1.0` (Darner's default).
 const DEFAULT_CAMERA_SENS: f32 = 0.0015;
@@ -212,6 +220,10 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     let (vr_dh, vr_dp) = if radial {
         larp_gpu::vr::clear_head_delta();
         (0.0, 0.0)
+    } else if larp_gpu::vr::synced_freeze_active() {
+        // Pass 1 of Synced Sequential (`dt = 0`): do NOT drain head deltas!
+        // Keep them accumulated for Pass 0 so 100% of head rotation is applied (true 1:1).
+        (0.0, 0.0)
     } else {
         let d = larp_gpu::vr::take_head_delta();
         if d.0 != 0.0 || d.1 != 0.0 {
@@ -280,6 +292,46 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     });
 }
 
+/// Hides or restores a HUD component in `UI_HUD_MGR` (used to hide GTA VI's center white
+/// aim reticle when VR motion controls are active).
+unsafe fn hud_comp_set_hidden(base: usize, entries: u64, count: usize, hash: u32, hide: bool) {
+    let (mut lo, mut hi) = (0usize, count);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let entry = entries + (mid * 16) as u64;
+        let entry_hash = unsafe { (entry as *const u32).read_unaligned() };
+        match entry_hash.cmp(&hash) {
+            std::cmp::Ordering::Less => lo = mid + 1,
+            std::cmp::Ordering::Greater => hi = mid,
+            std::cmp::Ordering::Equal => {
+                unsafe {
+                    let comp = ((entry + 8) as *const u64).read_unaligned();
+                    if !ptr_ok(comp) {
+                        return;
+                    }
+                    let vtbl = (comp as *const u64).read_unaligned();
+                    if !ptr_ok(vtbl)
+                        || ((vtbl + 0x28) as *const u64).read_unaligned()
+                            != (base + HUD_STD_STATE_VFN) as u64
+                    {
+                        return;
+                    }
+                    let vis_ptr = (comp + 0x34) as *mut u32;
+                    let vis = vis_ptr.read_unaligned();
+                    if hide {
+                        if (vis & 2) != 0 || (vis & 1) == 0 {
+                            vis_ptr.write_unaligned((vis & !2u32) | 1u32);
+                        }
+                    } else if (vis & 1) != 0 {
+                        vis_ptr.write_unaligned(vis & !1u32);
+                    }
+                }
+                return;
+            }
+        }
+    }
+}
+
 /// Whether the HUD component `hash` is shown, from the HUD manager's sorted
 /// table (`count` entries at `entries`).
 unsafe fn hud_comp_visible(base: usize, entries: u64, count: usize, hash: u32) -> bool {
@@ -345,7 +397,7 @@ pub fn is_radial_wheel_active() -> bool {
     // SAFETY: `BASE` is set only for the known build; the RVAs lie in its `.data`.
     unsafe {
         if *((base + UI_FRONTEND_ACTIVE) as *const u8) != 0
-            || *((base + USER_PAUSE) as *const u8) != 0
+            || (*((base + USER_PAUSE) as *const u8) != 0 && !larp_gpu::vr::synced_freeze_active())
             || *((base + MENU_PAUSE) as *const u8) != 0
             || *((base + SYS_PAUSE) as *const u8) != 0
             || ((base + LOCAL_PLAYER) as *const u64).read_unaligned() == 0
@@ -353,6 +405,12 @@ pub fn is_radial_wheel_active() -> bool {
             return false;
         }
         if let Some((entries, count)) = hud_table(base) {
+            if larp_gpu::vr::active() {
+                let hide_reticle = larp_gpu::vr::motion_controls() && larp_gpu::vr::controller_state().active;
+                for &rh in &HUD_RETICLE_HASHES {
+                    hud_comp_set_hidden(base, entries, count, rh, hide_reticle);
+                }
+            }
             if hud_comp_visible(base, entries, count, HUD_PAUSE_MENU)
                 || hud_comp_visible(base, entries, count, HUD_SHOP_MENU)
             {

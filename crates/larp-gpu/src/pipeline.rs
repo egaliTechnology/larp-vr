@@ -570,6 +570,12 @@ pub(crate) fn bound(this: This) {
     }
 }
 
+/// GTA VI's built-in unblurred DoF pass-through compute shader (`CS_SkipComposite_a818a0ae`),
+/// substituted in place of `CS_Composite_19260497` when VR is active to disable Depth of Field cleanly.
+static DOF_SKIP_COMPOSITE: OnceLock<Arc<make::Pending>> = OnceLock::new();
+const DOF_CS_COMPOSITE_HASH: &str = "8bdf68156179f2a0";
+const DOF_CS_SKIP_COMPOSITE_HASH: &str = "0e0a8a266fe79a4a";
+
 /// The host pipeline of a title pipeline; `None` if one of its shaders does
 /// not translate, the host refuses it, or it is still being made (its first
 /// use starts that, see [`make`]).
@@ -577,7 +583,15 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     if this.is_null() {
         return None;
     }
-    make::ready(&pipeline(this).host)
+    let p = pipeline(this);
+    if crate::vr::active()
+        && p.shaders.iter().any(|s| s.hash == DOF_CS_COMPOSITE_HASH)
+        && let Some(skip) = DOF_SKIP_COMPOSITE.get()
+        && let Some(hp) = make::ready(skip)
+    {
+        return Some(hp);
+    }
+    make::ready(&p.host)
 }
 
 /// The quad mask variant of a title pipeline's host pipeline: its pixel
@@ -647,7 +661,24 @@ fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
 }
 
 pub(crate) fn is_skipped(this: This) -> bool {
-    !this.is_null() && skipped_shader(&pipeline(this).shaders).is_some()
+    if this.is_null() {
+        return false;
+    }
+    let shaders = &pipeline(this).shaders;
+    if skipped_shader(shaders).is_some() {
+        return true;
+    }
+    if crate::vr::active() {
+        // Disable Depth of Field completely in VR: skip DoF blur passes and pixel DoF composites
+        // (compute `CS_Composite` is cleanly replaced by `CS_SkipComposite` in `host_pipeline`).
+        return shaders.iter().any(|s| {
+            crate::dof::program(&s.hash).is_some_and(|p| {
+                matches!(p.role, crate::dof::Role::Blur)
+                    || (p.stage == "pixel" && matches!(p.role, crate::dof::Role::Composite))
+            })
+        });
+    }
+    false
 }
 
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped
@@ -744,6 +775,9 @@ fn hand_out(
         created::note(host.key(), &record, &shaders);
         make::created(host)
     };
+    if shaders.iter().any(|s| s.hash == DOF_CS_SKIP_COMPOSITE_HASH) {
+        let _ = DOF_SKIP_COMPOSITE.set(Arc::clone(&host));
+    }
     let quad = OnceLock::new();
     let pipeline = Box::new(Pipeline {
         object: Object::new(&FUNCTIONS),

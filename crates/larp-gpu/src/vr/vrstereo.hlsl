@@ -45,10 +45,10 @@ cbuffer PC : register(b0)
     float gamma_lift;  // 32: dark-scene gamma lift (1.0 = off)
     float edge_fade;   // 33: window edge fade in radians
     float roll_rad;    // 34: head roll for baseline tilt (radians)
-    float hud_pull;    // 35: HUD pull-in factor (0 = off, ~0.85 default)
+    float reticle_tx;  // 35: VR motion-aim reticle horizontal tangent (+right)
     uint flags;        // 36: bit 0 HDR PQ, bit 1 hole mirror, bit 2 Catmull-Rom,
                        //     bit 3 depth_inverted (reversed-Z), bit 4 has_ui_plane,
-                       //     bit 5 edge-guided depth, bit 6 flat (no depth)
+                       //     bit 5 edge-guided depth, bit 6 flat (no depth), bit 9 reticle
     uint tag_hi;       // 37: (pair_tag << 16) for `land` marks
     float far_z;       // 38: far plane in metres (for non-inverted depth)
     float conv_px;     // 39: convergence offset in eye_px (0 = parallel VIVR, >0 = converged dual-eye)
@@ -63,7 +63,9 @@ cbuffer PC : register(b0)
     float asw_qr_y;    // 48: AER right-eye relative TimeWarp quaternion y
     float asw_qr_z;    // 49: AER right-eye relative TimeWarp quaternion z
     float asw_qr_w;    // 50: AER right-eye relative TimeWarp quaternion w
-    float asw_pad0;    // 51
+    float reticle_ty;  // 51: VR motion-aim reticle vertical tangent (+up)
+    float clamp_tw;    // 52: horizontal half-FOV clamp tangent (<= tw)
+    float clamp_th;    // 53: vertical half-FOV clamp tangent (<= th)
 };
 
 static const uint F_HDR            = 1u << 0;
@@ -75,6 +77,7 @@ static const uint F_EDGE_GUIDE     = 1u << 5;
 static const uint F_FLAT           = 1u << 6;
 static const uint F_OUT_LINEAR     = 1u << 7;
 static const uint F_AER            = 1u << 8;
+static const uint F_RETICLE        = 1u << 9;
 
 Texture2D<float4> src      : register(t0);
 Texture2D<float>  dep      : register(t1);
@@ -237,7 +240,7 @@ float4 catmull_rom_eye(int e, float2 q)
 
 float4 frame_fine_eye(int e, float2 q, float2 spp)
 {
-    if (max(spp.x, spp.y) > 1.5)
+    if (max(spp.x, spp.y) > 2.0)
     {
         float2 d = 0.25 * spp;
         return 0.25 * (frame_at_eye(e, q - d) + frame_at_eye(e, q + float2(d.x, -d.y)) +
@@ -382,7 +385,9 @@ void CS_Warp(uint3 tid : SV_DispatchThreadID)
     }
 
     float2 t = float2(wr.x, -wr.y) / max(-wr.z, 1e-6);
-    if (abs(t.x) >= tw || abs(t.y) >= th)
+    float eff_tw = (clamp_tw > 0.01) ? min(tw, clamp_tw) : tw;
+    float eff_th = (clamp_th > 0.01) ? min(th, clamp_th) : th;
+    if (abs(t.x) >= eff_tw || abs(t.y) >= eff_th)
     {
         write_eye(e, op, float4(0.0, 0.0, 0.0, 1.0));
         return;
@@ -391,8 +396,8 @@ void CS_Warp(uint3 tid : SV_DispatchThreadID)
     float edge = 1.0;
     if (edge_fade > 0.0)
     {
-        edge = smoothstep(0.0, edge_fade, atan(tw) - atan(abs(t.x))) *
-               smoothstep(0.0, edge_fade, atan(th) - atan(abs(t.y)));
+        edge = smoothstep(0.0, edge_fade, atan(eff_tw) - atan(abs(t.x))) *
+               smoothstep(0.0, edge_fade, atan(eff_th) - atan(abs(t.y)));
     }
 
     float e2s = (float)src_w / (float)eye_w;
@@ -609,11 +614,34 @@ void CS_Warp(uint3 tid : SV_DispatchThreadID)
     c.rgb *= edge;
 
     // Composite separate UI plane (if larp captured one) at zero disparity.
+    // When VR motion-control aiming (`F_RETICLE`) is active, mask out GTA VI's built-in white
+    // center-screen aim dot so only our 3D controller-tracked holographic reticle is shown.
     if ((flags & F_HAS_UI) != 0u)
     {
         float2 ui_uv = f / float2((float)src_w, (float)src_h);
         float4 h = ui_tex.SampleLevel(lin_clamp, ui_uv, 0.0);
+        if ((flags & F_RETICLE) != 0u && length(ui_uv - float2(0.5, 0.5)) < 0.025)
+            h = 0.0;
         c.rgb = c.rgb * (1.0 - h.a) + h.rgb;
+    }
+
+    // Holographic 3D VR motion-control aiming reticle (tracks right controller's true bullet ray
+    // in decoupled head-camera tangent space, converged comfortably at ~12 m in stereo depth).
+    if ((flags & F_RETICLE) != 0u)
+    {
+        float eye_conv = (e == 0 ? 0.0026 : -0.0026);
+        float2 dp = float2(t.x, -t.y) - float2(reticle_tx + eye_conv, reticle_ty);
+        float r = length(dp);
+        float ax = abs(dp.x);
+        float ay = abs(dp.y);
+        // Center dot + crisp 4-tick crosshair ring with dark halo for readability on any background.
+        bool in_dot = r < 0.0032;
+        bool in_tick = (r >= 0.0075 && r <= 0.0175) && (ax < 0.0016 || ay < 0.0016);
+        bool in_outline = (r < 0.0052) || ((r >= 0.0062 && r <= 0.0190) && (ax < 0.0028 || ay < 0.0028));
+        if (in_dot || in_tick)
+            c.rgb = lerp(c.rgb, float3(0.25, 1.0, 0.45), 0.92);
+        else if (in_outline)
+            c.rgb *= 0.25;
     }
 
     if ((flags & F_OUT_LINEAR) != 0u)

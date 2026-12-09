@@ -10,7 +10,7 @@ use crate::host::transition;
 
 const SOURCE: &str = include_str!("vrstereo.hlsl");
 
-const CONSTANTS: u32 = 52;
+const CONSTANTS: u32 = 54;
 const SRVS: u32 = 5;
 const UAVS: u32 = 4;
 const TABLE: u32 = SRVS + UAVS;
@@ -26,6 +26,7 @@ pub(crate) const F_EDGE_GUIDE: u32 = 1 << 5;
 pub(crate) const F_FLAT: u32 = 1 << 6;
 pub(crate) const F_OUT_LINEAR: u32 = 1 << 7;
 pub(crate) const F_AER: u32 = 1 << 8;
+pub(crate) const F_RETICLE: u32 = 1 << 9;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -57,7 +58,8 @@ pub(crate) struct StereoConstants {
     pub gamma_lift: f32,
     pub edge_fade: f32,
     pub roll_rad: f32,
-    pub hud_pull: f32,
+    /// Horizontal tangent (`+right`) of the decoupled VR controller aiming reticle (`F_RETICLE`).
+    pub reticle_tx: f32,
     pub flags: u32,
     pub tag_hi: u32,
     pub far_z: f32,
@@ -70,7 +72,11 @@ pub(crate) struct StereoConstants {
     /// Relative quaternion `q_conj(q_r_no_roll) * q_l_no_roll` (`[x, y, z, w]`) so Right eye in AER
     /// also performs exact 3-axis 72/90Hz in-shader TimeWarp directly to `head_q`.
     pub asw_qr: [f32; 4],
-    pub asw_pad: f32,
+    /// Vertical tangent (`+up`) of the decoupled VR controller aiming reticle (`F_RETICLE`).
+    pub reticle_ty: f32,
+    /// Independent horizontal & vertical half-FOV clamp tangents (`<= tw`, `<= th`) for distortion-free FOV reduction.
+    pub clamp_tw: f32,
+    pub clamp_th: f32,
 }
 const _: () = assert!(size_of::<StereoConstants>() == CONSTANTS as usize * 4);
 

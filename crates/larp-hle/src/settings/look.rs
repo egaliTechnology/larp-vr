@@ -68,7 +68,8 @@ pub(super) enum VrOpt {
     FirstPerson,
     StereoMode,
     SwapAerEyes,
-    FovScale,
+    HfovClamp,
+    VfovClamp,
     HeadTracking,
     SixDof,
     MotionControls,
@@ -85,7 +86,8 @@ pub(super) enum VrOpt {
     HeadDeadZone,
 }
 
-const VR_FOV_STEPS: &[f32] = &[0.85, 0.90, 0.95, 1.00, 1.10, 1.20, 1.35];
+const VR_HFOV_CLAMP_STEPS: &[u32] = &[0, 115, 110, 105, 100, 95, 90, 85, 80, 75, 70];
+const VR_VFOV_CLAMP_STEPS: &[u32] = &[105, 100, 95, 90, 85, 80, 75, 70, 65, 0];
 const VR_ATW_STEPS: &[u32] = &[0, 15, 25, 30, 35, 40, 50, 60];
 const VR_IPD_STEPS: &[f32] = &[0.0, 45.0, 50.0, 55.0, 58.0, 60.0, 63.0, 65.0, 68.0, 70.0, 72.0, 75.0, 80.0];
 const VR_SCALE_STEPS: &[f32] = &[0.50, 0.75, 0.85, 1.00, 1.15, 1.25, 1.50, 2.00];
@@ -112,9 +114,10 @@ fn vr_values(opt: VrOpt) -> Option<(usize, usize)> {
     use larp_gpu::vr;
     match opt {
         VrOpt::FirstPerson => Some((2, usize::from(crate::firstperson::on()))),
-        VrOpt::StereoMode => Some((3, vr::stereo_mode() as usize)),
+        VrOpt::StereoMode => Some((4, vr::stereo_mode() as usize)),
         VrOpt::SwapAerEyes => Some((2, usize::from(vr::aer_swap_eyes()))),
-        VrOpt::FovScale => Some((VR_FOV_STEPS.len(), nearest_f32(VR_FOV_STEPS, vr::fov_scale()))),
+        VrOpt::HfovClamp => Some((VR_HFOV_CLAMP_STEPS.len(), nearest_u32(VR_HFOV_CLAMP_STEPS, vr::hfov_clamp_deg()))),
+        VrOpt::VfovClamp => Some((VR_VFOV_CLAMP_STEPS.len(), nearest_u32(VR_VFOV_CLAMP_STEPS, vr::vfov_clamp_deg()))),
         VrOpt::HeadTracking => Some((5, vr::display_mode() as usize)),
         VrOpt::SixDof => Some((2, usize::from(vr::six_dof()))),
         VrOpt::MotionControls => Some((2, usize::from(vr::motion_controls()))),
@@ -138,7 +141,8 @@ fn vr_set(opt: VrOpt, to: usize) {
         VrOpt::FirstPerson => crate::firstperson::set(to != 0),
         VrOpt::StereoMode => vr::set_stereo_mode(to as u32),
         VrOpt::SwapAerEyes => vr::set_aer_swap_eyes(to != 0),
-        VrOpt::FovScale => vr::set_fov_scale(VR_FOV_STEPS[to.min(VR_FOV_STEPS.len() - 1)]),
+        VrOpt::HfovClamp => vr::set_hfov_clamp_deg(VR_HFOV_CLAMP_STEPS[to.min(VR_HFOV_CLAMP_STEPS.len() - 1)]),
+        VrOpt::VfovClamp => vr::set_vfov_clamp_deg(VR_VFOV_CLAMP_STEPS[to.min(VR_VFOV_CLAMP_STEPS.len() - 1)]),
         VrOpt::HeadTracking => vr::set_display_mode(to as u32),
         VrOpt::SixDof => vr::set_six_dof(to != 0),
         VrOpt::MotionControls => vr::set_motion_controls(to != 0),
@@ -161,7 +165,8 @@ fn vr_default_idx(opt: VrOpt) -> usize {
         VrOpt::FirstPerson => 1,
         VrOpt::StereoMode => 0,
         VrOpt::SwapAerEyes => 0,
-        VrOpt::FovScale => nearest_f32(VR_FOV_STEPS, 1.00),
+        VrOpt::HfovClamp => 0,
+        VrOpt::VfovClamp => nearest_u32(VR_VFOV_CLAMP_STEPS, 95),
         VrOpt::HeadTracking => 0,
         VrOpt::SixDof => 1,
         VrOpt::MotionControls => 1,
@@ -186,18 +191,19 @@ fn vr_choice_labels(opt: VrOpt) -> Vec<String> {
             "Parallel (Depth 3D)".into(),
             "Converged (Depth 3D)".into(),
             "True Stereo (AER)".into(),
+            "Synced Stereo (Non-AER)".into(),
         ],
         VrOpt::SwapAerEyes => vec!["Normal".into(), "Swapped".into()],
-        VrOpt::FovScale => VR_FOV_STEPS
+        VrOpt::HfovClamp => VR_HFOV_CLAMP_STEPS
             .iter()
-            .map(|&v| {
-                if v <= 0.01 {
-                    "Full Vertical".into()
-                } else if (v - 1.0).abs() < 0.01 {
-                    "1.00x (Native)".into()
-                } else {
-                    format!("{v:.2}x")
-                }
+            .map(|&deg| if deg == 0 { "Auto (1:1 Aspect)".into() } else { format!("{deg} deg") })
+            .collect(),
+        VrOpt::VfovClamp => VR_VFOV_CLAMP_STEPS
+            .iter()
+            .map(|&deg| match deg {
+                0 => "Game Default".into(),
+                95 => "95 deg (Full VR)".into(),
+                d => format!("{d} deg"),
             })
             .collect(),
         VrOpt::HeadTracking => vec![
@@ -237,15 +243,19 @@ fn vr_label_and_about(opt: VrOpt) -> (&'static str, &'static str) {
         ),
         VrOpt::StereoMode => (
             "Stereo Projection",
-            "Parallel/Converged: fast Depth 3D (requires DLSS/FSR enabled; works with DLSS-FG). True Stereo (AER): real alternating Left/Right 3D cameras (zero depth halos, true reflections/glass; auto-disables DLSS-FG).",
+            "Parallel/Converged: Depth 3D (DLSS/FSR). True Stereo (AER): alternating L/R cameras with Dual Per-Eye DLSS & DLSS-FG. Synced Stereo (Non-AER): freezes sim on Right eye so both eyes match the exact same instant.",
         ),
         VrOpt::SwapAerEyes => (
             "Swap AER Eyes",
             "Flips Left/Right eye assignment in True Stereo (AER) if near/far depth ever looks inverted.",
         ),
-        VrOpt::FovScale => (
-            "VR FOV Scale (Zoom)",
-            "Controls angular FOV vs sharpness. 1.00x (Native) gives maximum crispness; lower zooms in, higher widens FOV.",
+        VrOpt::HfovClamp => (
+            "Horizontal FOV",
+            "Controls horizontal VR FOV directly (Auto matches Vertical FOV 1:1 with zero stretch; lower values narrow horizontal FOV).",
+        ),
+        VrOpt::VfovClamp => (
+            "Vertical FOV",
+            "Controls GTA VI's native vertical camera FOV directly (95 deg fills the headset; lower values reduce FOV for sharper pixels).",
         ),
         VrOpt::HeadTracking => (
             "VR Display Mode",
@@ -467,10 +477,14 @@ fn tabs(s: &State) -> Vec<Tab> {
         let mut cam_items = vec![
             Item::Vr(VrOpt::FirstPerson),
             Item::Vr(VrOpt::StereoMode),
-            Item::Vr(VrOpt::FovScale),
+            Item::Vr(VrOpt::HfovClamp),
+            Item::Vr(VrOpt::VfovClamp),
         ];
         if let Some(res_idx) = find("resolution") {
             cam_items.push(Item::Opt(res_idx));
+        }
+        if let Some(um_idx) = find("upscaler_mode") {
+            cam_items.push(Item::Opt(um_idx));
         }
         cam_items.extend([
             Item::Vr(VrOpt::HeadTracking),

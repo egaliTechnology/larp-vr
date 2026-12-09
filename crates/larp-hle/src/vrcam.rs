@@ -54,10 +54,20 @@ unsafe extern "C" fn propagate_cam_frame_hook(
     if !frame.is_null() && larp_gpu::vr::head_tracking_live() {
         let f = unsafe { &mut *frame };
 
-        // 0. Disable GTA VI's near-field camera Depth of Field (`[camFrame + 0xA0]`) in VR
-        //    so objects within 1-2 feet of your face stay sharp instead of bokeh-blurred.
+        // 0. Disable GTA VI's near-field camera Depth of Field (`[camFrame + 0xA0]`) AND set
+        //    true native VR vertical FOV (`[camFrame + 0x50]`, default 92 deg) so GTA VI renders
+        //    full distortion-free VR proportions natively!
         let dof_ptr = unsafe { (frame as *mut u8).add(0xA0).cast::<f32>() };
         unsafe { dof_ptr.write_unaligned(0.0) };
+        let vr_fov = larp_gpu::vr::cam_fov_deg();
+        if vr_fov >= 55.0 {
+            let fov_ptr = unsafe { (frame as *mut u8).add(0x50).cast::<f32>() };
+            let cur_fov = unsafe { fov_ptr.read_unaligned() };
+            // Override normal gameplay cameras (skip sniper/zoom scopes < 30 deg), allowing both widening and reduction.
+            if cur_fov.is_finite() && cur_fov >= 30.0 {
+                unsafe { fov_ptr.write_unaligned(vr_fov) };
+            }
+        }
 
         // 1. Closed-loop decoupled head-vs-gun-aim view lock:
         //    While aiming/firing with motion controls (`view_decouple_state`), latch the entry basis
@@ -66,6 +76,9 @@ unsafe extern "C" fn propagate_cam_frame_hook(
         //    RTGI, and DLSS-FG stay 100% consistent!)
         let hd = larp_gpu::vr::head_drive_state();
         if let Some((dyaw, dpitch)) = larp_gpu::vr::view_decouple_state() {
+            // Capture GTA VI's real weapon-aim forward vector BEFORE locking `f[0..3]` to the
+            // decoupled head view, so our 3D VR aiming reticle tracks the exact bullet ray!
+            let aim_fwd = f[1];
             let anchor = {
                 let mut g = AIM_ANCHOR_BASIS.lock().unwrap_or_else(|e| e.into_inner());
                 *g.get_or_insert([f[0], f[1], f[2]])
@@ -90,11 +103,25 @@ unsafe extern "C" fn propagate_cam_frame_hook(
             f[0] = rot_z(right, cy, sy);
             f[1] = rot_z(fwd1, cy, sy);
             f[2] = rot_z(up1, cy, sy);
+
+            // Project GTA VI's real aim ray into the head view's `(right, up, fwd)` tangent space.
+            let dot3 = |a: [f32; 4], b: [f32; 4]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+            let ax = dot3(aim_fwd, f[0]);
+            let ay = dot3(aim_fwd, f[2]);
+            let az = dot3(aim_fwd, f[1]);
+            if az > 0.15 {
+                let tx = (ax / az).clamp(-2.0, 2.0);
+                let ty = (ay / az).clamp(-2.0, 2.0);
+                larp_gpu::vr::set_aim_reticle(Some((tx, ty)));
+            } else {
+                larp_gpu::vr::set_aim_reticle(None);
+            }
         } else {
             let mut g = AIM_ANCHOR_BASIS.lock().unwrap_or_else(|e| e.into_inner());
             if g.is_some() {
                 *g = None;
             }
+            larp_gpu::vr::set_aim_reticle(None);
         }
 
         // 2. True in-engine 6DoF head position offset along drawn camera basis:

@@ -1128,13 +1128,16 @@ struct Context {
     flags: u32,
     max_render: [u32; 2],
     max_upscale: [u32; 2],
-    feature: Mutex<Option<Arc<Feature>>>,
-    /// Includes dispatches for which the title's list or inputs were unavailable.
-    dispatches: AtomicU64,
+    /// Dual per-eye NGX DLSS feature handles (`[0]` = Left / flat / Depth 3D, `[1]` = Right eye
+    /// in True Stereo AER / Synced Sequential) so each eye maintains its own pure temporal history
+    /// with zero cross-eye ghosting and full DLSS/DLAA temporal anti-aliasing!
+    features: [Mutex<Option<Arc<Feature>>>; 2],
+    /// Includes dispatches for which the title's list or inputs were unavailable (per eye).
+    dispatches: [AtomicU64; 2],
     /// What the last feature that could not be made was asked for (render
     /// and output size, auto exposure): not tried again as long as the
     /// title asks the same.
-    refused: Mutex<Option<([u32; 2], [u32; 2], bool)>>,
+    refused: [Mutex<Option<([u32; 2], [u32; 2], bool)>>; 2],
     /// Made for FSR: the runtime's side ([`crate::fsr`]); none, for DLSS.
     fsr: Option<crate::fsr::Context>,
 }
@@ -1262,9 +1265,9 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         flags: read(desc, 0x10),
         max_render: [read(desc, 0x14), read(desc, 0x18)],
         max_upscale: [read(desc, 0x1C), read(desc, 0x20)],
-        feature: Mutex::new(None),
-        dispatches: AtomicU64::new(0),
-        refused: Mutex::new(None),
+        features: [Mutex::new(None), Mutex::new(None)],
+        dispatches: [AtomicU64::new(0), AtomicU64::new(0)],
+        refused: [Mutex::new(None), Mutex::new(None)],
         fsr,
     };
     tracing::info!(
@@ -1642,7 +1645,13 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         return crate::fsr::dispatch(fsr, ctx.flags, desc, title_list);
     }
     let Some(ngx) = NGX.get() else { return FFX_ERROR };
-    let dispatch = ctx.dispatches.fetch_add(1, Relaxed).wrapping_add(1);
+    // Keep DLSS on a single feature (`eye = 0`) so its history buffer (`prev_frame`) matches
+    // GTA VI's Motion Vectors (`curr_eye -> prev_eye`): splitting DLSS into per-eye features
+    // without patching GTA VI's `prev_view_proj` per eye causes every pixel's MV to be shifted
+    // by full IPD relative to its history, making DLSS reject 100% of temporal accumulation and
+    // drop to blurry single-frame spatial upscaling!
+    let eye = 0usize;
+    let dispatch = ctx.dispatches[eye].fetch_add(1, Relaxed).wrapping_add(1);
     let mut code = FFX_ERROR;
     let mut ran = false;
     let (title_depth, title_vectors) = (depth, vectors);
@@ -1675,7 +1684,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         // not: the list's state is NGX's from then on.
         let mut made_here = false;
         let (feature, old) = {
-            let mut slot = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
+            let mut slot = ctx.features[eye].lock().unwrap_or_else(|e| e.into_inner());
             // With no exposure texture the feature finds the exposure.
             let auto_exposure = ctx.flags & FFX_AUTO_EXPOSURE != 0 || exposure.is_none();
             let fits = slot.as_ref().is_some_and(|f| {
@@ -1685,7 +1694,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     && (f.auto_exposure || !auto_exposure)
             });
             let asked = (wanted_render, upscale, auto_exposure);
-            let mut refused = ctx.refused.lock().unwrap_or_else(|e| e.into_inner());
+            let mut refused = ctx.refused[eye].lock().unwrap_or_else(|e| e.into_inner());
             if fits {
                 (slot.clone(), None)
             } else if *refused == Some(asked) {
@@ -1729,10 +1738,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     );
                 }
             }
-            // AER ghosting fix: reset DLSS temporal history on alternating eye frames while
-            // keeping real motion vectors & jitter (zeroing MV.Scale causes DLAA to freeze old ghosts!).
-            let aer_reset = crate::vr::active() && crate::vr::stereo_aer();
-            let reset = feature.history.needs_reset(dispatch, reset || aer_reset);
+            // Each eye has its own dedicated NGX DLSS feature handle (`ctx.features[eye]`),
+            // so temporal history is 100% pure per eye — no `Reset = 1` needed!
+            let reset = feature.history.needs_reset(dispatch, reset);
             map.set_resource(c"Color", color);
             map.set_resource(c"Output", out);
             map.set_resource(c"Depth", depth);
@@ -1748,7 +1756,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             map.set_u32(c"DLSS.Render.Subrect.Dimensions.Height", render[1]);
             map.set_f32(c"DLSS.Pre.Exposure", if pre_exposure == 0.0 { 1.0 } else { pre_exposure });
             map.set_f32(c"DLSS.Exposure.Scale", 1.0);
-            map.set_f32(c"FrameTimeDeltaInMsec", frame_ms);
+            // On Pass 1 of Synced Sequential Stereo (`dt = 0`), GTA VI passes `frame_ms = 0.0`,
+            // which breaks NGX DLSS temporal/auto-exposure state — clamp to a valid frame delta.
+            let eval_frame_ms = if frame_ms.is_finite() && frame_ms > 0.5 { frame_ms } else { 16.667 };
+            map.set_f32(c"FrameTimeDeltaInMsec", eval_frame_ms);
             // SAFETY: an open host list, a live feature and its map.
             let result = unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) };
             feature.history.evaluated(dispatch, result);

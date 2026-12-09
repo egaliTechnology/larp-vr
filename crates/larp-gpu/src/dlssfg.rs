@@ -325,12 +325,8 @@ fn fsr_version() -> String {
     })
 }
 
-/// What was asked for (auto-suppressed while VR True Stereo AER is active, since
-/// a single FG stream would interpolate between alternating Left and Right eyes).
+/// What was asked for.
 fn asked() -> u32 {
-    if crate::vr::active() && crate::vr::stereo_aer() {
-        return 0;
-    }
     ASKED.load(Relaxed)
 }
 
@@ -1290,10 +1286,15 @@ struct Presenting {
     /// The value last signalled behind a list of ours.
     sent: u64,
     lists: Vec<OwnList>,
-    pictures: Option<Arc<Pictures>>,
-    feature: Option<Arc<Feature>>,
-    /// What a feature that could not be made was asked for: not asked again.
-    refused: Option<Made>,
+    /// Separate per-eye picture sets (`[0]` Left / flat / Depth 3D, `[1]` Right eye) so Dual Per-Eye
+    /// DLSS-FG never overwrites one eye's kept/generated textures while the other eye is displaying!
+    pictures: [Option<Arc<Pictures>>; 2],
+    /// Dual per-eye DLSS-FG / FSR-FG features (`[0]` = Left / flat / Depth 3D, `[1]` = Right eye
+    /// in True Stereo AER / Synced Sequential) so each eye interpolates cleanly (`L0->L1`, `R0->R1`)
+    /// with zero cross-eye artifacts (OXFR-style)!
+    features: [Option<Arc<Feature>>; 2],
+    /// What a feature that could not be made was asked for: not asked again (per eye).
+    refused: [Option<Made>; 2],
     /// Things lists of ours name, each until our fence passes its value.
     retiring: Vec<(u64, Box<dyn std::any::Any + Send>)>,
     /// The pictures still to show of the title's last frame, with their times.
@@ -1301,11 +1302,13 @@ struct Presenting {
     /// The title's last present, and the time between its presents.
     last: Option<Instant>,
     interval: Duration,
-    /// The last frame's camera, if the frame before this one was generated to.
-    earlier: Option<View>,
-    /// The next evaluation starts anew: the frame before it was not given
+    /// The last frame's camera per eye, if the frame before this one was generated to.
+    earlier: [Option<View>; 2],
+    /// The next evaluation starts anew per eye: the frame before it was not given
     /// to the feature.
-    anew: bool,
+    anew: [bool; 2],
+    /// Eye index (`Some(0)` Left / `Some(1)` Right) that `pictures` currently holds in VR True Stereo.
+    active_eye: Option<usize>,
     /// The time between the title's last two presents.
     step: Duration,
     failures: u32,
@@ -1342,15 +1345,16 @@ impl Presenting {
             fence,
             sent: 0,
             lists: Vec::new(),
-            pictures: None,
-            feature: None,
-            refused: None,
+            pictures: [None, None],
+            features: [None, None],
+            refused: [None, None],
             retiring: Vec::new(),
             waiting: VecDeque::new(),
             last: None,
             interval: Duration::from_micros(33_333),
-            earlier: None,
-            anew: true,
+            earlier: [None, None],
+            anew: [true, true],
+            active_eye: None,
             step: Duration::from_micros(33_333),
             failures: 0,
             anchor: None,
@@ -1453,7 +1457,8 @@ impl Presenting {
     /// Shows one of our pictures: put into the swap chain's buffer on a
     /// list of ours, with the planes over it, then presented.
     fn show(&mut self, host: &Host, shown: Shown) {
-        let Some(pictures) = self.pictures.clone() else { return };
+        let eye = self.active_eye.unwrap_or(0);
+        let Some(pictures) = self.pictures[eye].clone() else { return };
         let source = match shown {
             Shown::Kept => &pictures.kept,
             Shown::Generated(i) => &pictures.generated[i],
@@ -1526,9 +1531,9 @@ impl Presenting {
                     // Pass the unstretched native-aspect 3D frame (e.g. 2880x2160 or 3360x2520)
                     // directly to VR instead of the 16:9-stretched swapchain back buffer.
                     let ui = pictures.over.first().map(|(p, _)| (p, OVER_REST));
-                    crate::vr::submit_frame(host, source, PICTURE_REST, ui, DXGI_FORMAT(pictures.made_for.2), fg_age_ms);
+                    crate::vr::submit_frame_eye(host, source, PICTURE_REST, ui, DXGI_FORMAT(pictures.made_for.2), fg_age_ms, self.active_eye);
                 } else {
-                    crate::vr::submit_frame(host, &back, D3D12_RESOURCE_STATE_PRESENT, None, format, fg_age_ms);
+                    crate::vr::submit_frame_eye(host, &back, D3D12_RESOURCE_STATE_PRESENT, None, format, fg_age_ms, self.active_eye);
                 }
             }
             self.present();
@@ -1572,11 +1577,11 @@ impl Presenting {
 
     /// Our pictures for a frame of this size and format, with `count`
     /// generated ones, and our copies for the planes `over` it.
-    fn pictures_for(&mut self, size: [u32; 2], format: DXGI_FORMAT, count: usize, over: &[Over]) -> Option<Arc<Pictures>> {
+    fn pictures_for(&mut self, eye: usize, size: [u32; 2], format: DXGI_FORMAT, count: usize, over: &[Over]) -> Option<Arc<Pictures>> {
         let key = (size[0], size[1], format.0);
         let (over_descs, over_for): (Vec<_>, Vec<_>) = over.iter().map(|plane| describe(&plane.0.texture)).unzip();
         if let Some(p) =
-            self.pictures.as_ref().filter(|p| p.made_for == key && p.generated.len() == count && p.over_for == over_for)
+            self.pictures[eye].as_ref().filter(|p| p.made_for == key && p.generated.len() == count && p.over_for == over_for)
         {
             return Some(p.clone());
         }
@@ -1605,7 +1610,7 @@ impl Presenting {
             })
             .collect::<Option<Vec<_>>>()?;
         let made = Arc::new(Pictures { kept, generated, over, made_for: key, over_for });
-        if let Some(old) = self.pictures.replace(made.clone()) {
+        if let Some(old) = self.pictures[eye].replace(made.clone()) {
             self.retire(Box::new(old));
         }
         Some(made)
@@ -2057,8 +2062,8 @@ fn switch(
     }
     match presenting {
         Some(p) => {
-            p.anew = true;
-            p.earlier = None;
+            p.anew = [true, true];
+            p.earlier = [None, None];
             p.failures = 0;
         }
         None => {
@@ -2142,8 +2147,9 @@ pub(crate) fn present(
     // Why this frame is presented as it is, if it is.
     let aside = |p: &mut Presenting, counter: &AtomicU64| {
         counter.fetch_add(1, Relaxed);
-        p.anew = true;
-        p.earlier = None;
+        p.anew = [true, true];
+        p.earlier = [None, None];
+        p.active_eye = None;
         false
     };
     if plain {
@@ -2193,10 +2199,13 @@ pub(crate) fn present(
             }
         },
     };
-    if p.refused == Some(wanted) {
+    let vr_true = crate::vr::active() && crate::vr::stereo_true();
+    let eye = if vr_true { (view.near.to_bits() & 1) as usize } else { 0 };
+    p.active_eye = vr_true.then_some(eye);
+    if p.refused[eye] == Some(wanted) {
         return aside(p, failed);
     }
-    let Some(pictures) = p.pictures_for(size, format, each as usize, over) else {
+    let Some(pictures) = p.pictures_for(eye, size, format, each as usize, over) else {
         give_up(
             generator,
             format_args!("no textures for the generated frames"),
@@ -2204,9 +2213,9 @@ pub(crate) fn present(
         );
         return aside(p, failed);
     };
-    let reset = p.anew || inputs.reset || p.earlier.is_none();
-    let earlier = p.earlier.unwrap_or(view);
-    let mut feature = p.feature.clone().filter(|f| f.made_for == wanted);
+    let reset = p.anew[eye] || inputs.reset || p.earlier[eye].is_none();
+    let earlier = p.earlier[eye].unwrap_or(view);
+    let mut feature = p.features[eye].clone().filter(|f| f.made_for == wanted);
     let mut made = None;
     // Why the generation failed, if it did.
     let mut failure: Option<String> = None;
@@ -2365,11 +2374,11 @@ pub(crate) fn present(
     p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));
     match made {
         Some(Some(new)) => {
-            if let Some(old) = p.feature.replace(new) {
+            if let Some(old) = p.features[eye].replace(new) {
                 p.retire(Box::new(old));
             }
         }
-        Some(None) => p.refused = Some(wanted),
+        Some(None) => p.refused[eye] = Some(wanted),
         None => {}
     }
     if !ran {
@@ -2407,14 +2416,14 @@ pub(crate) fn present(
             }
         }
         // The title's picture is in ours: shown from there, once.
-        p.anew = true;
-        p.earlier = None;
+        p.anew[eye] = true;
+        p.earlier[eye] = None;
         p.show(host, Shown::Kept);
         return true;
     }
     p.failures = 0;
-    p.anew = false;
-    p.earlier = Some(view);
+    p.anew[eye] = false;
+    p.earlier[eye] = Some(view);
     RESETS.fetch_add(u64::from(reset), Relaxed);
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
     crate::host::frames_generated();
@@ -2441,8 +2450,8 @@ pub(crate) fn before_resize() {
     DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
     p.waiting.clear();
     p.anchor = None;
-    p.anew = true;
-    p.earlier = None;
+    p.anew = [true, true];
+    p.earlier = [None, None];
     p.wait();
 }
 
