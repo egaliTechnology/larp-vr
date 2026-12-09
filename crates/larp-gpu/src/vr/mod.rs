@@ -1112,6 +1112,12 @@ static COPIES_DONE: AtomicU64 = AtomicU64::new(0);
 static COPIES_SKIPPED: AtomicU64 = AtomicU64::new(0);
 static FG_GEN_COPIES: AtomicU64 = AtomicU64::new(0);
 static FG_REAL_COPIES: AtomicU64 = AtomicU64::new(0);
+/// Monotonic frame pose timestamp guard & live smoothed real-frame interval (ms) so ATW
+/// automatically matches 18/30/60/120 FPS render latency and never jumps backwards between
+/// DLSS-FG `Kept` and `Generated` frames.
+static LAST_SUBMIT_POSE_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_REAL_SUBMIT_MS: AtomicU64 = AtomicU64::new(0);
+static LIVE_REAL_DT_MS: AtomicU64 = AtomicU64::new(25);
 
 unsafe impl Send for CopyRing {}
 
@@ -1423,7 +1429,22 @@ fn submit_frame_inner(
         vr_log(&format!("vr: first game frame copied into VR ring ({w}x{h}, fmt={})", fmt.0));
     }
 
-    let pose_ms = elapsed_ms().saturating_sub(fg_age_ms);
+    let now_submit_ms = elapsed_ms();
+    if fg_frac >= 0.999 {
+        let prev_real = LAST_REAL_SUBMIT_MS.swap(now_submit_ms, Ordering::Relaxed);
+        if prev_real != 0 {
+            let dt = now_submit_ms.saturating_sub(prev_real).clamp(10, 90);
+            let old = LIVE_REAL_DT_MS.load(Ordering::Relaxed);
+            let ema = (old * 7 + dt) / 8;
+            LIVE_REAL_DT_MS.store(ema.clamp(10, 90), Ordering::Relaxed);
+        }
+    }
+    // Keep `pose_ms` strictly monotonically non-decreasing so `Generated(0)` following `Kept`
+    // can NEVER step backwards in time and cause 60Hz sawtooth pose-jump judder!
+    let raw_pose_ms = now_submit_ms.saturating_sub(fg_age_ms);
+    let prev_pose_ms = LAST_SUBMIT_POSE_MS.load(Ordering::Relaxed);
+    let pose_ms = raw_pose_ms.max(prev_pose_ms);
+    LAST_SUBMIT_POSE_MS.store(pose_ms, Ordering::Relaxed);
     let dseq = DEPTH_SEQ.load(Ordering::Acquire);
     let prev_dseq = LAST_AER_DEPTH_SEQ.swap(dseq, Ordering::AcqRel);
     let depth_fresh = dseq != prev_dseq;
@@ -1608,6 +1629,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
     let mut pitch_still_frames: u32 = 0;
     let mut recenter_was_down = false;
     let mut prev_raw_head: Option<(XrQuaternionf, [f32; 3], bool)> = None;
+    let mut last_atw_target_ms: u64 = 0;
 
     loop {
         if xr.exit_requested {
@@ -1708,6 +1730,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
             if let Ok(mut h) = POSE_HISTORY.lock() {
                 h.clear();
             }
+            last_atw_target_ms = 0;
             record_pose_sample(now_ms, head_q);
         } else {
             record_pose_sample(now_ms, head_q);
@@ -2135,8 +2158,10 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
         let src_snap = if aer_pair.is_some() {
             aer_pair
         } else {
-            let g = mailbox.latest.lock().unwrap_or_else(|e| e.into_inner());
-            g.back().cloned().map(|f| {
+            // Use `pick_ready` (already-completed GPU copy) for Depth 3D & Mono too, so `vr_queue`
+            // NEVER stalls on GTA VI's 25-55 ms main GPU queue and misses OpenXR's display deadline!
+            let mut g = mailbox.latest.lock().unwrap_or_else(|e| e.into_inner());
+            pick_ready(&mut g).map(|f| {
                 mailbox.active_slot.store(f.slot as u32, Ordering::Release);
                 (
                     f.color.clone(),
@@ -2175,34 +2200,46 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
             // Native OpenXR hardware ATW (`render_poses = atw_render_q`) for silky-smooth Depth 3D + DLSS-FG
             // AND unified AER ATW: in AER, `asw_qr` rotates ONLY the older eye into the newer eye's exact
             // frame (`q_fresh`) so OpenXR's hardware ATW warps both eyes cleanly together!
-            let atw_ms = ATW_DELAY_MS.load(Ordering::Relaxed) as u64;
+            let atw_ms = ATW_DELAY_MS.load(Ordering::Relaxed) as i64;
+            let live_dt = LIVE_REAL_DT_MS.load(Ordering::Relaxed) as i64;
+            // Adaptive render-to-present latency: scales automatically with live game frame time
+            // (`live_dt`: ~17 ms at 60 FPS, ~33 ms at 30 FPS, ~55 ms at 18 FPS) plus the user's
+            // `atw_delay_ms - 35` fine-tune offset so new frames never jump backwards at any FPS!
             let eff_atw_ms = if color_r.is_some() {
-                atw_ms.max(dt_game_ms)
-            } else if crate::dlssfg::generated_each() == 0 {
-                atw_ms.saturating_sub(18)
+                (atw_ms.max(dt_game_ms as i64)).max(0) as u64
             } else {
-                // `submit_frame_inner` already subtracts `fg_age_ms` for DLSS-FG generated frames;
-                // trim `atw_ms` by 15 ms so ATW stops cleanly with the rendered frame without
-                // post-stop bounceback or black side bars.
-                atw_ms.saturating_sub(15)
+                let trim = atw_ms - 35;
+                (live_dt + trim).clamp(0, 120) as u64
             };
             let mut asw_qr = [0.0f32, 0.0, 0.0, 1.0];
             if head_on && frame.orientation_valid {
+                let use_stamped = crate::dlssfg::generated_each() == 0;
                 if color_r.is_some() {
                     if stereo_synced() {
                         // In Synced Sequential Stereo, Pass 1 (Right eye) runs with `dt = 0` and
                         // shares Pass 0's (Left eye's) exact head pose — use a single unified ATW
                         // pose with zero artificial cross-eye rotation (`asw_qr = identity`)!
-                        atw_render_q = stamped_l.unwrap_or_else(|| lookup_pose_at(pose_ms_l.saturating_sub(eff_atw_ms), head_q));
+                        let raw_target = pose_ms_l.saturating_sub(eff_atw_ms);
+                        let target_ms = raw_target.max(last_atw_target_ms);
+                        last_atw_target_ms = target_ms;
+                        atw_render_q = if use_stamped {
+                            stamped_l.unwrap_or_else(|| lookup_pose_at(target_ms, head_q))
+                        } else {
+                            lookup_pose_at(target_ms, head_q)
+                        };
                     } else {
-                        let q_l = stamped_l.unwrap_or_else(|| lookup_pose_at(pose_ms_l.saturating_sub(eff_atw_ms), head_q));
-                        let q_r = stamped_r.unwrap_or_else(|| {
-                            if pose_ms_r == pose_ms_l {
-                                q_l
-                            } else {
-                                lookup_pose_at(pose_ms_r.saturating_sub(eff_atw_ms), head_q)
-                            }
-                        });
+                        let raw_l = pose_ms_l.saturating_sub(eff_atw_ms);
+                        let raw_r = pose_ms_r.saturating_sub(eff_atw_ms);
+                        let q_l = if use_stamped {
+                            stamped_l.unwrap_or_else(|| lookup_pose_at(raw_l, head_q))
+                        } else {
+                            lookup_pose_at(raw_l, head_q)
+                        };
+                        let q_r = if use_stamped {
+                            stamped_r.unwrap_or_else(|| lookup_pose_at(raw_r, head_q))
+                        } else {
+                            lookup_pose_at(raw_r, head_q)
+                        };
                         let (q_stale, q_fresh) = if asw_stale == 0 { (q_l, q_r) } else { (q_r, q_l) };
                         atw_render_q = q_fresh;
                         if asw_stale < 2 && pose_ms_l != pose_ms_r {
@@ -2215,10 +2252,12 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
                         }
                     }
                 } else {
-                    // Depth 3D (+ DLSS-FG): always use the smooth, monotonic `POSE_HISTORY`
-                    // timeline (`pose_ms_l - eff_atw_ms`) — never `CAM_POSE_RING`, which is
-                    // asynchronous to DLSS-FG present and caused alternate-pose flashes & black bars.
-                    atw_render_q = lookup_pose_at(pose_ms_l.saturating_sub(eff_atw_ms), head_q);
+                    // Depth 3D & Mono: strictly monotonic `POSE_HISTORY` timestamp (`target_ms >= last_atw_target_ms`)
+                    // so OpenXR ATW can NEVER jump backwards to an earlier pose!
+                    let raw_target = pose_ms_l.saturating_sub(eff_atw_ms);
+                    let target_ms = raw_target.max(last_atw_target_ms);
+                    last_atw_target_ms = target_ms;
+                    atw_render_q = lookup_pose_at(target_ms, head_q);
                 }
             }
             let (rw, rh) = depth_snap

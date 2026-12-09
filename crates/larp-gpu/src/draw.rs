@@ -6445,7 +6445,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             let recorded =
                 self.record_before(list, false, || format!("draw {count}x{instances} from {from} instance {first_instance}"));
-            let hud = self.hud_viewport();
+            let hud = self.hud_viewport(false);
             let frontend = hud.or_else(|| if count == 3 && instances == 1 { self.native_frontend_viewport() } else { None });
             if let Some(viewport) = hud { self.set_hud_scissors(list, viewport); }
             if let Some(viewport) = frontend {
@@ -6507,8 +6507,18 @@ impl State {
         scissors(list, &self.hud_scissors);
     }
 
-    fn hud_viewport(&mut self) -> Option<D3D12_VIEWPORT> {
-        let vr_hud_s = if crate::vr::active() && crate::vr::head_tracking_live() {
+    fn hud_viewport(&mut self, indexed: bool) -> Option<D3D12_VIEWPORT> {
+        // When the game's output resolution IS 3840x2160 (`NATIVE_OUTPUT` is `None` or `(3840, 2160)`),
+        // the 3D scene's own fullscreen post-process / tonemap blits (`DrawInstanced(3, 1)` with
+        // `depth == 0`) ALSO target `(3840, 2160, 28)`! Never shrink those — only shrink Scaleform /
+        // HUD draws (`indexed` or stencil `depth != 0`) when the HUD shares 3840x2160 with the 3D buffer!
+        let separate_hud_surface = larp_core::NATIVE_OUTPUT
+            .get()
+            .is_some_and(|&(w, h)| (w, h) != (3840, 2160));
+        let vr_hud_s = if crate::vr::active()
+            && crate::vr::head_tracking_live()
+            && (separate_hud_surface || indexed || self.depth != 0)
+        {
             let s = crate::vr::hud_scale();
             (s < 0.995).then_some(s)
         } else {
@@ -6766,7 +6776,7 @@ impl State {
             let recorded = self.record_before(list, false, || {
                 format!("indexed {indices}x{instances} from {first} base {base} instance {first_instance}")
             });
-            let hud = self.hud_viewport();
+            let hud = self.hud_viewport(true);
             if let Some(viewport) = hud {
                 self.set_hud_scissors(list, viewport);
                 viewports(list, &[viewport]);
