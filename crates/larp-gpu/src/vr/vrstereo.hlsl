@@ -66,6 +66,7 @@ cbuffer PC : register(b0)
     float reticle_ty;  // 51: VR motion-aim reticle vertical tangent (+up)
     float clamp_tw;    // 52: horizontal half-FOV clamp tangent (<= tw)
     float clamp_th;    // 53: vertical half-FOV clamp tangent (<= th)
+    float ui_scale;    // 54: HUD/UI scale toward FOV center (0.45..1.0; <1 pulls HUD into VR sweet spot)
 };
 
 static const uint F_HDR            = 1u << 0;
@@ -629,16 +630,22 @@ void CS_Warp(uint3 tid : SV_DispatchThreadID)
 
     c.rgb *= edge;
 
-    // Composite separate UI plane (if larp captured one) at zero disparity.
-    // When VR motion-control aiming (`F_RETICLE`) is active, mask out GTA VI's built-in white
-    // center-screen aim dot so only our 3D controller-tracked holographic reticle is shown.
+    // Composite separate UI plane (if larp captured one) at zero disparity, scaled inward toward
+    // the center of the FOV by `ui_scale` so minimap, health, subtitles, and prompts sit inside
+    // the headset's sweet spot. When VR motion-control aiming is active, mask out GTA VI's
+    // built-in white center-screen aim dot so only our 3D holographic reticle is shown.
     if ((flags & F_HAS_UI) != 0u)
     {
-        float2 ui_uv = f / float2((float)src_w, (float)src_h);
-        float4 h = ui_tex.SampleLevel(lin_clamp, ui_uv, 0.0);
-        if ((flags & (F_RETICLE | F_HIDE_UI_CENTER)) != 0u && length(ui_uv - float2(0.5, 0.5)) < 0.04)
-            h = 0.0;
-        c.rgb = c.rgb * (1.0 - h.a) + h.rgb;
+        float2 raw_uv = f / float2((float)src_w, (float)src_h);
+        float s_ui = max(ui_scale, 0.25);
+        float2 ui_uv = (raw_uv - 0.5) / s_ui + 0.5;
+        if (ui_uv.x >= 0.0 && ui_uv.x <= 1.0 && ui_uv.y >= 0.0 && ui_uv.y <= 1.0)
+        {
+            float4 h = ui_tex.SampleLevel(lin_clamp, ui_uv, 0.0);
+            if ((flags & (F_RETICLE | F_HIDE_UI_CENTER)) != 0u && length(ui_uv - float2(0.5, 0.5)) < 0.075)
+                h = 0.0;
+            c.rgb = c.rgb * (1.0 - h.a) + h.rgb;
+        }
     }
 
     // Holographic 3D VR motion-control aiming reticle (tracks right controller's true bullet ray

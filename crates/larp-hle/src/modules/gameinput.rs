@@ -1034,6 +1034,7 @@ impl State {
         let capture = mapped && mouse::mouse_captured();
         let fallback = (!any_pad).then(PadState::default);
         let mut any_right_stick = false;
+        let mut any_aiming = false;
         for (slot, pad) in pads.into_iter().chain([fallback]).enumerate() {
             // The keyboard also presses every connected pad: hosts list
             // pads that press nothing (a keyboard's analog-joystick
@@ -1046,11 +1047,15 @@ impl State {
                 if p.right_x.abs() > 0.08 || p.right_y.abs() > 0.08 {
                     any_right_stick = true;
                 }
+                if p.left_trigger > 0.15 || p.right_trigger > 0.15 {
+                    any_aiming = true;
+                }
             }
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
         if larp_gpu::vr::active() {
             larp_gpu::vr::set_gamepad_right_stick_active(any_right_stick);
+            larp_gpu::vr::set_gamepad_aiming(any_aiming);
         }
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events

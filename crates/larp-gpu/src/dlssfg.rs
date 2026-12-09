@@ -1523,13 +1523,14 @@ impl Presenting {
             if crate::vr::active() {
                 // Compute how old this interpolated FG frame is relative to the current game frame:
                 // `Shown::Kept` = 0 ms; `Shown::Generated(i)` of `n` = `((n - i) / (n + 1)) * interval_ms`.
-                let fg_age_ms = match shown {
-                    Shown::Kept => 0,
+                let (fg_age_ms, fg_frac) = match shown {
+                    Shown::Kept => (0, 1.0f32),
                     Shown::Generated(i) => {
                         let n = pictures.generated.len();
                         let step_ms = self.interval.as_secs_f32() * 1000.0;
-                        let frac = (n.saturating_sub(i) as f32) / (n as f32 + 1.0);
-                        (frac * step_ms).round().clamp(0.0, 50.0) as u64
+                        let frac_back = (n.saturating_sub(i) as f32) / (n as f32 + 1.0);
+                        let frac_fwd = ((i + 1) as f32) / (n as f32 + 1.0);
+                        ((frac_back * step_ms).round().clamp(0.0, 50.0) as u64, frac_fwd.clamp(0.0, 1.0))
                     }
                 };
                 let own = [pictures.made_for.0, pictures.made_for.1];
@@ -1537,9 +1538,9 @@ impl Presenting {
                     // Pass the unstretched native-aspect 3D frame (e.g. 2880x2160 or 3360x2520)
                     // directly to VR instead of the 16:9-stretched swapchain back buffer.
                     let ui = pictures.over.first().map(|(p, _)| (p, OVER_REST));
-                    crate::vr::submit_frame_eye(host, source, PICTURE_REST, ui, DXGI_FORMAT(pictures.made_for.2), fg_age_ms, self.active_eye);
+                    crate::vr::submit_frame_eye(host, source, PICTURE_REST, ui, DXGI_FORMAT(pictures.made_for.2), fg_age_ms, fg_frac, self.active_eye);
                 } else {
-                    crate::vr::submit_frame_eye(host, &back, D3D12_RESOURCE_STATE_PRESENT, None, format, fg_age_ms, self.active_eye);
+                    crate::vr::submit_frame_eye(host, &back, D3D12_RESOURCE_STATE_PRESENT, None, format, fg_age_ms, fg_frac, self.active_eye);
                 }
             }
             self.present();

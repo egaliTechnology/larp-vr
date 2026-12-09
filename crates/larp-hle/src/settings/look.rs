@@ -85,6 +85,8 @@ pub(super) enum VrOpt {
     Gamma,
     EdgeFade,
     HeadDeadZone,
+    ContentFilter,
+    HudScale,
 }
 
 const VR_HFOV_CLAMP_STEPS: &[u32] = &[0, 115, 110, 105, 100, 95, 90, 85, 80, 75, 70];
@@ -98,6 +100,7 @@ const VR_GAMMA_STEPS: &[f32] = &[1.0, 1.1, 1.2, 1.3, 1.4, 1.6, 1.8, 2.0];
 const VR_FADE_STEPS: &[f32] = &[0.0, 1.5, 3.0, 5.0, 8.0];
 const VR_DEAD_STEPS: &[f32] = &[0.0, 0.2, 0.5, 1.0, 1.5];
 const VR_GAIN_STEPS: &[f32] = &[1.00, 1.25, 1.40, 1.50, 1.60, 1.70, 1.75, 1.85, 2.00, 2.25, 2.50];
+const VR_HUD_SCALE_STEPS: &[f32] = &[0.50, 0.56, 0.62, 0.68, 0.75, 0.82, 0.90, 1.00];
 
 fn nearest_f32(steps: &[f32], val: f32) -> usize {
     steps
@@ -134,6 +137,8 @@ fn vr_values(opt: VrOpt) -> Option<(usize, usize)> {
         VrOpt::Gamma => Some((VR_GAMMA_STEPS.len(), nearest_f32(VR_GAMMA_STEPS, vr::gamma_lift()))),
         VrOpt::EdgeFade => Some((VR_FADE_STEPS.len(), nearest_f32(VR_FADE_STEPS, vr::edge_fade_deg()))),
         VrOpt::HeadDeadZone => Some((VR_DEAD_STEPS.len(), nearest_f32(VR_DEAD_STEPS, vr::head_dead_deg()))),
+        VrOpt::ContentFilter => Some((2, usize::from(vr::content_filter() || crate::profanity::enabled()))),
+        VrOpt::HudScale => Some((VR_HUD_SCALE_STEPS.len(), nearest_f32(VR_HUD_SCALE_STEPS, vr::hud_scale()))),
     }
 }
 
@@ -160,6 +165,11 @@ fn vr_set(opt: VrOpt, to: usize) {
         VrOpt::Gamma => vr::set_gamma_lift(VR_GAMMA_STEPS[to.min(VR_GAMMA_STEPS.len() - 1)]),
         VrOpt::EdgeFade => vr::set_edge_fade_deg(VR_FADE_STEPS[to.min(VR_FADE_STEPS.len() - 1)]),
         VrOpt::HeadDeadZone => vr::set_head_dead_deg(VR_DEAD_STEPS[to.min(VR_DEAD_STEPS.len() - 1)]),
+        VrOpt::ContentFilter => {
+            vr::set_content_filter(to != 0);
+            crate::profanity::set_enabled(to != 0);
+        }
+        VrOpt::HudScale => vr::set_hud_scale(VR_HUD_SCALE_STEPS[to.min(VR_HUD_SCALE_STEPS.len() - 1)]),
     }
     if opt != VrOpt::Recenter {
         vr::save_settings();
@@ -188,6 +198,8 @@ fn vr_default_idx(opt: VrOpt) -> usize {
         VrOpt::Gamma => nearest_f32(VR_GAMMA_STEPS, 1.0),
         VrOpt::EdgeFade => nearest_f32(VR_FADE_STEPS, 3.0),
         VrOpt::HeadDeadZone => nearest_f32(VR_DEAD_STEPS, 0.0),
+        VrOpt::ContentFilter => 0,
+        VrOpt::HudScale => nearest_f32(VR_HUD_SCALE_STEPS, 0.68),
     }
 }
 
@@ -246,6 +258,11 @@ fn vr_choice_labels(opt: VrOpt) -> Vec<String> {
         VrOpt::Gamma => VR_GAMMA_STEPS.iter().map(|&v| format!("{v:.2}")).collect(),
         VrOpt::EdgeFade => VR_FADE_STEPS.iter().map(|&v| format!("{v:.1} deg")).collect(),
         VrOpt::HeadDeadZone => VR_DEAD_STEPS.iter().map(|&v| format!("{v:.1} deg")).collect(),
+        VrOpt::ContentFilter => vec!["Off".into(), "On (Mute Profanity)".into()],
+        VrOpt::HudScale => VR_HUD_SCALE_STEPS
+            .iter()
+            .map(|&v| if v >= 0.99 { "100% (Full Edges)".into() } else { format!("{:.0}% (Centered)", v * 100.0) })
+            .collect(),
     }
 }
 
@@ -330,6 +347,14 @@ fn vr_label_and_about(opt: VrOpt) -> (&'static str, &'static str) {
         VrOpt::HeadDeadZone => (
             "Head Dead Zone (TAA)",
             "Holds camera orientation within this angle of head tremor so TAA converges sharper.",
+        ),
+        VrOpt::ContentFilter => (
+            "Language Filter",
+            "Smoothly mutes spoken profanity (F-word, shit, Lord's name in vain) using local Vosk speech recognition on voice streams.",
+        ),
+        VrOpt::HudScale => (
+            "HUD Scale (Center UI)",
+            "Pulls GTA VI's HUD (minimap, health, subtitles, prompts) inward toward the center of your VR FOV for easy reading.",
         ),
     }
 }
@@ -533,6 +558,8 @@ fn tabs(s: &State) -> Vec<Tab> {
                     Section {
                         title: "PICTURE & COMFORT",
                         items: vec![
+                            Item::Vr(VrOpt::HudScale),
+                            Item::Vr(VrOpt::ContentFilter),
                             Item::Vr(VrOpt::Sharpening),
                             Item::Vr(VrOpt::Gamma),
                             Item::Vr(VrOpt::EdgeFade),

@@ -28,10 +28,28 @@ static ORIG: AtomicUsize = AtomicUsize::new(0);
 static LOGGED_FIRST_6DOF: AtomicBool = AtomicBool::new(false);
 static LOGGED_FIRST_AER: AtomicBool = AtomicBool::new(false);
 static AIM_ANCHOR_BASIS: Mutex<Option<[[f32; 4]; 3]>> = Mutex::new(None);
+#[derive(Clone, Copy)]
+struct FpAnchor {
+    anchor_yaw: f32,
+    prev_gta_yaw: f32,
+    recenter_gen: u32,
+}
+static FP_ANCHOR: Mutex<Option<FpAnchor>> = Mutex::new(None);
 /// Last `(written_pos, applied_delta)` written to `GLOBAL_CAM_FRAME_RVA` so we never accumulate drift.
 static LAST_GLOBAL_SHIFT: Mutex<Option<([f32; 3], [f32; 3])>> = Mutex::new(None);
 
 type PropagateCamFrameFn = unsafe extern "C" fn(*mut [[f32; 4]; 4], *mut u8, *mut u8);
+
+#[inline]
+fn wrap_pi(mut a: f32) -> f32 {
+    while a > std::f32::consts::PI {
+        a -= std::f32::consts::TAU;
+    }
+    while a < -std::f32::consts::PI {
+        a += std::f32::consts::TAU;
+    }
+    a
+}
 
 #[inline]
 fn rot_z(v: [f32; 4], cos_y: f32, sin_y: f32) -> [f32; 4] {
@@ -76,14 +94,55 @@ unsafe extern "C" fn propagate_cam_frame_hook(
         //    RTGI, and DLSS-FG stay 100% consistent!)
         let is_third_person = !crate::firstperson::on();
         larp_gpu::vr::set_third_person_active(is_third_person);
+        larp_gpu::vr::set_in_vehicle(crate::vehicle::seat() != crate::vehicle::Seat::None);
         let hd = larp_gpu::vr::head_drive_state();
+        let tp_in_place_basis = |f: &[[f32; 4]; 4]| -> Option<[[f32; 4]; 3]> {
+            let fx = f[1][0];
+            let fy = f[1][1];
+            let hlen = (fx * fx + fy * fy).sqrt();
+            if hlen <= 1e-4 {
+                return None;
+            }
+            let hfwd = [fx / hlen, fy / hlen, 0.0, f[1][3]];
+            let hright = [hfwd[1], -hfwd[0], 0.0, f[0][3]];
+            let hup = [0.0, 0.0, 1.0, f[2][3]];
+            let game_pitch = f[1][2].clamp(-1.0, 1.0).asin();
+            let pitch = (game_pitch + hd.pitch).clamp(-1.45, 1.45);
+            let (sp, cp) = pitch.sin_cos();
+            let fwd1 = [
+                hfwd[0] * cp + hup[0] * sp,
+                hfwd[1] * cp + hup[1] * sp,
+                hfwd[2] * cp + hup[2] * sp,
+                f[1][3],
+            ];
+            let up1 = [
+                hup[0] * cp - hfwd[0] * sp,
+                hup[1] * cp - hfwd[1] * sp,
+                hup[2] * cp - hfwd[2] * sp,
+                f[2][3],
+            ];
+            let (sy, cy) = hd.yaw.sin_cos();
+            Some([
+                rot_z(hright, cy, sy),
+                rot_z(fwd1, cy, sy),
+                rot_z(up1, cy, sy),
+            ])
+        };
         if let Some((dyaw, dpitch)) = larp_gpu::vr::view_decouple_state() {
+            *FP_ANCHOR.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            larp_gpu::vr::set_cam_residual(0.0, 0.0);
             // Capture GTA VI's real weapon-aim forward vector BEFORE locking `f[0..3]` to the
             // decoupled head view, so our 3D VR aiming reticle tracks the exact bullet ray!
             let aim_fwd = f[1];
             let anchor = {
                 let mut g = AIM_ANCHOR_BASIS.lock().unwrap_or_else(|e| e.into_inner());
-                *g.get_or_insert([f[0], f[1], f[2]])
+                *g.get_or_insert_with(|| {
+                    if is_third_person {
+                        tp_in_place_basis(f).unwrap_or([f[0], f[1], f[2]])
+                    } else {
+                        [f[0], f[1], f[2]]
+                    }
+                })
             };
             let right = anchor[0];
             let fwd = anchor[1];
@@ -125,36 +184,78 @@ unsafe extern "C" fn propagate_cam_frame_hook(
             }
             larp_gpu::vr::set_aim_reticle(None);
 
-            // In Third-Person VR, rotate the camera IN PLACE around its own vantage point `f[3]`
-            // by exact 1:1 head `(yaw, pitch)` instead of orbiting on a stick boom arm!
-            // Keep GTA's horizontal heading from `f[1]` so the right analog stick still smoothly
-            // orbits the third-person camera around your character.
             if is_third_person {
-                let fx = f[1][0];
-                let fy = f[1][1];
-                let hlen = (fx * fx + fy * fy).sqrt();
-                if hlen > 1e-4 {
-                    let hfwd = [fx / hlen, fy / hlen, 0.0, f[1][3]];
-                    let hright = [hfwd[1], -hfwd[0], 0.0, f[0][3]];
-                    let hup = [0.0, 0.0, 1.0, f[2][3]];
-                    let pitch = hd.pitch.clamp(-1.45, 1.45);
-                    let (sp, cp) = pitch.sin_cos();
-                    let fwd1 = [
-                        hfwd[0] * cp + hup[0] * sp,
-                        hfwd[1] * cp + hup[1] * sp,
-                        hfwd[2] * cp + hup[2] * sp,
-                        f[1][3],
-                    ];
-                    let up1 = [
-                        hup[0] * cp - hfwd[0] * sp,
-                        hup[1] * cp - hfwd[1] * sp,
-                        hup[2] * cp - hfwd[2] * sp,
-                        f[2][3],
-                    ];
-                    let (sy, cy) = hd.yaw.sin_cos();
-                    f[0] = rot_z(hright, cy, sy);
-                    f[1] = rot_z(fwd1, cy, sy);
-                    f[2] = rot_z(up1, cy, sy);
+                *FP_ANCHOR.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                larp_gpu::vr::set_cam_residual(0.0, 0.0);
+                // In Third-Person VR (when NOT aiming), rotate the camera IN PLACE around its own
+                // vantage point `f[3]` by exact 1:1 head `(yaw, pitch)` instead of orbiting on a stick
+                // boom arm, while preserving GTA's vertical stick pitch (`f[1][2].asin()`).
+                // While aiming (`third_person_aiming()`), keep `f[0..3]` aligned with GTA's real aim
+                // camera so the aiming reticle and bullet trajectory match 100%!
+                if !larp_gpu::vr::third_person_aiming() {
+                    if let Some(basis) = tp_in_place_basis(f) {
+                        f[0] = basis[0];
+                        f[1] = basis[1];
+                        f[2] = basis[2];
+                    }
+                }
+            } else {
+                // First-Person VR: lock `camFrame[0..3]` directly to exact 1:1 OpenXR head
+                // orientation (`anchor_yaw + hd.yaw`, `hd.pitch`) for true zero-lag native-VR
+                // head turning (no GTA camera damping or `HEAD_GAIN` mismatch!). Right-stick
+                // turns advance `anchor_yaw` seamlessly, while `mousehook` receives the closed-loop
+                // residual so the player's body & walking direction smoothly match where you look.
+                let gta_yaw = f[1][1].atan2(f[1][0]);
+                let gta_pitch = f[1][2].clamp(-1.0, 1.0).asin();
+                let target_yaw = {
+                    let mut guard = FP_ANCHOR.lock().unwrap_or_else(|e| e.into_inner());
+                    let a = match *guard {
+                        Some(mut prev)
+                            if prev.recenter_gen == hd.recenter_gen
+                                && wrap_pi(gta_yaw - prev.prev_gta_yaw).abs() < 1.2 =>
+                        {
+                            if hd.right_stick_active {
+                                prev.anchor_yaw =
+                                    wrap_pi(prev.anchor_yaw + wrap_pi(gta_yaw - prev.prev_gta_yaw));
+                            }
+                            prev.prev_gta_yaw = gta_yaw;
+                            prev
+                        }
+                        _ => FpAnchor {
+                            anchor_yaw: wrap_pi(gta_yaw - hd.yaw),
+                            prev_gta_yaw: gta_yaw,
+                            recenter_gen: hd.recenter_gen,
+                        },
+                    };
+                    *guard = Some(a);
+                    wrap_pi(a.anchor_yaw + hd.yaw)
+                };
+                let target_pitch = hd.pitch.clamp(-1.45, 1.45);
+                let (sy, cy) = target_yaw.sin_cos();
+                let hfwd = [cy, sy, 0.0, f[1][3]];
+                let hright = [sy, -cy, 0.0, f[0][3]];
+                let hup = [0.0, 0.0, 1.0, f[2][3]];
+                let (sp, cp) = target_pitch.sin_cos();
+                f[0] = hright;
+                f[1] = [
+                    hfwd[0] * cp + hup[0] * sp,
+                    hfwd[1] * cp + hup[1] * sp,
+                    hfwd[2] * cp + hup[2] * sp,
+                    f[1][3],
+                ];
+                f[2] = [
+                    hup[0] * cp - hfwd[0] * sp,
+                    hup[1] * cp - hfwd[1] * sp,
+                    hup[2] * cp - hfwd[2] * sp,
+                    f[2][3],
+                ];
+                if hd.right_stick_active {
+                    larp_gpu::vr::set_cam_residual(0.0, 0.0);
+                } else {
+                    larp_gpu::vr::set_cam_residual(
+                        wrap_pi(target_yaw - gta_yaw),
+                        target_pitch - gta_pitch,
+                    );
                 }
             }
         }
@@ -182,9 +283,9 @@ unsafe extern "C" fn propagate_cam_frame_hook(
             }
         }
 
-        // 3. True Geometric Stereo (AER — Alternate-Eye Rendering) + bit-exact pose tag:
-        //    Only touch `camFrame.near` (`[frame + 0x54]`) when AER is active so Depth 3D remains
-        //    100% untouched!
+        // 3. True Geometric Stereo (AER / Synced Sequential) eye shift + bit-exact OpenXR pose
+        //    tag stamped into `camFrame.near` bits `1..4`. Only touch `camFrame.near` when AER /
+        //    Synced Sequential is active so Depth 3D stays 100% untouched!
         if let Some((eye, eye_shift_m)) = larp_gpu::vr::aer_next_eye_shift() {
             let pose_tag = larp_gpu::vr::stamp_cam_render_pose_q(hd.head_q);
             let eye_bit = eye & 1u32;
@@ -232,6 +333,11 @@ unsafe extern "C" fn propagate_cam_frame_hook(
             }
             unsafe { gpos_ptr.write_unaligned(gpos) };
             *last = Some((gpos, total_delta));
+        }
+    } else {
+        let mut g = FP_ANCHOR.lock().unwrap_or_else(|e| e.into_inner());
+        if g.is_some() {
+            *g = None;
         }
     }
 

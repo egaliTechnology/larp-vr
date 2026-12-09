@@ -33,6 +33,7 @@ mod host;
 pub mod mousehook;
 pub mod modules;
 pub mod inputnames;
+pub mod profanity;
 mod registry;
 pub mod rainrange;
 pub mod runtime;

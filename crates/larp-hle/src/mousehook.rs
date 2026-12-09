@@ -225,7 +225,12 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
         // Keep them accumulated for Pass 0 so 100% of head rotation is applied (true 1:1).
         (0.0, 0.0)
     } else {
-        let d = larp_gpu::vr::take_head_delta();
+        let (dh0, dp0) = larp_gpu::vr::take_head_delta();
+        let (ry, rp) = larp_gpu::vr::take_cam_residual();
+        let d = (
+            dh0 + (ry * 0.65).clamp(-0.35, 0.35),
+            dp0 + (rp * 0.65).clamp(-0.35, 0.35),
+        );
         if d.0 != 0.0 || d.1 != 0.0 {
             static ONCE: AtomicBool = AtomicBool::new(false);
             if !ONCE.swap(true, Ordering::Relaxed) {

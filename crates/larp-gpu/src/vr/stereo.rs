@@ -10,7 +10,7 @@ use crate::host::transition;
 
 const SOURCE: &str = include_str!("vrstereo.hlsl");
 
-const CONSTANTS: u32 = 54;
+const CONSTANTS: u32 = 55;
 const SRVS: u32 = 5;
 const UAVS: u32 = 4;
 const TABLE: u32 = SRVS + UAVS;
@@ -78,6 +78,8 @@ pub(crate) struct StereoConstants {
     /// Independent horizontal & vertical half-FOV clamp tangents (`<= tw`, `<= th`) for distortion-free FOV reduction.
     pub clamp_tw: f32,
     pub clamp_th: f32,
+    /// HUD/UI scale toward FOV center (`0.45..=1.0`, default `0.68` in VR gameplay).
+    pub ui_scale: f32,
 }
 const _: () = assert!(size_of::<StereoConstants>() == CONSTANTS as usize * 4);
 

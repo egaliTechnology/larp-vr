@@ -322,8 +322,8 @@ pub extern "system" fn XApuEnqueueCommand(
             // SAFETY: a process command is this struct.
             let command = unsafe { command.cast::<Process>().read_unaligned() };
             match slot {
-                Some(Stream { decoder: Some(d), converter: None, .. }) => {
-                    process(d, connection.options, &command, &mut state_ref.pcm_scratch, &mut result);
+                Some(Stream { decoder: Some(d), converter: None, filter }) => {
+                    process(d, filter, connection.options, &command, &mut state_ref.pcm_scratch, &mut result);
                 }
                 Some(s) => s.convert(connection, &command, &mut state_ref.pcm_scratch, &mut result),
                 None => result.error = INVALID_STREAM,
@@ -388,6 +388,7 @@ fn report(id: &CommandId, process: u32, result: &ApuResult) {
 struct Stream {
     decoder: Option<OpusDecoder>,
     converter: Option<Converter>,
+    filter: crate::profanity::StreamFilter,
 }
 
 impl Stream {
@@ -401,7 +402,8 @@ impl Stream {
             _ => Some(OpusDecoder::new(48_000, channels).ok()?),
         };
         let converter = (process != DECODE_OPUS).then(|| Converter::new(channels, start_pitch));
-        Some(Stream { decoder, converter })
+        let filter = crate::profanity::StreamFilter::new(48_000, channels);
+        Some(Stream { decoder, converter, filter })
     }
 
     /// Back to as activated: the decoder and the converter, or with
@@ -415,6 +417,7 @@ impl Stream {
         {
             c.reset();
         }
+        self.filter.reset();
     }
 
     /// One command of a converting kind: its frames (an Opus packet decoded,
@@ -492,17 +495,19 @@ impl Stream {
         // (checked against `room` above), written as bytes: it need not be
         // aligned.
         let write = |at: usize, v: f32| unsafe { output.add(at * 4).cast::<[u8; 4]>().write_unaligned(v.to_le_bytes()) };
-        if deinterleaved {
-            let mut out = converter.output.drain(..give * 2);
-            for i in 0..give {
-                if let (Some(l), Some(r)) = (out.next(), out.next()) {
-                    write(i, l);
-                    write(chunk + i, r);
+        if give > 0 {
+            crate::profanity::sync_from_vr_flag(larp_gpu::vr::content_filter());
+            let mut out_samples: Vec<f32> = converter.output.drain(..give * channels).collect();
+            self.filter.process_f32_in_place(&mut out_samples);
+            if deinterleaved {
+                for i in 0..give {
+                    write(i, out_samples[i * 2]);
+                    write(chunk + i, out_samples[i * 2 + 1]);
                 }
-            }
-        } else {
-            for (i, sample) in converter.output.drain(..give * channels).enumerate() {
-                write(i, sample);
+            } else {
+                for (i, sample) in out_samples.into_iter().enumerate() {
+                    write(i, sample);
+                }
             }
         }
         let left = converter.output.len() / channels;
@@ -680,6 +685,7 @@ fn decode_into_scratch<'a>(
 /// from `first_frame` on, at most `frame_count` of them.
 fn process(
     decoder: &mut OpusDecoder,
+    filter: &mut crate::profanity::StreamFilter,
     options: u32,
     command: &Process,
     pcm: &mut Vec<f32>,
@@ -701,6 +707,15 @@ fn process(
     let Some(kept) = decode_into_scratch(decoder, packet, pcm, command.first_frame, max_frames) else {
         result.error = BAD_PACKET;
         return;
+    };
+    crate::profanity::sync_from_vr_flag(larp_gpu::vr::content_filter());
+    let mut filtered;
+    let kept: &[f32] = if crate::profanity::enabled() && !kept.is_empty() {
+        filtered = kept.to_vec();
+        filter.process_f32_in_place(&mut filtered);
+        &filtered
+    } else {
+        kept
     };
     let frames = kept.len() / channels;
     let bytes = kept.len() * 4;

@@ -6508,7 +6508,13 @@ impl State {
     }
 
     fn hud_viewport(&mut self) -> Option<D3D12_VIEWPORT> {
-        if !crate::hud_layout::active() {
+        let vr_hud_s = if crate::vr::active() && crate::vr::head_tracking_live() {
+            let s = crate::vr::hud_scale();
+            (s < 0.995).then_some(s)
+        } else {
+            None
+        };
+        if vr_hud_s.is_none() && !crate::hud_layout::active() {
             return None;
         }
         let &[target] = self.targets.as_slice() else { return None };
@@ -6520,6 +6526,20 @@ impl State {
             || (viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height) != (0.0, 0.0, 3840.0, 2160.0)
         {
             return None;
+        }
+        if let Some(s) = vr_hud_s {
+            // Pull GTA VI's 3840x2160 HUD render target (tips, button prompts, minimap, subtitles,
+            // wanted stars) inward toward the center of the VR FOV so every UI element stays inside
+            // the headset's sweet spot (works in both SDR and HDR, live-adjustable via F10 -> VR).
+            let w = 3840.0 * s;
+            let h = 2160.0 * s;
+            return Some(D3D12_VIEWPORT {
+                TopLeftX: (3840.0 - w) * 0.5,
+                TopLeftY: (2160.0 - h) * 0.5,
+                Width: w,
+                Height: h,
+                ..*viewport
+            });
         }
         let pipeline = crate::pipeline::host_pipeline(self.pipeline as This)?;
         // A stencil quad begins the radar background group. Identify its

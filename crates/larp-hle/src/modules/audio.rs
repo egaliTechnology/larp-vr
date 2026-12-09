@@ -655,6 +655,7 @@ struct Voice {
     skip: usize,
     ended: bool,
     trace: Trace,
+    filter: Option<crate::profanity::StreamFilter>,
 }
 
 const SLOT_INACTIVE: u8 = 0;
@@ -870,6 +871,7 @@ impl Xma {
                 peak: 0,
                 ended_ms: None,
             },
+            filter: None,
         });
         slot.state.store(SLOT_ACTIVE, Ordering::Release);
         drop(voice);
@@ -1009,24 +1011,40 @@ fn step(context: Context, voice: &mut Voice, ring: &Mutex<Taken>) -> bool {
         return false;
     };
     let take = voice.pcm.len().min(SAMPLES_PER_BLOCK);
-    let (s0, s1) = voice.pcm.as_slices();
-    let n0 = take.min(s0.len());
-    let n1 = take - n0;
+    crate::profanity::sync_from_vr_flag(larp_gpu::vr::content_filter());
     let dst = out.as_chunks_mut::<2>().0;
     let mut peak = voice.trace.peak;
-    for (dst_pair, &sample) in dst[..n0].iter_mut().zip(&s0[..n0]) {
-        peak = peak.max(sample.saturating_abs());
-        *dst_pair = sample.to_le_bytes();
-    }
-    for (dst_pair, &sample) in dst[n0..n0 + n1].iter_mut().zip(&s1[..n1]) {
-        peak = peak.max(sample.saturating_abs());
-        *dst_pair = sample.to_le_bytes();
+    if crate::profanity::enabled() && decoding.channels() <= 2 {
+        let mut block: Vec<i16> = voice.pcm.drain(..take).collect();
+        let f = voice
+            .filter
+            .get_or_insert_with(|| crate::profanity::StreamFilter::new(decoding.rate(), decoding.channels()));
+        f.process_i16_in_place(&mut block);
+        for (dst_pair, &sample) in dst[..take].iter_mut().zip(&block) {
+            peak = peak.max(sample.saturating_abs());
+            *dst_pair = sample.to_le_bytes();
+        }
+    } else {
+        if voice.filter.is_some() {
+            voice.filter = None;
+        }
+        let (s0, s1) = voice.pcm.as_slices();
+        let n0 = take.min(s0.len());
+        let n1 = take - n0;
+        for (dst_pair, &sample) in dst[..n0].iter_mut().zip(&s0[..n0]) {
+            peak = peak.max(sample.saturating_abs());
+            *dst_pair = sample.to_le_bytes();
+        }
+        for (dst_pair, &sample) in dst[n0..n0 + n1].iter_mut().zip(&s1[..n1]) {
+            peak = peak.max(sample.saturating_abs());
+            *dst_pair = sample.to_le_bytes();
+        }
+        voice.pcm.drain(..take);
     }
     if take < SAMPLES_PER_BLOCK {
         dst[take..].fill([0, 0]);
     }
     voice.trace.peak = peak;
-    voice.pcm.drain(..take);
     voice.trace.produced += SAMPLES_PER_BLOCK / decoding.channels();
     publish(context, size, (write + 1) % size, ring);
     true
@@ -1900,6 +1918,7 @@ mod tests {
                 peak: 0,
                 ended_ms: None,
             },
+            filter: None,
         }
     }
 
@@ -2252,6 +2271,7 @@ mod tests {
                 peak: 0,
                 ended_ms: None,
             },
+            filter: None,
         };
         let ring = Mutex::new(Taken::default());
         let mut decoding = DecoderContext::new(context, &ring);
@@ -2411,6 +2431,7 @@ mod tests {
                 peak: 0,
                 ended_ms: None,
             },
+            filter: None,
         };
         let ring = Mutex::new(Taken::default());
         let mut decoding = DecoderContext::new(context, &ring);
@@ -2576,6 +2597,7 @@ mod tests {
                 peak: 0,
                 ended_ms: None,
             },
+            filter: None,
         };
         let ring = Mutex::new(Taken::default());
         assert!(step(context, &mut voice, &ring));
