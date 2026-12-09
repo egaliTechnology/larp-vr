@@ -27,6 +27,7 @@ pub(crate) const F_FLAT: u32 = 1 << 6;
 pub(crate) const F_OUT_LINEAR: u32 = 1 << 7;
 pub(crate) const F_AER: u32 = 1 << 8;
 pub(crate) const F_RETICLE: u32 = 1 << 9;
+pub(crate) const F_HIDE_UI_CENTER: u32 = 1 << 10;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]

@@ -78,6 +78,7 @@ static const uint F_FLAT           = 1u << 6;
 static const uint F_OUT_LINEAR     = 1u << 7;
 static const uint F_AER            = 1u << 8;
 static const uint F_RETICLE        = 1u << 9;
+static const uint F_HIDE_UI_CENTER = 1u << 10;
 
 Texture2D<float4> src      : register(t0);
 Texture2D<float>  dep      : register(t1);
@@ -620,7 +621,7 @@ void CS_Warp(uint3 tid : SV_DispatchThreadID)
     {
         float2 ui_uv = f / float2((float)src_w, (float)src_h);
         float4 h = ui_tex.SampleLevel(lin_clamp, ui_uv, 0.0);
-        if ((flags & F_RETICLE) != 0u && length(ui_uv - float2(0.5, 0.5)) < 0.025)
+        if ((flags & (F_RETICLE | F_HIDE_UI_CENTER)) != 0u && length(ui_uv - float2(0.5, 0.5)) < 0.04)
             h = 0.0;
         c.rgb = c.rgb * (1.0 - h.a) + h.rgb;
     }

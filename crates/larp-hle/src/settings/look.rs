@@ -67,6 +67,7 @@ pub(super) enum Item {
 pub(super) enum VrOpt {
     FirstPerson,
     StereoMode,
+    OfxrMode,
     SwapAerEyes,
     HfovClamp,
     VfovClamp,
@@ -115,6 +116,7 @@ fn vr_values(opt: VrOpt) -> Option<(usize, usize)> {
     match opt {
         VrOpt::FirstPerson => Some((2, usize::from(crate::firstperson::on()))),
         VrOpt::StereoMode => Some((4, vr::stereo_mode() as usize)),
+        VrOpt::OfxrMode => Some((5, vr::ofxr_mode() as usize)),
         VrOpt::SwapAerEyes => Some((2, usize::from(vr::aer_swap_eyes()))),
         VrOpt::HfovClamp => Some((VR_HFOV_CLAMP_STEPS.len(), nearest_u32(VR_HFOV_CLAMP_STEPS, vr::hfov_clamp_deg()))),
         VrOpt::VfovClamp => Some((VR_VFOV_CLAMP_STEPS.len(), nearest_u32(VR_VFOV_CLAMP_STEPS, vr::vfov_clamp_deg()))),
@@ -140,6 +142,7 @@ fn vr_set(opt: VrOpt, to: usize) {
     match opt {
         VrOpt::FirstPerson => crate::firstperson::set(to != 0),
         VrOpt::StereoMode => vr::set_stereo_mode(to as u32),
+        VrOpt::OfxrMode => vr::set_ofxr_mode(to as u32),
         VrOpt::SwapAerEyes => vr::set_aer_swap_eyes(to != 0),
         VrOpt::HfovClamp => vr::set_hfov_clamp_deg(VR_HFOV_CLAMP_STEPS[to.min(VR_HFOV_CLAMP_STEPS.len() - 1)]),
         VrOpt::VfovClamp => vr::set_vfov_clamp_deg(VR_VFOV_CLAMP_STEPS[to.min(VR_VFOV_CLAMP_STEPS.len() - 1)]),
@@ -158,12 +161,16 @@ fn vr_set(opt: VrOpt, to: usize) {
         VrOpt::EdgeFade => vr::set_edge_fade_deg(VR_FADE_STEPS[to.min(VR_FADE_STEPS.len() - 1)]),
         VrOpt::HeadDeadZone => vr::set_head_dead_deg(VR_DEAD_STEPS[to.min(VR_DEAD_STEPS.len() - 1)]),
     }
+    if opt != VrOpt::Recenter {
+        vr::save_settings();
+    }
 }
 
 fn vr_default_idx(opt: VrOpt) -> usize {
     match opt {
         VrOpt::FirstPerson => 1,
         VrOpt::StereoMode => 0,
+        VrOpt::OfxrMode => 0,
         VrOpt::SwapAerEyes => 0,
         VrOpt::HfovClamp => 0,
         VrOpt::VfovClamp => nearest_u32(VR_VFOV_CLAMP_STEPS, 95),
@@ -192,6 +199,13 @@ fn vr_choice_labels(opt: VrOpt) -> Vec<String> {
             "Converged (Depth 3D)".into(),
             "True Stereo (AER)".into(),
             "Synced Stereo (Non-AER)".into(),
+        ],
+        VrOpt::OfxrMode => vec![
+            "Auto (OFA in Synced)".into(),
+            "DLSS-FG (Optical Flow)".into(),
+            "DLSS-FG (Game MVs)".into(),
+            "Depth ASW (PureDark)".into(),
+            "ATW Only (Off)".into(),
         ],
         VrOpt::SwapAerEyes => vec!["Normal".into(), "Swapped".into()],
         VrOpt::HfovClamp => VR_HFOV_CLAMP_STEPS
@@ -243,7 +257,11 @@ fn vr_label_and_about(opt: VrOpt) -> (&'static str, &'static str) {
         ),
         VrOpt::StereoMode => (
             "Stereo Projection",
-            "Parallel/Converged: Depth 3D (DLSS/FSR). True Stereo (AER): alternating L/R cameras with Dual Per-Eye DLSS & DLSS-FG. Synced Stereo (Non-AER): freezes sim on Right eye so both eyes match the exact same instant.",
+            "Parallel/Converged: Depth 3D (DLSS/FSR). True Stereo (AER): alternating L/R cameras. Synced Stereo (Non-AER): freezes sim on Right eye so both eyes match the exact same instant.",
+        ),
+        VrOpt::OfxrMode => (
+            "Frame Gen / OFXR",
+            "Auto: Game-MV DLSS-FG in Depth 3D, RTX Optical Flow (OFA) DLSS-FG in Synced/AER. Optical Flow: pure per-eye RTX OFA (eliminates cross-eye MV eye strain). Depth ASW: 3D depth translational ASW. ATW Only: hardware rotational ATW.",
         ),
         VrOpt::SwapAerEyes => (
             "Swap AER Eyes",
@@ -477,6 +495,7 @@ fn tabs(s: &State) -> Vec<Tab> {
         let mut cam_items = vec![
             Item::Vr(VrOpt::FirstPerson),
             Item::Vr(VrOpt::StereoMode),
+            Item::Vr(VrOpt::OfxrMode),
             Item::Vr(VrOpt::HfovClamp),
             Item::Vr(VrOpt::VfovClamp),
         ];

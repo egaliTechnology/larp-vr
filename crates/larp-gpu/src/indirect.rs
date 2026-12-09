@@ -64,12 +64,14 @@ RWStructuredBuffer<uint> dst_args : register(u0);
 // The list's work so far (vertex instances, threads): past the budget,
 // records run empty.
 RWStructuredBuffer<uint> budget : register(u1);
-static const uint BUDGET = 1u << 27;
+static const uint BUDGET = 1u << 29;
 // The vertices or indices an instance from which a draw record runs empty.
 static const uint MOST_DRAW = 1u << 23;
 // Groups of one dispatch; more run empty.
 static const uint GROUPS = 1u << 20;
-static const uint SPLIT = 2;
+// Up to 8 * 65,535 = 524,280 groups so FinalGather / TemporalResolve / Transmission
+// never clamp bottom-of-screen tiles at >4K VR resolutions or DLAA!
+static const uint SPLIT = 8;
 // Each group charges the budget once: the costs of its records go here,
 // one thread charges their sum, saturating as each record would in lane
 // order, and every thread then reads whether its own record fitted. A
@@ -444,7 +446,7 @@ fn validate_layout(
 
 /// The parts [`bound_split`] makes of a dispatch, the most groups of each,
 /// and the bytes between them.
-pub(crate) const SPLIT: u32 = 2;
+pub(crate) const SPLIT: u32 = 8;
 pub(crate) const PART: u32 = 65_535;
 pub(crate) const PART_BYTES: u64 = 12;
 
@@ -608,7 +610,13 @@ pub(crate) fn bounded(hash: &str) -> Option<Bound> {
     if OVER.binary_search(&hash).is_ok() {
         return None;
     }
-    Some(BOUNDED.binary_search_by(|(h, _)| (*h).cmp(hash)).map_or(Bound::Unread, |i| BOUNDED[i].1))
+    let b = BOUNDED.binary_search_by(|(h, _)| (*h).cmp(hash)).map_or(Bound::Unread, |i| BOUNDED[i].1);
+    // Above 4K VR resolutions (e.g. 5120x5120 / 6144x4608), 16x16 screen-tile dispatches can
+    // exceed 65,535 groups — split them too so no bottom tiles keep stale/frozen pixels!
+    if b == Bound::Screen && crate::vr::active() {
+        return None;
+    }
+    Some(b)
 }
 
 /// Diagnostics: in `list`, before the execution of the record at `src` of a

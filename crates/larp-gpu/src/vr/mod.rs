@@ -55,8 +55,8 @@ use crate::host::{Host, transition};
 pub use openxr::VrControllerState;
 use openxr::{OpenXrSession, XrQuaternionf, XrVector3f};
 use stereo::{
-    F_AER, F_CATMULL_ROM, F_DEPTH_INVERTED, F_EDGE_GUIDE, F_FLAT, F_HAS_UI, F_HDR, F_HOLE_MIRROR, F_OUT_LINEAR,
-    F_RETICLE, StereoConstants, StereoResources,
+    F_AER, F_CATMULL_ROM, F_DEPTH_INVERTED, F_EDGE_GUIDE, F_FLAT, F_HAS_UI, F_HDR, F_HIDE_UI_CENTER, F_HOLE_MIRROR,
+    F_OUT_LINEAR, F_RETICLE, StereoConstants, StereoResources,
 };
 
 // ---------------------------------------------------------------------------
@@ -88,6 +88,13 @@ static HFOV_CLAMP_DEG: AtomicU32 = AtomicU32::new(0);
 static VFOV_CLAMP_DEG: AtomicU32 = AtomicU32::new(95);
 /// 0 = Parallel (Depth 3D / VIVR), 1 = Converged (Depth 3D), 2 = True Stereo (AER), 3 = Synced Stereo (Non-AER).
 static STEREO_MODE: AtomicU32 = AtomicU32::new(0);
+/// OFXR / VR Frame Reprojection mode:
+///   0 = Auto (Depth3D Game-MV FG, Synced/AER DLSS-FG Optical Flow)
+///   1 = DLSS-FG Optical Flow (OFA) — zero cross-eye MVs, pure per-eye RTX Optical Flow
+///   2 = DLSS-FG (Game MVs) — Dual Per-Eye DLSS-FG using GTA VI Motion Vectors
+///   3 = Depth ASW (PureDark) — 3D depth-based translational ASW (FG off in True Stereo)
+///   4 = ATW Only (Off) — pure OpenXR hardware rotational ATW (FG & ASW off in True Stereo)
+static OFXR_MODE: AtomicU32 = AtomicU32::new(0);
 static AER_SWAP_EYES: AtomicBool = AtomicBool::new(false);
 static AER_EYE_SEQ: AtomicU32 = AtomicU32::new(0);
 /// Synced Sequential Stereo (Non-AER): `0` = Left eye (live sim tick), `1` = Right eye (frozen sim tick `dt = 0`).
@@ -339,6 +346,9 @@ pub fn active() -> bool {
             MOTION_CONTROLS.store(motion, Ordering::Relaxed);
             FIXED_TW_X1000.store((fixed_tw * 1000.0).round() as u32, Ordering::Relaxed);
 
+            // Overlay any user-saved F10 -> VR menu settings from `%LOCALAPPDATA%\larp\vr_settings.ini`.
+            load_saved_settings();
+
             tracing::info!(
                 ipd_mm = ipd,
                 world_scale = scale,
@@ -358,6 +368,107 @@ pub fn active() -> bool {
 
 pub fn ipd_mm() -> f32 {
     IPD_MM_X10.load(Ordering::Relaxed) as f32 * 0.1
+}
+
+fn vr_settings_path() -> std::path::PathBuf {
+    let dir = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("larp");
+    dir.join("vr_settings.ini")
+}
+
+/// Persists all live `F10 -> VR` menu settings to `%LOCALAPPDATA%\larp\vr_settings.ini`
+/// so they are automatically restored on the next launch.
+pub fn save_settings() {
+    let path = vr_settings_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let body = format!(
+        "# GTA VI PCVR (larp-vr) saved menu settings\n\
+         stereo_mode = {}\n\
+         ofxr_mode = {}\n\
+         swap_aer_eyes = {}\n\
+         hfov = {}\n\
+         vfov = {}\n\
+         display_mode = {}\n\
+         six_dof = {}\n\
+         motion_controls = {}\n\
+         head_gain = {:.2}\n\
+         atw_delay_ms = {}\n\
+         ipd_mm = {:.1}\n\
+         world_scale = {:.2}\n\
+         disparity_cap = {}\n\
+         hole_mirror = {}\n\
+         sharpness = {:.2}\n\
+         gamma = {:.2}\n\
+         edge_fade_deg = {:.1}\n\
+         head_dead_deg = {:.2}\n",
+        stereo_mode(),
+        ofxr_mode(),
+        u8::from(aer_swap_eyes()),
+        hfov_clamp_deg(),
+        vfov_clamp_deg(),
+        display_mode(),
+        u8::from(six_dof()),
+        u8::from(motion_controls()),
+        head_gain(),
+        atw_delay_ms(),
+        ipd_mm(),
+        world_scale(),
+        cap_px(),
+        u8::from(hole_mirror()),
+        sharpness(),
+        gamma_lift(),
+        edge_fade_deg(),
+        head_dead_deg(),
+    );
+    let _ = std::fs::write(&path, body);
+}
+
+fn load_saved_settings() {
+    let path = vr_settings_path();
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    let mut loaded = 0u32;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        let b = matches!(val.to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes");
+        match key {
+            "stereo_mode" => if let Ok(n) = val.parse::<u32>() { set_stereo_mode(n); loaded += 1; },
+            "ofxr_mode" => if let Ok(n) = val.parse::<u32>() { set_ofxr_mode(n); loaded += 1; },
+            "swap_aer_eyes" => { set_aer_swap_eyes(b); loaded += 1; }
+            "hfov" => if let Ok(n) = val.parse::<u32>() { set_hfov_clamp_deg(n); loaded += 1; },
+            "vfov" => if let Ok(n) = val.parse::<u32>() { set_vfov_clamp_deg(n); loaded += 1; },
+            "display_mode" => if let Ok(n) = val.parse::<u32>() { set_display_mode(n); loaded += 1; },
+            "six_dof" => { set_six_dof(b); loaded += 1; }
+            "motion_controls" => { set_motion_controls(b); loaded += 1; }
+            "head_gain" => if let Ok(f) = val.parse::<f32>() { set_head_gain(f); loaded += 1; },
+            "atw_delay_ms" => if let Ok(n) = val.parse::<u32>() { set_atw_delay_ms(n); loaded += 1; },
+            "ipd_mm" => if let Ok(f) = val.parse::<f32>() { set_ipd_mm(f); loaded += 1; },
+            "world_scale" => if let Ok(f) = val.parse::<f32>() { set_world_scale(f); loaded += 1; },
+            "disparity_cap" => if let Ok(n) = val.parse::<u32>() { set_cap_px(n); loaded += 1; },
+            "hole_mirror" => { set_hole_mirror(b); loaded += 1; }
+            "sharpness" => if let Ok(f) = val.parse::<f32>() { set_sharpness(f); loaded += 1; },
+            "gamma" => if let Ok(f) = val.parse::<f32>() { set_gamma_lift(f); loaded += 1; },
+            "edge_fade_deg" => if let Ok(f) = val.parse::<f32>() { set_edge_fade_deg(f); loaded += 1; },
+            "head_dead_deg" => if let Ok(f) = val.parse::<f32>() { set_head_dead_deg(f); loaded += 1; },
+            _ => {}
+        }
+    }
+    if loaded > 0 {
+        vr_log(&format!("vr: loaded {loaded} saved VR menu settings from {}", path.display()));
+    }
 }
 pub fn set_ipd_mm(mm: f32) {
     IPD_MM_X10.store((mm.clamp(0.0, 100.0) * 10.0).round() as u32, Ordering::Relaxed);
@@ -463,6 +574,32 @@ pub fn set_vfov_clamp_deg(deg: u32) {
 pub fn stereo_mode() -> u32 {
     STEREO_MODE.load(Ordering::Relaxed)
 }
+pub fn ofxr_mode() -> u32 {
+    OFXR_MODE.load(Ordering::Relaxed)
+}
+pub fn set_ofxr_mode(mode: u32) {
+    OFXR_MODE.store(mode.min(4), Ordering::Relaxed);
+}
+/// Whether DLSS Frame Generation should run in the current VR stereo + OFXR mode.
+pub fn ofxr_allow_dlssfg() -> bool {
+    if !stereo_true() {
+        return true;
+    }
+    matches!(ofxr_mode(), 0 | 1 | 2)
+}
+/// Whether DLSS-FG should use pure per-eye RTX Optical Flow (OFA) with zeroed game MVs
+/// (`DLSSG.MvecScale = 0`, `CameraMotionIncluded = 0`) so cross-eye MVs never warp L/R eyes.
+pub fn ofxr_use_optical_flow() -> bool {
+    match ofxr_mode() {
+        0 => stereo_true(),
+        1 => true,
+        _ => false,
+    }
+}
+/// Whether 3D depth-based translational ASW should run in `vr_worker_thread`.
+pub fn ofxr_allow_asw() -> bool {
+    ofxr_mode() != 4
+}
 pub fn set_stereo_mode(mode: u32) {
     STEREO_MODE.store(mode.min(3), Ordering::Relaxed);
 }
@@ -510,8 +647,8 @@ pub fn aer_next_eye_shift() -> Option<(u32, f32)> {
         return None;
     }
     let eye = if stereo_synced() {
-        // In Synced Sequential, Pass 0 = Left (live sim tick) and Pass 1 = Right (frozen sim tick).
-        (SYNCED_PASS.load(Ordering::Acquire).wrapping_sub(1)) & 1
+        // In Synced Sequential, Pass 0 (live sim) = Left (0) and Pass 1 (frozen sim) = Right (1).
+        u32::from(SYNCED_FREEZE_ACTIVE.load(Ordering::Acquire))
     } else {
         AER_EYE_SEQ.fetch_add(1, Ordering::Relaxed) & 1
     };
@@ -1274,7 +1411,7 @@ fn submit_frame_inner(
         let eye = raw_eye ^ usize::from(aer_swap_eyes());
         let mut aer = ring.mailbox.aer_eyes.lock().unwrap_or_else(|e| e.into_inner());
         aer[eye].push_back(frame_obj.clone());
-        while aer[eye].len() > 3 {
+        while aer[eye].len() > 4 {
             aer[eye].pop_front();
         }
     } else if !stereo_true() {
@@ -1383,7 +1520,10 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
     let mut prev_right_hand: Option<(u64, XrVector3f)> = None;
     let mut last_punch_ms: u64 = 0;
     let mut last_game_pitch: Option<f32> = None;
+    let mut prev_asw_left: Option<(u64, [f32; 3])> = None;
+    let mut smooth_asw_vel: [f32; 3] = [0.0; 3];
     let mut recenter_level_frames: u32 = 0;
+    let mut recenter_anchor_frames: u32 = 0;
     let mut pitch_still_frames: u32 = 0;
     let mut recenter_was_down = false;
 
@@ -1434,6 +1574,11 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
         if RECENTER_REQ.swap(false, Ordering::AcqRel) || ref_quat.is_none() {
             RECENTER_GEN.fetch_add(1, Ordering::Relaxed);
             recenter_level_frames = 45;
+            // Re-anchor `ref_quat` and `overlay_ref_quat` for ~200 ms (15 frames) so when the
+            // headset's system VR recenter button fires `REFERENCE_SPACE_CHANGE_PENDING` 1-3 frames
+            // BEFORE OpenXR actually snaps the pose, menus/overlays always land directly in front
+            // of your post-recenter gaze!
+            recenter_anchor_frames = 15;
             ref_quat = Some(head_q);
             if frame.position_valid {
                 ref_pos = Some(head_pos);
@@ -1449,6 +1594,16 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
             VIEW_DECOUPLE_YAW_URAD.store(0, Ordering::Relaxed);
             VIEW_DECOUPLE_PITCH_URAD.store(0, Ordering::Relaxed);
             clear_head_delta();
+        } else if recenter_anchor_frames > 0 {
+            recenter_anchor_frames -= 1;
+            ref_quat = Some(head_q);
+            if overlay_open {
+                overlay_ref_quat = Some(head_q);
+            }
+            if frame.position_valid {
+                ref_pos = Some(head_pos);
+                hold_pos = head_pos;
+            }
         }
         if ref_pos.is_none() && frame.position_valid {
             ref_pos = Some(head_pos);
@@ -1706,11 +1861,36 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
             q.iter().rev().find(|f| f.fence_val <= copy_done).cloned().or_else(|| q.front().cloned())
         };
         let use_aer = stereo_true() && head_on && !overlay_open && ipd_mm() > 0.0;
-        let ipd_m_now = (IPD_MM_X10.load(Ordering::Relaxed) as f32 * 0.0001) * world_scale();
         let aer_pair = if use_aer {
             let mut g = mailbox.aer_eyes.lock().unwrap_or_else(|e| e.into_inner());
-            let ready_l = pick_ready(&mut g[0]);
-            let ready_r = pick_ready(&mut g[1]);
+            let (ready_l, ready_r) = if stereo_synced() {
+                // Atomic double-buffered stereo pair lock for Synced Sequential Stereo:
+                // Never display `(L_{N+1}, R_N)` while `R_{N+1}` is still rendering! Pick the
+                // latest completed Pass-1 eye (`second`), then pair it with the latest completed
+                // Pass-0 eye (`first`) whose `fence_val < second.fence_val` so BOTH eyes flip
+                // atomically from `(L_N, R_N)` -> `(L_{N+1}, R_{N+1})` on the exact same VR frame!
+                let swap = usize::from(aer_swap_eyes());
+                let first_idx = swap;
+                let second_idx = 1 ^ swap;
+                let second = pick_ready(&mut g[second_idx]);
+                let first = if let Some(ref s) = second {
+                    // Trim older first-eye frames only once a newer one is ALSO older than `s`.
+                    while g[first_idx].len() >= 2 && g[first_idx][1].fence_val < s.fence_val {
+                        g[first_idx].pop_front();
+                    }
+                    g[first_idx]
+                        .iter()
+                        .rev()
+                        .find(|f| f.fence_val <= copy_done && f.fence_val < s.fence_val)
+                        .cloned()
+                        .or_else(|| pick_ready(&mut g[first_idx]))
+                } else {
+                    pick_ready(&mut g[first_idx])
+                };
+                if swap == 0 { (first, second) } else { (second, first) }
+            } else {
+                (pick_ready(&mut g[0]), pick_ready(&mut g[1]))
+            };
             match (ready_l, ready_r) {
                 (Some(ref fl), Some(ref fr))
                     if fl.width == fr.width
@@ -1724,40 +1904,55 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
                     let dt_game_ms = fresh.pose_ms.saturating_sub(stale.pose_ms).clamp(8, 80);
                     let mut asw_l = [0.0f32; 3];
                     let mut asw_r = [0.0f32; 3];
-                    if crate::dlssfg::generated_each() == 0 {
-                        if let (Some(sd), Some(fd)) = (&stale.depth, &fresh.depth) {
-                            if let (Some(sm), Some(fm)) = (sd.cam_mtx, fd.cam_mtx) {
-                                let raw_d = [
-                                    fm[3][0] - sm[3][0],
-                                    fm[3][1] - sm[3][1],
-                                    fm[3][2] - sm[3][2],
-                                ];
-                                let raw_len2 = raw_d[0] * raw_d[0] + raw_d[1] * raw_d[1] + raw_d[2] * raw_d[2];
-                                if raw_len2 > 1e-6 && raw_len2 < 4.0 {
-                                    let base_sign = if stale_eye == 0 { 1.0f32 } else { -1.0f32 };
-                                    let dw = [
-                                        raw_d[0] - base_sign * ipd_m_now * fm[0][0],
-                                        raw_d[1] - base_sign * ipd_m_now * fm[0][1],
-                                        raw_d[2] - base_sign * ipd_m_now * fm[0][2],
-                                    ];
-                                    let d2 = dw[0] * dw[0] + dw[1] * dw[1] + dw[2] * dw[2];
-                                    // 5 mm deadzone keeps close objects rock-solid while standing still.
-                                    if d2.is_finite() && d2 > 2.5e-5 && d2 < 2.25 {
-                                        let dot = |a: [f32; 3], b: [f32; 4]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-                                        let dt_s = dt_game_ms as f32 * 0.001;
-                                        // Camera-local velocity (m/s)
-                                        let vx = dot(dw, fm[0]) / dt_s;
-                                        let vy = dot(dw, fm[1]) / dt_s;
-                                        let vz = -dot(dw, fm[2]) / dt_s;
-                                        // Extrapolate BOTH eyes forward to `now_ms` (72/90Hz smooth motion!)
-                                        let age_l = (now_ms.saturating_sub(fl.pose_ms) as f32 * 0.001).clamp(0.0, 0.055);
-                                        let age_r = (now_ms.saturating_sub(fr.pose_ms) as f32 * 0.001).clamp(0.0, 0.055);
-                                        asw_l = [(vx * age_l).clamp(-0.4, 0.4), (vy * age_l).clamp(-0.4, 0.4), (vz * age_l).clamp(-0.4, 0.4)];
-                                        asw_r = [(vx * age_r).clamp(-0.4, 0.4), (vy * age_r).clamp(-0.4, 0.4), (vz * age_r).clamp(-0.4, 0.4)];
+                    if crate::dlssfg::generated_each() == 0 && ofxr_allow_asw() {
+                        // Compute smooth camera-local velocity strictly from consecutive LEFT-eye
+                        // frames (`fl_curr - fl_prev`) instead of cross-eye `fl - fr`, so Synced
+                        // Sequential (`dt = 0` on Pass 1) never oscillates between 0 and 2x or
+                        // judders the Right eye!
+                        if let Some(ref ld) = fl.depth {
+                            if let Some(lm) = ld.cam_mtx {
+                                let pos = [lm[3][0], lm[3][1], lm[3][2]];
+                                if let Some((pt, pp)) = prev_asw_left {
+                                    let dt_ms = fl.pose_ms.saturating_sub(pt);
+                                    if (8..=150).contains(&dt_ms) {
+                                        let dw = [pos[0] - pp[0], pos[1] - pp[1], pos[2] - pp[2]];
+                                        let d2 = dw[0] * dw[0] + dw[1] * dw[1] + dw[2] * dw[2];
+                                        if d2.is_finite() && d2 > 2.5e-5 && d2 < 4.0 {
+                                            let dot = |a: [f32; 3], b: [f32; 4]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+                                            let dt_s = dt_ms as f32 * 0.001;
+                                            let nv = [dot(dw, lm[0]) / dt_s, dot(dw, lm[1]) / dt_s, -dot(dw, lm[2]) / dt_s];
+                                            for i in 0..3 {
+                                                smooth_asw_vel[i] = smooth_asw_vel[i] * 0.5 + nv[i] * 0.5;
+                                            }
+                                        } else {
+                                            for i in 0..3 {
+                                                smooth_asw_vel[i] *= 0.5;
+                                            }
+                                        }
+                                        prev_asw_left = Some((fl.pose_ms, pos));
+                                    } else if dt_ms > 150 {
+                                        smooth_asw_vel = [0.0; 3];
+                                        prev_asw_left = Some((fl.pose_ms, pos));
                                     }
+                                } else {
+                                    prev_asw_left = Some((fl.pose_ms, pos));
                                 }
                             }
                         }
+                        // Use unified pair age in Synced Sequential so Left & Right stay 100% locked together.
+                        let age_l = (now_ms.saturating_sub(fl.pose_ms) as f32 * 0.001).clamp(0.0, 0.055);
+                        let age_r = if stereo_synced() {
+                            age_l
+                        } else {
+                            (now_ms.saturating_sub(fr.pose_ms) as f32 * 0.001).clamp(0.0, 0.055)
+                        };
+                        for i in 0..3 {
+                            asw_l[i] = (smooth_asw_vel[i] * age_l).clamp(-0.35, 0.35);
+                            asw_r[i] = (smooth_asw_vel[i] * age_r).clamp(-0.35, 0.35);
+                        }
+                    } else {
+                        smooth_asw_vel = [0.0; 3];
+                        prev_asw_left = None;
                     }
                     Some((
                         fl.color.clone(),
@@ -1982,6 +2177,9 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
             let reticle_on = head_on && !overlay_open && AIM_RETICLE_ACTIVE.load(Ordering::Acquire);
             if reticle_on {
                 flags |= F_RETICLE;
+            }
+            if head_on && !overlay_open && motion_controls() && cs.active {
+                flags |= F_HIDE_UI_CENTER;
             }
             let reticle_tx = if reticle_on { AIM_RETICLE_TX_1E6.load(Ordering::Relaxed) as f32 * 1e-6 } else { 0.0 };
             let reticle_ty = if reticle_on { AIM_RETICLE_TY_1E6.load(Ordering::Relaxed) as f32 * 1e-6 } else { 0.0 };

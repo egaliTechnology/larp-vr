@@ -326,7 +326,13 @@ fn fsr_version() -> String {
 }
 
 /// What was asked for.
+/// Respects the live VR OFXR mode (`vr::ofxr_allow_dlssfg()`): Modes 0–2 run Dual Per-Eye
+/// DLSS-FG (using RTX Optical Flow / OFA in Synced/AER to avoid cross-eye MV warping), while
+/// Modes 3–4 (Depth ASW / ATW Only) suppress FG in True Stereo and resume automatically in Depth 3D.
 fn asked() -> u32 {
+    if crate::vr::active() && !crate::vr::ofxr_allow_dlssfg() {
+        return 0;
+    }
     ASKED.load(Relaxed)
 }
 
@@ -1789,8 +1795,16 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     // gives it to its shaders: twice it, with y down, over the size.
     map.set_f32(c"DLSSG.JitterOffsetX", 2.0 * inputs.jitter[0] / width);
     map.set_f32(c"DLSSG.JitterOffsetY", -2.0 * inputs.jitter[1] / height);
-    map.set_f32(c"DLSSG.MvecScaleX", scale(inputs.vectors_scale[0]));
-    map.set_f32(c"DLSSG.MvecScaleY", scale(inputs.vectors_scale[1]));
+    let vr_ofa = crate::vr::active() && crate::vr::ofxr_use_optical_flow();
+    if vr_ofa {
+        // OFXR Optical Flow (RTX OFA) mode: zero out cross-eye game Motion Vectors so NGX
+        // DLSS-FG interpolates each eye cleanly via per-eye RTX Optical Flow + per-eye camera matrices!
+        map.set_f32(c"DLSSG.MvecScaleX", 0.0);
+        map.set_f32(c"DLSSG.MvecScaleY", 0.0);
+    } else {
+        map.set_f32(c"DLSSG.MvecScaleX", scale(inputs.vectors_scale[0]));
+        map.set_f32(c"DLSSG.MvecScaleY", scale(inputs.vectors_scale[1]));
+    }
     map.set_f32(c"DLSSG.CameraPinholeOffsetX", 0.0);
     map.set_f32(c"DLSSG.CameraPinholeOffsetY", 0.0);
     for (names, v) in [
@@ -1809,7 +1823,7 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     map.set_f32(c"DLSSG.CameraAspectRatio", view.aspect);
     map.set_u32(c"DLSSG.ColorBuffersHDR", u32::from(e.pictures.made_for.2 == DXGI_FORMAT_R16G16B16A16_FLOAT.0));
     map.set_u32(c"DLSSG.DepthInverted", u32::from(inputs.depth_inverted));
-    map.set_u32(c"DLSSG.CameraMotionIncluded", 1);
+    map.set_u32(c"DLSSG.CameraMotionIncluded", u32::from(!vr_ofa));
     map.set_u32(c"DLSSG.Reset", u32::from(e.reset && index == 1));
     map.set_u32(c"DLSSG.NotRenderingGameFrames", 0);
     map.set_u32(c"DLSSG.OrthoProjection", 0);

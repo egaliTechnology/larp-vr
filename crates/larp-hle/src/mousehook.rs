@@ -293,8 +293,8 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
 }
 
 /// Hides or restores a HUD component in `UI_HUD_MGR` (used to hide GTA VI's center white
-/// aim reticle when VR motion controls are active).
-unsafe fn hud_comp_set_hidden(base: usize, entries: u64, count: usize, hash: u32, hide: bool) {
+/// aim reticle when VR motion controls are active). Returns `true` if the hash existed in the table.
+unsafe fn hud_comp_set_hidden(_base: usize, entries: u64, count: usize, hash: u32, hide: bool) -> bool {
     let (mut lo, mut hi) = (0usize, count);
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
@@ -307,14 +307,11 @@ unsafe fn hud_comp_set_hidden(base: usize, entries: u64, count: usize, hash: u32
                 unsafe {
                     let comp = ((entry + 8) as *const u64).read_unaligned();
                     if !ptr_ok(comp) {
-                        return;
+                        return false;
                     }
                     let vtbl = (comp as *const u64).read_unaligned();
-                    if !ptr_ok(vtbl)
-                        || ((vtbl + 0x28) as *const u64).read_unaligned()
-                            != (base + HUD_STD_STATE_VFN) as u64
-                    {
-                        return;
+                    if !ptr_ok(vtbl) {
+                        return false;
                     }
                     let vis_ptr = (comp + 0x34) as *mut u32;
                     let vis = vis_ptr.read_unaligned();
@@ -326,10 +323,11 @@ unsafe fn hud_comp_set_hidden(base: usize, entries: u64, count: usize, hash: u32
                         vis_ptr.write_unaligned(vis & !1u32);
                     }
                 }
-                return;
+                return true;
             }
         }
     }
+    false
 }
 
 /// Whether the HUD component `hash` is shown, from the HUD manager's sorted
@@ -406,9 +404,35 @@ pub fn is_radial_wheel_active() -> bool {
         }
         if let Some((entries, count)) = hud_table(base) {
             if larp_gpu::vr::active() {
-                let hide_reticle = larp_gpu::vr::motion_controls() && larp_gpu::vr::controller_state().active;
+                let cs = larp_gpu::vr::controller_state();
+                let hide_reticle = larp_gpu::vr::motion_controls() && cs.active;
+                let mut matched = 0u32;
                 for &rh in &HUD_RETICLE_HASHES {
-                    hud_comp_set_hidden(base, entries, count, rh, hide_reticle);
+                    if hud_comp_set_hidden(base, entries, count, rh, hide_reticle) {
+                        matched += 1;
+                    }
+                }
+                if hide_reticle && cs.left_trigger > 0.35 {
+                    static LOGGED_HUD: AtomicBool = AtomicBool::new(false);
+                    if !LOGGED_HUD.swap(true, Ordering::Relaxed) {
+                        let mut vis_hashes = Vec::new();
+                        for i in 0..count.min(256) {
+                            let entry = entries + (i * 16) as u64;
+                            let h = (entry as *const u32).read_unaligned();
+                            let comp = ((entry + 8) as *const u64).read_unaligned();
+                            if ptr_ok(comp) {
+                                let vis = ((comp + 0x34) as *const u32).read_unaligned();
+                                if (vis & 2) != 0 || (vis & 1) == 0 {
+                                    vis_hashes.push(format!("{h:#010x}"));
+                                }
+                            }
+                        }
+                        larp_gpu::vr::log_msg(&format!(
+                            "vr: aim HUD scan (total={count}, matched={matched}, visible={}): {}",
+                            vis_hashes.len(),
+                            vis_hashes.join(",")
+                        ));
+                    }
                 }
             }
             if hud_comp_visible(base, entries, count, HUD_PAUSE_MENU)
