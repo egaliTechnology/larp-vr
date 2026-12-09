@@ -294,21 +294,7 @@ void CS_Splat(uint3 tid : SV_DispatchThreadID)
         return;
 
     int2 r = int2(tid.xy);
-    float dc = texel_disparity(r);
-    // SuperDepth3D-style foreground silhouette dilation (3x3 neighborhood):
-    // When a strong depth jump (> 2.5 px) borders this texel, expand the foreground
-    // disparity ~1 render texel outward so anti-aliased / DLSS-upscaled foreground
-    // color fringes move WITH the foreground object instead of leaving ghost halos!
-    float d_max = dc;
-    d_max = max(d_max, texel_disparity(r + int2(-1,  0)));
-    d_max = max(d_max, texel_disparity(r + int2( 1,  0)));
-    d_max = max(d_max, texel_disparity(r + int2( 0, -1)));
-    d_max = max(d_max, texel_disparity(r + int2( 0,  1)));
-    d_max = max(d_max, texel_disparity(r + int2(-1, -1)));
-    d_max = max(d_max, texel_disparity(r + int2( 1, -1)));
-    d_max = max(d_max, texel_disparity(r + int2(-1,  1)));
-    d_max = max(d_max, texel_disparity(r + int2( 1,  1)));
-    float d = (d_max - dc > 2.5) ? lerp(dc, d_max, saturate((d_max - dc - 2.0) * 0.5)) : dc;
+    float d = texel_disparity(r);
     dmap_uav[tid.xy] = d;
     if (d < 1.0)
         return;
@@ -422,6 +408,7 @@ void CS_Warp(uint3 tid : SV_DispatchThreadID)
     float shown = 0.0;
     float hole = 0.0;
     float hole_cut = 0.0;
+    float hole_far_d = 0.0;
     float hole_d = 0.0;
 
     if ((flags & (F_FLAT | F_AER)) == 0u && k > 0.0)
@@ -471,6 +458,7 @@ void CS_Warp(uint3 tid : SV_DispatchThreadID)
                     mm = a;
                     hole = (a > b) ? 1.0 : -1.0;
                     hole_cut = cut;
+                    hole_far_d = far_d;
                     hole_d = abs(pf - a);
                 }
             }
@@ -530,27 +518,54 @@ void CS_Warp(uint3 tid : SV_DispatchThreadID)
     float4 c;
     if (hole != 0.0 && (flags & F_HOLE_MIRROR) != 0u)
     {
-        // SuperDepth3D-style clean background-only disocclusion inpainting:
-        // Blend mirrored + stepped background-only taps (strictly gated by `disparity <= hole_cut + 0.5`
-        // so foreground colors never bleed into disoccluded edges), eliminating hard stripe seams.
+        // Clean background-only disocclusion inpainting (anti-double-image around people):
+        // Step strictly OUTWARD into the true far background (`<= hole_far_d + 1.5`, NEVER
+        // inward toward the foreground silhouette!) and verify a 3-sample neighborhood so
+        // anti-aliased person/hair fringes are never copied into disoccluded background holes.
         float2 across = float2(-dv.y, dv.x) / max(e2s, 1e-4);
+        float bg_cut = hole_far_d + 1.5;
         float4 sum = 0.0;
         float wsum = 0.0;
-        float bg_cut = hole_cut + 0.5;
-        float off0 = hole_d + 2.0;
-        float off1 = hole_d * 0.5 + 3.0;
-        float off2 = hole_d + 5.0;
-        float2 p0 = q0 + (mm + hole * off0 - ex) * dv;
-        float2 p1 = q0 + (mm + hole * off1 - ex) * dv;
-        float2 p2 = q0 + (mm + hole * off2 - ex) * dv;
-        float2 p3 = p0 + 2.5 * across;
-        float2 p4 = p0 - 2.5 * across;
-        if (disparity_at(p0) <= bg_cut) { sum += frame_at(p0) * 0.35; wsum += 0.35; }
-        if (disparity_at(p1) <= bg_cut) { sum += frame_at(p1) * 0.25; wsum += 0.25; }
-        if (disparity_at(p2) <= bg_cut) { sum += frame_at(p2) * 0.15; wsum += 0.15; }
-        if (disparity_at(p3) <= bg_cut) { sum += frame_at(p3) * 0.125; wsum += 0.125; }
-        if (disparity_at(p4) <= bg_cut) { sum += frame_at(p4) * 0.125; wsum += 0.125; }
-        c = (wsum > 0.0) ? (sum / wsum) : frame_at(q);
+        static const float offs[5] = { 3.0, 6.0, 10.0, 16.0, 24.0 };
+        static const float wgts[5] = { 0.34, 0.26, 0.18, 0.13, 0.09 };
+        [unroll]
+        for (int k_i = 0; k_i < 5; ++k_i)
+        {
+            float2 pk = q0 + (mm + hole * (hole_d + offs[k_i]) - ex) * dv;
+            float dk = max(disparity_at(pk), max(disparity_at(pk + 2.0 * dv), disparity_at(pk - 2.0 * dv)));
+            if (dk <= bg_cut)
+            {
+                sum += frame_at(pk) * wgts[k_i];
+                wsum += wgts[k_i];
+            }
+        }
+        if (wsum > 0.0)
+        {
+            // Light vertical neighbor blend at the clean background tap to eliminate horizontal streaks.
+            float2 pb = q0 + (mm + hole * (hole_d + 5.0) - ex) * dv;
+            float2 pu = pb + 3.0 * across;
+            float2 pd = pb - 3.0 * across;
+            if (disparity_at(pu) <= bg_cut) { sum += frame_at(pu) * 0.15; wsum += 0.15; }
+            if (disparity_at(pd) <= bg_cut) { sum += frame_at(pd) * 0.15; wsum += 0.15; }
+            c = sum / wsum;
+        }
+        else
+        {
+            // Fallback: march further outward into true background (up to 48 px) so we NEVER
+            // fall back to `frame_at(q)` on the foreground person (which causes a double image!).
+            float4 found_bg = frame_at(q0 + (mm + hole * (hole_d + 28.0) - ex) * dv);
+            [unroll]
+            for (int step_i = 1; step_i <= 6; ++step_i)
+            {
+                float2 ps = q0 + (mm + hole * (hole_d + 24.0 + (float)step_i * 6.0) - ex) * dv;
+                if (disparity_at(ps) <= hole_cut)
+                {
+                    found_bg = frame_at(ps);
+                    break;
+                }
+            }
+            c = found_bg;
+        }
     }
     else if (hole != 0.0)
     {

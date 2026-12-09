@@ -313,8 +313,16 @@ pub fn answers() -> bool {
 /// The render size on the path DLSS or FSR answers for an output of `width` x
 /// `height`: each side the scale taken of the output's, to the nearest
 /// line of the title's grid ([`GRID`]) that is not past the output's.
+/// Caps total internal render pixels at ~15.8 MP so selecting Native / Ultra Quality
+/// at 5K–6K VR resolutions never overflows GTA VI's 3.75 GiB 32-bit `wc_heap`.
 pub fn render_size(width: i32, height: i32) -> (i32, i32) {
-    let scale = f64::from(f32::from_bits(taken() as u32));
+    const MAX_RENDER_PIXELS: f64 = 15_800_000.0;
+    let mut scale = f64::from(f32::from_bits(taken() as u32));
+    let out_px = f64::from(width.max(1)) * f64::from(height.max(1));
+    let req_px = out_px * scale * scale;
+    if req_px > MAX_RENDER_PIXELS {
+        scale *= (MAX_RENDER_PIXELS / req_px).sqrt();
+    }
     let side = |output: i32| {
         let lines = (f64::from(output) * scale / f64::from(GRID) + 0.5).floor() as i32;
         lines.min(output / GRID).max(1) * GRID

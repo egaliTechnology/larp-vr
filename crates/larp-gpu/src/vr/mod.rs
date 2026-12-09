@@ -117,6 +117,14 @@ static HEAD_LIVE: AtomicBool = AtomicBool::new(false);
 static CAM_REM_YAW_URAD: AtomicI32 = AtomicI32::new(0);
 static CAM_REM_PITCH_URAD: AtomicI32 = AtomicI32::new(0);
 static GAMEPAD_RIGHT_STICK_ACTIVE: AtomicBool = AtomicBool::new(false);
+static THIRD_PERSON_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+pub fn set_third_person_active(on: bool) {
+    THIRD_PERSON_ACTIVE.store(on, Ordering::Relaxed);
+}
+pub fn third_person_active() -> bool {
+    THIRD_PERSON_ACTIVE.load(Ordering::Relaxed)
+}
 
 pub fn set_cam_residual(rem_yaw: f32, rem_pitch: f32) {
     CAM_REM_YAW_URAD.store((rem_yaw * 1e6).round().clamp(-3_200_000.0, 3_200_000.0) as i32, Ordering::Relaxed);
@@ -1721,6 +1729,18 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
                 VIEW_DECOUPLE_PITCH_URAD.store((rel_hp * 1e6).round() as i32, Ordering::Relaxed);
                 GUN_AIM_DECOUPLED.store(true, Ordering::Release);
                 (d_aim_y * gain, d_aim_p * gain)
+            } else if third_person_active() {
+                // Third-Person VR: do NOT pump head rotation into `mousehook` (which orbits the
+                // camera on a boom arm like stick rotation). Instead, `vrcam` rotates the camera
+                // IN PLACE by exact 1:1 head `(yaw, pitch)`, keeping the right stick free to orbit!
+                last_aim_ypr = None;
+                last_aim_hand_local = None;
+                aim_anchor_head_yp = None;
+                GUN_AIM_DECOUPLED.store(false, Ordering::Release);
+                AIM_RETICLE_ACTIVE.store(false, Ordering::Release);
+                VIEW_DECOUPLE_YAW_URAD.store(0, Ordering::Relaxed);
+                VIEW_DECOUPLE_PITCH_URAD.store(0, Ordering::Relaxed);
+                (0.0, 0.0)
             } else {
                 last_aim_ypr = None;
                 last_aim_hand_local = None;
@@ -1733,7 +1753,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
             };
             // One-shot horizon pitch leveling right after VR Recenter (never runs during normal
             // up/down head movement so vertical look has zero bounce or overshoot!).
-            if recenter_level_frames > 0 && !gun_aiming && !right_stick_active {
+            if recenter_level_frames > 0 && !gun_aiming && !right_stick_active && !third_person_active() {
                 recenter_level_frames -= 1;
                 if let Some(gp) = last_game_pitch {
                     let err = (pitch - gp).clamp(-1.2, 1.2);

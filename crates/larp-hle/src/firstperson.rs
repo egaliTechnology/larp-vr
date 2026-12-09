@@ -23,6 +23,7 @@ static SAVED: AtomicU32 = AtomicU32::new(0);
 pub fn set(on: bool) {
     EXPLICIT.store(true, Ordering::Release);
     ON.store(on, Ordering::Release);
+    larp_gpu::vr::set_third_person_active(!on);
 }
 
 pub fn on() -> bool {

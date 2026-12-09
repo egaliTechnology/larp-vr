@@ -265,8 +265,9 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
             // (-heading), the mouse up (-dy) raises the pitch.
             // VR head deltas are already in radians (+vr_dh = left, +vr_dp = up).
             let dh = -(dx as f32) * sens * sx + vr_dh;
-            let dp = if vr_head_live {
-                // In VR head tracking, disable vertical stick/mouse pitch so only real head pitch drives up/down.
+            let vr_fp_pitch_lock = vr_head_live && !larp_gpu::vr::third_person_active();
+            let dp = if vr_fp_pitch_lock {
+                // In First-Person VR head tracking, disable vertical stick/mouse pitch so only real head pitch drives up/down.
                 vr_dp
             } else {
                 (if invert_y { dy as f32 } else { -(dy as f32) }) * sens * sy + vr_dp
@@ -276,7 +277,7 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
             let cur_h = heading_ptr.read_unaligned();
             let cur_p = pitch_ptr.read_unaligned();
             heading_ptr.write_unaligned(if cur_h.is_finite() { cur_h + dh } else { dh });
-            if vr_head_live {
+            if vr_fp_pitch_lock {
                 pitch_ptr.write_unaligned(dp);
             } else {
                 pitch_ptr.write_unaligned(if cur_p.is_finite() { cur_p + dp } else { dp });

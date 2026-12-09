@@ -528,6 +528,11 @@ fn menu_poll_state(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> (u32, 
                 larp_gpu::vr::recenter();
                 tracing::info!("vr: recentering headset view (LB + RB + Y)");
             }
+            // First/Third Person toggle chord: LB + RB + X (Left Grip + Right Grip + X / L1 + R1 + Square).
+            const CHORD_VR_FIRST_PERSON: u32 = LEFT_SHOULDER | RIGHT_SHOULDER | X;
+            if (pad.buttons & CHORD_VR_FIRST_PERSON) == CHORD_VR_FIRST_PERSON {
+                held |= menu::FIRST_PERSON;
+            }
         }
         held |= BUTTONS.iter().filter(|(bit, _)| pad.buttons & bit != 0).fold(0, |all, (_, action)| all | action);
         // The left stick as a d-pad.

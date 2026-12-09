@@ -74,6 +74,8 @@ unsafe extern "C" fn propagate_cam_frame_hook(
         //    and drive the drawn camera ONLY from head `(dyaw, dpitch)` so gun aim never moves the head.
         //    (During normal play, `mousehook` drives GTA's camera natively so motion vectors, TAA,
         //    RTGI, and DLSS-FG stay 100% consistent!)
+        let is_third_person = !crate::firstperson::on();
+        larp_gpu::vr::set_third_person_active(is_third_person);
         let hd = larp_gpu::vr::head_drive_state();
         if let Some((dyaw, dpitch)) = larp_gpu::vr::view_decouple_state() {
             // Capture GTA VI's real weapon-aim forward vector BEFORE locking `f[0..3]` to the
@@ -122,6 +124,39 @@ unsafe extern "C" fn propagate_cam_frame_hook(
                 *g = None;
             }
             larp_gpu::vr::set_aim_reticle(None);
+
+            // In Third-Person VR, rotate the camera IN PLACE around its own vantage point `f[3]`
+            // by exact 1:1 head `(yaw, pitch)` instead of orbiting on a stick boom arm!
+            // Keep GTA's horizontal heading from `f[1]` so the right analog stick still smoothly
+            // orbits the third-person camera around your character.
+            if is_third_person {
+                let fx = f[1][0];
+                let fy = f[1][1];
+                let hlen = (fx * fx + fy * fy).sqrt();
+                if hlen > 1e-4 {
+                    let hfwd = [fx / hlen, fy / hlen, 0.0, f[1][3]];
+                    let hright = [hfwd[1], -hfwd[0], 0.0, f[0][3]];
+                    let hup = [0.0, 0.0, 1.0, f[2][3]];
+                    let pitch = hd.pitch.clamp(-1.45, 1.45);
+                    let (sp, cp) = pitch.sin_cos();
+                    let fwd1 = [
+                        hfwd[0] * cp + hup[0] * sp,
+                        hfwd[1] * cp + hup[1] * sp,
+                        hfwd[2] * cp + hup[2] * sp,
+                        f[1][3],
+                    ];
+                    let up1 = [
+                        hup[0] * cp - hfwd[0] * sp,
+                        hup[1] * cp - hfwd[1] * sp,
+                        hup[2] * cp - hfwd[2] * sp,
+                        f[2][3],
+                    ];
+                    let (sy, cy) = hd.yaw.sin_cos();
+                    f[0] = rot_z(hright, cy, sy);
+                    f[1] = rot_z(fwd1, cy, sy);
+                    f[2] = rot_z(up1, cy, sy);
+                }
+            }
         }
 
         // 2. True in-engine 6DoF head position offset along drawn camera basis:
