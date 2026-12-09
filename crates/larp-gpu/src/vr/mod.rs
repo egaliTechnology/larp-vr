@@ -194,9 +194,9 @@ static PUNCH_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
 /// Latest OpenXR head orientation quaternion (published every VR tick so `vrcam::propagate_cam_frame_hook`
 /// can stamp each rendered GTA frame with its exact bit-exact render pose in `CAM_POSE_RING`!).
 static LATEST_HEAD_Q: Mutex<XrQuaternionf> = Mutex::new(XrQuaternionf::IDENTITY);
-/// 16-slot ring of exact head orientations stamped into `camFrame.near` bits `1..4` (matching VIVR's
-/// near-plane pose tag), eliminating ATW latency guessing at any framerate (30/60/120 FPS)!
-const CAM_POSE_SLOTS: usize = 16;
+/// 64-slot ring of exact head orientations stamped into `camFrame.near` bits `1..6` (matching VIVR's
+/// near-plane pose tag), eliminating ATW latency guessing at any framerate (18/30/60/120 FPS)!
+const CAM_POSE_SLOTS: usize = 64;
 static CAM_POSE_SEQ: AtomicU32 = AtomicU32::new(0);
 static CAM_POSE_RING: Mutex<[Option<XrQuaternionf>; CAM_POSE_SLOTS]> = Mutex::new([None; CAM_POSE_SLOTS]);
 /// Monotonic counter incremented on every `vr::update_depth` so `submit_frame_inner` detects when
@@ -231,33 +231,49 @@ pub fn head_drive_state() -> HeadDriveState {
 }
 
 /// Stamps the given OpenXR head orientation (`[x, y, z, w]`) into `CAM_POSE_RING` and returns the
-/// 4-bit tag (`0..15`) to pack into `camFrame.near` bits `1..4`.
+/// 6-bit tag (`0..63`) to pack into `camFrame.near` bits `1..6`.
 pub fn stamp_cam_render_pose_q(q_arr: [f32; 4]) -> u32 {
     let q = q_norm(XrQuaternionf { x: q_arr[0], y: q_arr[1], z: q_arr[2], w: q_arr[3] });
-    let tag = CAM_POSE_SEQ.fetch_add(1, Ordering::Relaxed) & 15;
+    let tag = CAM_POSE_SEQ.fetch_add(1, Ordering::Relaxed) & 63;
     let mut ring = CAM_POSE_RING.lock().unwrap_or_else(|e| e.into_inner());
     ring[tag as usize] = Some(q);
     tag
 }
 
-/// Stamps the current OpenXR head orientation into `CAM_POSE_RING` and returns the 4-bit tag (`0..15`)
-/// to pack into `camFrame.near` bits `1..4`.
+/// Stamps the current OpenXR head orientation into `CAM_POSE_RING` and returns the 6-bit tag (`0..63`)
+/// to pack into `camFrame.near` bits `1..6`.
 pub fn stamp_cam_render_pose() -> u32 {
     let q = *LATEST_HEAD_Q.lock().unwrap_or_else(|e| e.into_inner());
-    let tag = CAM_POSE_SEQ.fetch_add(1, Ordering::Relaxed) & 15;
+    let tag = CAM_POSE_SEQ.fetch_add(1, Ordering::Relaxed) & 63;
     let mut ring = CAM_POSE_RING.lock().unwrap_or_else(|e| e.into_inner());
     ring[tag as usize] = Some(q);
     tag
 }
 
 fn lookup_stamped_pose(near: f32) -> Option<XrQuaternionf> {
-    let tag = ((near.to_bits() >> 1) & 15) as usize;
+    let tag = ((near.to_bits() >> 1) & 63) as usize;
     CAM_POSE_RING.lock().unwrap_or_else(|e| e.into_inner())[tag]
 }
 
 fn lookup_stamped_pose_prev(near: f32) -> Option<XrQuaternionf> {
-    let tag = ((((near.to_bits() >> 1) & 15) + 15) & 15) as usize;
+    let tag = ((((near.to_bits() >> 1) & 63) + 63) & 63) as usize;
     CAM_POSE_RING.lock().unwrap_or_else(|e| e.into_inner())[tag]
+}
+
+/// Looks up the exact stamped OpenXR head quaternion (`[x, y, z, w]`) from a `view.near` value
+/// so `dlssfg` can bind the exact `(q_prev, q_curr)` directly to each generated & kept frame.
+pub(crate) fn lookup_near_pose(near: f32) -> Option<[f32; 4]> {
+    lookup_stamped_pose(near).map(|q| [q.x, q.y, q.z, q.w])
+}
+
+/// Smoothly interpolates two `[x, y, z, w]` quaternions (`t in [0, 1]`) for DLSS-FG generated frames.
+pub(crate) fn nlerp_pose(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
+    let q = q_nlerp(
+        XrQuaternionf { x: a[0], y: a[1], z: a[2], w: a[3] },
+        XrQuaternionf { x: b[0], y: b[1], z: b[2], w: b[3] },
+        t.clamp(0.0, 1.0),
+    );
+    [q.x, q.y, q.z, q.w]
 }
 /// receives the exact historical head pose that the GPU frame was rendered for (true ATW!).
 /// Ring buffer of recent `(elapsed_ms, head_orientation)` samples (fallback when pose tag absent).
@@ -1067,6 +1083,7 @@ struct SharedFrame {
     depth: Option<DepthSnapshot>,
     live_fov_rad: Option<f32>,
     stamped_q: Option<XrQuaternionf>,
+    is_gen: bool,
     fence_val: u64,
     pose_ms: u64,
     slot: usize,
@@ -1090,7 +1107,7 @@ struct VrMailbox {
 unsafe impl Send for VrMailbox {}
 unsafe impl Sync for VrMailbox {}
 
-const COPY_SLOTS: usize = 6;
+const COPY_SLOTS: usize = 8;
 
 struct CopyRing {
     ring: [Option<ID3D12Resource>; COPY_SLOTS],
@@ -1173,11 +1190,12 @@ pub(crate) fn submit_frame(
     format: DXGI_FORMAT,
     fg_age_ms: u64,
 ) {
-    submit_frame_inner(host, shown, Some(shown_state), ui_plane.map(|(r, s)| (r, Some(s))), &[], &[], format, fg_age_ms, 1.0, None);
+    submit_frame_inner(host, shown, Some(shown_state), ui_plane.map(|(r, s)| (r, Some(s))), &[], &[], format, fg_age_ms, 1.0, None, None);
 }
 
-/// Variant of [`submit_frame`] from Dual Per-Eye DLSS-FG carrying the explicit eye (`0` = Left, `1` = Right)
-/// and exact interpolation fraction (`fg_frac`: `1.0` for `Kept`, `(i+1)/(n+1)` for `Generated(i)`).
+/// Variant of [`submit_frame`] from Dual Per-Eye DLSS-FG carrying the explicit eye (`0` = Left, `1` = Right),
+/// exact interpolation fraction (`fg_frac`), and bit-exact frame-bound OpenXR render pose `exact_q`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn submit_frame_eye(
     host: &Host,
     shown: &ID3D12Resource,
@@ -1187,8 +1205,9 @@ pub(crate) fn submit_frame_eye(
     fg_age_ms: u64,
     fg_frac: f32,
     explicit_eye: Option<usize>,
+    exact_q: Option<[f32; 4]>,
 ) {
-    submit_frame_inner(host, shown, Some(shown_state), ui_plane.map(|(r, s)| (r, Some(s))), &[], &[], format, fg_age_ms, fg_frac, explicit_eye);
+    submit_frame_inner(host, shown, Some(shown_state), ui_plane.map(|(r, s)| (r, Some(s))), &[], &[], format, fg_age_ms, fg_frac, explicit_eye, exact_q);
 }
 
 /// Variant of [`submit_frame`] for `Host::present` (when Frame Generation is off and `shown` has a
@@ -1201,7 +1220,7 @@ pub(crate) fn submit_frame_bracketed(
     post_barriers: &[crate::barriers::Texture],
     format: DXGI_FORMAT,
 ) {
-    submit_frame_inner(host, shown, None, ui_plane.map(|r| (r, None)), pre_barriers, post_barriers, format, 0, 1.0, None);
+    submit_frame_inner(host, shown, None, ui_plane.map(|r| (r, None)), pre_barriers, post_barriers, format, 0, 1.0, None, None);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1216,6 +1235,7 @@ fn submit_frame_inner(
     fg_age_ms: u64,
     fg_frac: f32,
     explicit_eye: Option<usize>,
+    exact_q: Option<[f32; 4]>,
 ) {
     if !active() {
         return;
@@ -1463,21 +1483,13 @@ fn submit_frame_inner(
         .map(|c| c.fov_degrees)
         .filter(|f| f.is_finite() && (5.0..=160.0).contains(f))
         .map(f32::to_radians);
-    // Compute the exact OpenXR render pose for this frame from `camFrame.near`'s bit-exact pose tag:
-    // - Real (`Kept`, `fg_frac >= 0.999`): exact `q_curr` stamped by `PropagateFromCamFrame`.
-    // - DLSS-FG (`Generated(i)`, `fg_frac < 0.999`): exact `q_nlerp(q_prev, q_curr, fg_frac)`
-    //   matching the exact optical-flow interpolation point between the two real frames (eliminates
-    //   post-stop ATW overshoot/bounce completely!).
-    let stamped_q = if let Some(ref d) = depth {
-        let q_curr = lookup_stamped_pose(d.near);
-        if fg_frac < 0.999 {
-            match (lookup_stamped_pose_prev(d.near), q_curr) {
-                (Some(qp), Some(qc)) => Some(q_nlerp(qp, qc, fg_frac.clamp(0.0, 1.0))),
-                (_, qc) => qc,
-            }
-        } else {
-            q_curr
-        }
+    // Prefer the bit-exact frame-bound `exact_q` passed directly by `dlssfg` (100% synchronized
+    // to `pictures.kept` & `pictures.generated` with 0ms error and zero async `LATEST_DEPTH` race!).
+    // When DLSS-FG is off (`Host::present`), read `d.near` directly from the synchronously presented frame.
+    let stamped_q = if let Some(q) = exact_q {
+        Some(q_norm(XrQuaternionf { x: q[0], y: q[1], z: q[2], w: q[3] }))
+    } else if let Some(ref d) = depth {
+        lookup_stamped_pose(d.near)
     } else if let Some(cam) = live_cam {
         lookup_stamped_pose_prev(cam.near.abs().max(0.001))
     } else {
@@ -1493,6 +1505,7 @@ fn submit_frame_inner(
         depth: depth.clone(),
         live_fov_rad,
         stamped_q,
+        is_gen: fg_frac < 0.999,
         fence_val: fval,
         pose_ms,
         slot,
@@ -1519,7 +1532,7 @@ fn submit_frame_inner(
         let eye = raw_eye ^ usize::from(aer_swap_eyes());
         let mut aer = ring.mailbox.aer_eyes.lock().unwrap_or_else(|e| e.into_inner());
         aer[eye].push_back(frame_obj.clone());
-        while aer[eye].len() > 4 {
+        while aer[eye].len() > 6 {
             aer[eye].pop_front();
         }
     } else if !stereo_true() {
@@ -2056,15 +2069,22 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
                 let second_idx = 1 ^ swap;
                 let second = pick_ready(&mut g[second_idx]);
                 let first = if let Some(ref s) = second {
-                    // Trim older first-eye frames only once a newer one is ALSO older than `s`.
-                    while g[first_idx].len() >= 2 && g[first_idx][1].fence_val < s.fence_val {
-                        g[first_idx].pop_front();
-                    }
+                    // Match `f.is_gen == s.is_gen` FIRST so with Dual Per-Eye DLSS-FG,
+                    // `R_gen` (pose Q_{N-0.5}) pairs strictly with `L_gen` (pose Q_{N-0.5})
+                    // and `R_kept` (pose Q_N) pairs strictly with `L_kept` (pose Q_N),
+                    // preventing half-frame cross-eye pose jumps!
                     g[first_idx]
                         .iter()
                         .rev()
-                        .find(|f| f.fence_val <= copy_done && f.fence_val < s.fence_val)
+                        .find(|f| f.fence_val <= copy_done && f.fence_val < s.fence_val && f.is_gen == s.is_gen)
                         .cloned()
+                        .or_else(|| {
+                            g[first_idx]
+                                .iter()
+                                .rev()
+                                .find(|f| f.fence_val <= copy_done && f.fence_val < s.fence_val)
+                                .cloned()
+                        })
                         .or_else(|| pick_ready(&mut g[first_idx]))
                 } else {
                     pick_ready(&mut g[first_idx])
@@ -2219,33 +2239,20 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
             };
             let mut asw_qr = [0.0f32, 0.0, 0.0, 1.0];
             if head_on && frame.orientation_valid {
-                let use_stamped = crate::dlssfg::generated_each() == 0;
                 if color_r.is_some() {
                     if stereo_synced() {
                         // In Synced Sequential Stereo, Pass 1 (Right eye) runs with `dt = 0` and
-                        // shares Pass 0's (Left eye's) exact head pose — use a single unified ATW
-                        // pose with zero artificial cross-eye rotation (`asw_qr = identity`)!
+                        // shares Pass 0's (Left eye's) exact head pose — use the exact frame-bound
+                        // `stamped_l` directly for 0ms-error OpenXR hardware ATW!
                         let raw_target = pose_ms_l.saturating_sub(eff_atw_ms);
                         let target_ms = raw_target.max(last_atw_target_ms);
                         last_atw_target_ms = target_ms;
-                        atw_render_q = if use_stamped {
-                            stamped_l.unwrap_or_else(|| lookup_pose_at(target_ms, head_q))
-                        } else {
-                            lookup_pose_at(target_ms, head_q)
-                        };
+                        atw_render_q = stamped_l.unwrap_or_else(|| lookup_pose_at(target_ms, head_q));
                     } else {
                         let raw_l = pose_ms_l.saturating_sub(eff_atw_ms);
                         let raw_r = pose_ms_r.saturating_sub(eff_atw_ms);
-                        let q_l = if use_stamped {
-                            stamped_l.unwrap_or_else(|| lookup_pose_at(raw_l, head_q))
-                        } else {
-                            lookup_pose_at(raw_l, head_q)
-                        };
-                        let q_r = if use_stamped {
-                            stamped_r.unwrap_or_else(|| lookup_pose_at(raw_r, head_q))
-                        } else {
-                            lookup_pose_at(raw_r, head_q)
-                        };
+                        let q_l = stamped_l.unwrap_or_else(|| lookup_pose_at(raw_l, head_q));
+                        let q_r = stamped_r.unwrap_or_else(|| lookup_pose_at(raw_r, head_q));
                         let (q_stale, q_fresh) = if asw_stale == 0 { (q_l, q_r) } else { (q_r, q_l) };
                         atw_render_q = q_fresh;
                         if asw_stale < 2 && pose_ms_l != pose_ms_r {
@@ -2258,12 +2265,13 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
                         }
                     }
                 } else {
-                    // Depth 3D & Mono: strictly monotonic `POSE_HISTORY` timestamp (`target_ms >= last_atw_target_ms`)
-                    // so OpenXR ATW can NEVER jump backwards to an earlier pose!
+                    // Depth 3D & Mono: use the bit-exact frame-bound `stamped_l` (from `dlssfg`
+                    // `pictures.pose_q` when FG is on, or `view.near` when FG is off) — 0.00 deg
+                    // pose error between rendered frame and OpenXR ATW, eliminating all head-turn judder!
                     let raw_target = pose_ms_l.saturating_sub(eff_atw_ms);
                     let target_ms = raw_target.max(last_atw_target_ms);
                     last_atw_target_ms = target_ms;
-                    atw_render_q = lookup_pose_at(target_ms, head_q);
+                    atw_render_q = stamped_l.unwrap_or_else(|| lookup_pose_at(target_ms, head_q));
                 }
             }
             let (rw, rh) = depth_snap

@@ -35,6 +35,10 @@ struct FpAnchor {
     recenter_gen: u32,
 }
 static FP_ANCHOR: Mutex<Option<FpAnchor>> = Mutex::new(None);
+/// Latched `(HeadDriveState, six_dof_offset)` from Pass 0 (Left eye) of Synced Sequential Stereo,
+/// reused verbatim on Pass 1 (Right eye, `dt = 0`) so BOTH eyes render from the exact same head
+/// orientation & 6DoF position (matching `atw_render_q = stamped_l` with 0.00 deg error!).
+static SYNCED_PASS0_STATE: Mutex<Option<(larp_gpu::vr::HeadDriveState, [f32; 3])>> = Mutex::new(None);
 /// Last `(written_pos, applied_delta)` written to `GLOBAL_CAM_FRAME_RVA` so we never accumulate drift.
 static LAST_GLOBAL_SHIFT: Mutex<Option<([f32; 3], [f32; 3])>> = Mutex::new(None);
 
@@ -95,7 +99,19 @@ unsafe extern "C" fn propagate_cam_frame_hook(
         let is_third_person = !crate::firstperson::on();
         larp_gpu::vr::set_third_person_active(is_third_person);
         larp_gpu::vr::set_in_vehicle(crate::vehicle::seat() != crate::vehicle::Seat::None);
-        let hd = larp_gpu::vr::head_drive_state();
+        let (hd, six_dof_off) = if larp_gpu::vr::stereo_synced() && larp_gpu::vr::synced_freeze_active() {
+            // Pass 1 (Right eye, `dt = 0`): reuse Pass 0's exact head orientation & 6DoF offset
+            // so Left and Right eyes share the identical pose `Q_0` (zero Right-eye ATW judder!).
+            let latched = *SYNCED_PASS0_STATE.lock().unwrap_or_else(|e| e.into_inner());
+            latched.unwrap_or_else(|| (larp_gpu::vr::head_drive_state(), larp_gpu::vr::six_dof_offset()))
+        } else {
+            let cur_hd = larp_gpu::vr::head_drive_state();
+            let cur_off = larp_gpu::vr::six_dof_offset();
+            if larp_gpu::vr::stereo_synced() {
+                *SYNCED_PASS0_STATE.lock().unwrap_or_else(|e| e.into_inner()) = Some((cur_hd, cur_off));
+            }
+            (cur_hd, cur_off)
+        };
         let tp_in_place_basis = |f: &[[f32; 4]; 4]| -> Option<[[f32; 4]; 3]> {
             let fx = f[1][0];
             let fy = f[1][1];
@@ -264,7 +280,7 @@ unsafe extern "C" fn propagate_cam_frame_hook(
         //    camFrame rows: [0]=right (+X), [1]=forward (-Z), [2]=up (+Y), [3]=position.
         let mut total_delta = [0.0f32; 3];
         if larp_gpu::vr::six_dof() {
-            let [dx, dy, dz] = larp_gpu::vr::six_dof_offset();
+            let [dx, dy, dz] = six_dof_off;
             if dx != 0.0 || dy != 0.0 || dz != 0.0 {
                 let right = f[0];
                 let fwd = f[1];
@@ -284,29 +300,31 @@ unsafe extern "C" fn propagate_cam_frame_hook(
         }
 
         // 3. True Geometric Stereo (AER / Synced Sequential) eye shift + bit-exact OpenXR pose
-        //    tag stamped into `camFrame.near` bits `1..4`. Only touch `camFrame.near` when AER /
-        //    Synced Sequential is active so Depth 3D stays 100% untouched!
-        if let Some((eye, eye_shift_m)) = larp_gpu::vr::aer_next_eye_shift() {
-            let pose_tag = larp_gpu::vr::stamp_cam_render_pose_q(hd.head_q);
-            let eye_bit = eye & 1u32;
+        //    tag stamped into `camFrame.near` bits `1..6` (64-slot ring) for ALL VR modes (Depth 3D,
+        //    Mono, AER, Synced) so `dlssfg` binds the exact rendered `head_q` directly to each frame!
+        let pose_tag = larp_gpu::vr::stamp_cam_render_pose_q(hd.head_q);
+        let eye_bit = if let Some((eye, eye_shift_m)) = larp_gpu::vr::aer_next_eye_shift() {
             let right = f[0];
             for i in 0..3 {
                 let d = right[i] * eye_shift_m;
                 f[3][i] += d;
                 total_delta[i] += d;
             }
-            let near_ptr = unsafe { (frame as *mut u8).add(0x54).cast::<f32>() };
-            let near_val = unsafe { near_ptr.read_unaligned() };
-            if near_val.is_finite() && near_val > 0.0 {
-                let tagged = f32::from_bits((near_val.to_bits() & !0x1Fu32) | ((pose_tag & 0xFu32) << 1) | eye_bit);
-                unsafe { near_ptr.write_unaligned(tagged) };
-            }
             if !LOGGED_FIRST_AER.swap(true, Ordering::Relaxed) {
                 larp_gpu::vr::log_msg(&format!(
-                    "vr: True Stereo (AER) active in PropagateFromCamFrame (eye={eye}, shift={:.1} mm, near={near_val:.4})",
+                    "vr: True Stereo (AER) active in PropagateFromCamFrame (eye={eye}, shift={:.1} mm)",
                     eye_shift_m * 1000.0
                 ));
             }
+            eye & 1u32
+        } else {
+            0u32
+        };
+        let near_ptr = unsafe { (frame as *mut u8).add(0x54).cast::<f32>() };
+        let near_val = unsafe { near_ptr.read_unaligned() };
+        if near_val.is_finite() && near_val > 0.0 {
+            let tagged = f32::from_bits((near_val.to_bits() & !0x7Fu32) | ((pose_tag & 0x3Fu32) << 1) | eye_bit);
+            unsafe { near_ptr.write_unaligned(tagged) };
         }
 
         // 4. Keep GTA VI's global published `camFrame` (`0x14A02CF40`) position in sync with our

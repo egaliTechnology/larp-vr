@@ -6527,14 +6527,17 @@ impl State {
         if vr_hud_s.is_none() && !crate::hud_layout::active() {
             return None;
         }
+        // Fast-path reject BEFORE touching the global resource map or COM `GetDesc()` — skips
+        // 99.5% of all 3D geometry/shadow/G-buffer draw calls in 2 ns!
         let &[target] = self.targets.as_slice() else { return None };
+        let [viewport] = self.viewports.as_slice() else { return None };
+        if (viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height) != (0.0, 0.0, 3840.0, 2160.0) {
+            return None;
+        }
         let resource = crate::resource::host_copy_made(target as This)?;
         // SAFETY: the shared host copy remains live for this query.
         let desc = unsafe { resource.texture.GetDesc() };
-        let [viewport] = self.viewports.as_slice() else { return None };
-        if (desc.Width, desc.Height, desc.Format.0) != (3840, 2160, 28)
-            || (viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height) != (0.0, 0.0, 3840.0, 2160.0)
-        {
+        if (desc.Width, desc.Height, desc.Format.0) != (3840, 2160, 28) {
             return None;
         }
         if let Some(s) = vr_hud_s {

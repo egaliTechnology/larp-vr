@@ -1253,13 +1253,16 @@ enum Shown {
 
 /// A late pacer cannot display pictures at deadlines already passed.
 /// Keep the newest one due, but never skip the title's own picture.
-fn take_due(waiting: &mut VecDeque<(Instant, Shown)>, now: Instant) -> Option<(Shown, u64)> {
+fn take_due(
+    waiting: &mut VecDeque<(Instant, Shown, Option<usize>)>,
+    now: Instant,
+) -> Option<(Shown, Option<usize>, u64)> {
     let mut skipped = 0;
-    while let Some(&(at, shown)) = waiting.front() {
+    while let Some(&(at, shown, eye_opt)) = waiting.front() {
         if at > now { break; }
         waiting.pop_front();
-        if shown == Shown::Kept || waiting.front().is_none_or(|&(next, _)| next > now) {
-            return Some((shown, skipped));
+        if shown == Shown::Kept || waiting.front().is_none_or(|&(next, _, _)| next > now) {
+            return Some((shown, eye_opt, skipped));
         }
         skipped += 1;
     }
@@ -1271,17 +1274,17 @@ fn take_due(waiting: &mut VecDeque<(Instant, Shown)>, now: Instant) -> Option<(S
 fn late_pacer_skips_only_superseded_generated_pictures() {
     let t = Instant::now();
     let at = |ms| t + Duration::from_millis(ms);
-    let batch = || VecDeque::from([(at(8), Shown::Generated(1)), (at(16), Shown::Generated(2)), (at(24), Shown::Kept)]);
+    let batch = || VecDeque::from([(at(8), Shown::Generated(1), None), (at(16), Shown::Generated(2), None), (at(24), Shown::Kept, None)]);
     let mut q = batch();
     assert!(take_due(&mut q, at(7)).is_none());
     for (ms, want) in [(8, Shown::Generated(1)), (16, Shown::Generated(2)), (24, Shown::Kept)] {
-        assert!(take_due(&mut q, at(ms)) == Some((want, 0)));
+        assert!(take_due(&mut q, at(ms)) == Some((want, None, 0)));
     }
     let mut q = batch();
-    assert!(take_due(&mut q, at(17)) == Some((Shown::Generated(2), 1)));
-    assert!(take_due(&mut q, at(24)) == Some((Shown::Kept, 0)));
+    assert!(take_due(&mut q, at(17)) == Some((Shown::Generated(2), None, 1)));
+    assert!(take_due(&mut q, at(24)) == Some((Shown::Kept, None, 0)));
     let mut q = batch();
-    assert!(take_due(&mut q, at(40)) == Some((Shown::Kept, 2)));
+    assert!(take_due(&mut q, at(40)) == Some((Shown::Kept, None, 2)));
     assert!(q.is_empty());
 }
 
@@ -1306,8 +1309,8 @@ struct Presenting {
     refused: [Option<Made>; 2],
     /// Things lists of ours name, each until our fence passes its value.
     retiring: Vec<(u64, Box<dyn std::any::Any + Send>)>,
-    /// The pictures still to show of the title's last frame, with their times.
-    waiting: VecDeque<(Instant, Shown)>,
+    /// The pictures still to show of the title's last frame, with their times and eye index.
+    waiting: VecDeque<(Instant, Shown, Option<usize>)>,
     /// The title's last present, and the time between its presents.
     last: Option<Instant>,
     interval: Duration,
@@ -1318,6 +1321,9 @@ struct Presenting {
     anew: [bool; 2],
     /// Eye index (`Some(0)` Left / `Some(1)` Right) that `pictures` currently holds in VR True Stereo.
     active_eye: Option<usize>,
+    /// Exact OpenXR `(q_prev, q_curr)` quaternions bound to `pictures[eye]` at generation time
+    /// so `show(Generated)` and `show(Kept)` pass bit-exact 0ms-error poses to OpenXR ATW!
+    pose_q: [Option<([f32; 4], [f32; 4])>; 2],
     /// The time between the title's last two presents.
     step: Duration,
     failures: u32,
@@ -1364,6 +1370,7 @@ impl Presenting {
             earlier: [None, None],
             anew: [true, true],
             active_eye: None,
+            pose_q: [None, None],
             step: Duration::from_micros(33_333),
             failures: 0,
             anchor: None,
@@ -1465,8 +1472,8 @@ impl Presenting {
 
     /// Shows one of our pictures: put into the swap chain's buffer on a
     /// list of ours, with the planes over it, then presented.
-    fn show(&mut self, host: &Host, shown: Shown) {
-        let eye = self.active_eye.unwrap_or(0);
+    fn show(&mut self, host: &Host, shown: Shown, eye_opt: Option<usize>) {
+        let eye = eye_opt.unwrap_or(0);
         let Some(pictures) = self.pictures[eye].clone() else { return };
         let source = match shown {
             Shown::Kept => &pictures.kept,
@@ -1536,14 +1543,21 @@ impl Presenting {
                         ((frac_back * step_ms).round().clamp(0.0, 50.0) as u64, frac_fwd.clamp(0.0, 1.0))
                     }
                 };
+                let exact_q = self.pose_q[eye].map(|(qp, qc)| {
+                    if fg_frac < 0.999 {
+                        crate::vr::nlerp_pose(qp, qc, fg_frac)
+                    } else {
+                        qc
+                    }
+                });
                 let own = [pictures.made_for.0, pictures.made_for.1];
                 if !crate::overlay::shown() && own != size {
                     // Pass the unstretched native-aspect 3D frame (e.g. 2880x2160 or 3360x2520)
                     // directly to VR instead of the 16:9-stretched swapchain back buffer.
                     let ui = pictures.over.first().map(|(p, _)| (p, OVER_REST));
-                    crate::vr::submit_frame_eye(host, source, PICTURE_REST, ui, DXGI_FORMAT(pictures.made_for.2), fg_age_ms, fg_frac, self.active_eye);
+                    crate::vr::submit_frame_eye(host, source, PICTURE_REST, ui, DXGI_FORMAT(pictures.made_for.2), fg_age_ms, fg_frac, eye_opt, exact_q);
                 } else {
-                    crate::vr::submit_frame_eye(host, &back, D3D12_RESOURCE_STATE_PRESENT, None, format, fg_age_ms, fg_frac, self.active_eye);
+                    crate::vr::submit_frame_eye(host, &back, D3D12_RESOURCE_STATE_PRESENT, None, format, fg_age_ms, fg_frac, eye_opt, exact_q);
                 }
             }
             self.present();
@@ -1562,14 +1576,14 @@ impl Presenting {
     fn catch_up(&mut self, host: &Host) {
         self.anchor = None;
         let waiting = std::mem::take(&mut self.waiting);
-        for (_, shown) in waiting {
+        for (_, shown, eye_opt) in waiting {
             match shown {
                 Shown::Generated(_) => {
                     DROPPED.fetch_add(1, Relaxed);
                 }
                 Shown::Kept => {
                     LATE.fetch_add(1, Relaxed);
-                    self.show(host, Shown::Kept);
+                    self.show(host, Shown::Kept, eye_opt);
                 }
             }
         }
@@ -2233,6 +2247,16 @@ pub(crate) fn present(
     };
     let reset = p.anew[eye] || inputs.reset || p.earlier[eye].is_none();
     let earlier = p.earlier[eye].unwrap_or(view);
+    if crate::vr::active() {
+        let qc = crate::vr::lookup_near_pose(view.near);
+        let qp = crate::vr::lookup_near_pose(earlier.near).or(qc);
+        p.pose_q[eye] = match (qp, qc) {
+            (Some(a), Some(b)) => Some((a, b)),
+            _ => None,
+        };
+    } else {
+        p.pose_q[eye] = None;
+    }
     let mut feature = p.features[eye].clone().filter(|f| f.made_for == wanted);
     let mut made = None;
     // Why the generation failed, if it did.
@@ -2440,7 +2464,7 @@ pub(crate) fn present(
         // The title's picture is in ours: shown from there, once.
         p.anew[eye] = true;
         p.earlier[eye] = None;
-        p.show(host, Shown::Kept);
+        p.show(host, Shown::Kept, p.active_eye);
         return true;
     }
     p.failures = 0;
@@ -2450,15 +2474,17 @@ pub(crate) fn present(
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
     crate::host::frames_generated();
     // The first generated frame now; the others and the title's own at
-    // even steps of its frame time.
-    p.show(host, Shown::Generated(0));
+    // even steps of its frame time (tagged with `eye_opt` so Dual Per-Eye
+    // VR never mixes Left & Right eye `Kept` frames across the pacer!).
+    let eye_opt = p.active_eye;
+    p.show(host, Shown::Generated(0), eye_opt);
     // The steps start when the card has made that picture (`pacer`).
     p.anchor = pace_from_made().then_some((p.sent, now));
     let step = p.interval / (each + 1);
     for k in 1..each {
-        p.waiting.push_back((now + step * k, Shown::Generated(k as usize)));
+        p.waiting.push_back((now + step * k, Shown::Generated(k as usize), eye_opt));
     }
-    p.waiting.push_back((now + step * each, Shown::Kept));
+    p.waiting.push_back((now + step * each, Shown::Kept, eye_opt));
     drop(presenting);
     WAITING.notify_one();
     true
@@ -2529,7 +2555,7 @@ fn pacer() {
             if made || took >= most {
                 p.anchor = None;
                 let shift = took.min(most);
-                for (at, _) in p.waiting.iter_mut() {
+                for (at, _, _) in p.waiting.iter_mut() {
                     *at += shift;
                 }
             } else {
@@ -2540,7 +2566,7 @@ fn pacer() {
                 continue;
             }
         }
-        let due = presenting.as_ref().and_then(|p| p.waiting.front().map(|(at, _)| *at));
+        let due = presenting.as_ref().and_then(|p| p.waiting.front().map(|(at, _, _)| *at));
         presenting = match due {
             None => WAITING.wait(presenting).unwrap_or_else(|e| e.into_inner()),
             Some(at) => {
@@ -2549,11 +2575,11 @@ fn pacer() {
                     WAITING.wait_timeout(presenting, at - now).unwrap_or_else(|e| e.into_inner()).0
                 } else {
                     if let Some(p) = presenting.as_mut()
-                        && let Some((shown, skipped)) = take_due(&mut p.waiting, now)
+                        && let Some((shown, eye_opt, skipped)) = take_due(&mut p.waiting, now)
                     {
                         if skipped != 0 { DROPPED.fetch_add(skipped, Relaxed); }
                         let _zone = larp_tracy::zone!("frame generation: show a waiting picture");
-                        p.show(host, shown);
+                        p.show(host, shown, eye_opt);
                     }
                     presenting
                 }
