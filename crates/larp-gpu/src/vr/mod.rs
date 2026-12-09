@@ -106,6 +106,7 @@ static FIXED_TW_X1000: AtomicU32 = AtomicU32::new(0);     // 0 = auto
 static SIX_DOF: AtomicBool = AtomicBool::new(true);       // true = in-engine 6DoF head position
 static MOTION_CONTROLS: AtomicBool = AtomicBool::new(true); // true = gun aim + fist punch motion controls
 static CONTENT_FILTER: AtomicBool = AtomicBool::new(false); // true = real-time profanity audio filter
+static NO_NUDITY: AtomicBool = AtomicBool::new(false);      // true = in-engine CERO/JP+SA modesty filter
 static HUD_SCALE_X100: AtomicU32 = AtomicU32::new(68);      // 0.68x HUD scale pulls UI elements toward FOV center
 static RECENTER_REQ: AtomicBool = AtomicBool::new(false);
 static RECENTER_VK: AtomicI32 = AtomicI32::new(0x77);     // VK_F8
@@ -339,6 +340,7 @@ pub fn active() -> bool {
             let fov_scale = parse_f32_env("LARP_VR_FOV_SCALE", 1.00, 0.5, 2.5);
             let cam_fov = parse_f32_env("LARP_VR_CAM_FOV", 95.0, 0.0, 115.0);
             let stereo_mode = match std::env::var("LARP_VR_STEREO").ok().map(|s| s.trim().to_ascii_lowercase()) {
+                Some(ref s) if s == "mono" || s == "flat" || s == "2d" || s == "4" => 4u32,
                 Some(ref s) if s == "synced" || s == "seq" || s == "3" => 3u32,
                 Some(ref s) if s == "aer" || s == "true" || s == "geo" || s == "2" => 2u32,
                 Some(ref s) if s == "converged" || s == "1" => 1u32,
@@ -440,6 +442,7 @@ pub fn save_settings() {
          edge_fade_deg = {:.1}\n\
          head_dead_deg = {:.2}\n\
          content_filter = {}\n\
+         no_nudity = {}\n\
          hud_scale = {:.2}\n",
         stereo_mode(),
         ofxr_mode(),
@@ -460,6 +463,7 @@ pub fn save_settings() {
         edge_fade_deg(),
         head_dead_deg(),
         u8::from(content_filter()),
+        u8::from(no_nudity()),
         hud_scale(),
     );
     let _ = std::fs::write(&path, body);
@@ -502,6 +506,7 @@ fn load_saved_settings() {
             "edge_fade_deg" => if let Ok(f) = val.parse::<f32>() { set_edge_fade_deg(f); loaded += 1; },
             "head_dead_deg" => if let Ok(f) = val.parse::<f32>() { set_head_dead_deg(f); loaded += 1; },
             "content_filter" => { set_content_filter(b); loaded += 1; }
+            "no_nudity" => { set_no_nudity(b); loaded += 1; }
             "hud_scale" => if let Ok(f) = val.parse::<f32>() { set_hud_scale(f); loaded += 1; },
             _ => {}
         }
@@ -620,11 +625,9 @@ pub fn ofxr_mode() -> u32 {
 pub fn set_ofxr_mode(mode: u32) {
     OFXR_MODE.store(mode.min(4), Ordering::Relaxed);
 }
-/// Whether DLSS Frame Generation should run in the current VR stereo + OFXR mode.
+/// Whether DLSS Frame Generation should run in the current VR OFXR mode (consistent across ALL
+/// VR stereo modes: Depth 3D, True Stereo AER, Synced Sequential, and Mono 2D VR).
 pub fn ofxr_allow_dlssfg() -> bool {
-    if !stereo_true() {
-        return true;
-    }
     matches!(ofxr_mode(), 0 | 1 | 2)
 }
 /// Whether DLSS-FG should use pure per-eye RTX Optical Flow (OFA) with zeroed game MVs
@@ -641,7 +644,7 @@ pub fn ofxr_allow_asw() -> bool {
     ofxr_mode() != 4
 }
 pub fn set_stereo_mode(mode: u32) {
-    STEREO_MODE.store(mode.min(3), Ordering::Relaxed);
+    STEREO_MODE.store(mode.min(4), Ordering::Relaxed);
 }
 pub fn stereo_converged() -> bool {
     STEREO_MODE.load(Ordering::Relaxed) == 1
@@ -652,9 +655,12 @@ pub fn stereo_aer() -> bool {
 pub fn stereo_synced() -> bool {
     STEREO_MODE.load(Ordering::Relaxed) == 3
 }
+pub fn stereo_mono() -> bool {
+    STEREO_MODE.load(Ordering::Relaxed) == 4
+}
 /// True when either True Geometric Stereo mode (AER or Synced Sequential) is active.
 pub fn stereo_true() -> bool {
-    STEREO_MODE.load(Ordering::Relaxed) >= 2
+    matches!(STEREO_MODE.load(Ordering::Relaxed), 2 | 3)
 }
 pub fn synced_next_pass() -> u32 {
     let next = SYNCED_PASS.fetch_add(1, Ordering::AcqRel) & 1;
@@ -729,6 +735,12 @@ pub fn content_filter() -> bool {
 }
 pub fn set_content_filter(on: bool) {
     CONTENT_FILTER.store(on, Ordering::Relaxed);
+}
+pub fn no_nudity() -> bool {
+    NO_NUDITY.load(Ordering::Relaxed)
+}
+pub fn set_no_nudity(on: bool) {
+    NO_NUDITY.store(on, Ordering::Relaxed);
 }
 pub fn hud_scale() -> f32 {
     HUD_SCALE_X100.load(Ordering::Relaxed) as f32 * 0.01
@@ -1098,6 +1110,8 @@ struct CopyRing {
 
 static COPIES_DONE: AtomicU64 = AtomicU64::new(0);
 static COPIES_SKIPPED: AtomicU64 = AtomicU64::new(0);
+static FG_GEN_COPIES: AtomicU64 = AtomicU64::new(0);
+static FG_REAL_COPIES: AtomicU64 = AtomicU64::new(0);
 
 unsafe impl Send for CopyRing {}
 
@@ -1400,6 +1414,11 @@ fn submit_frame_inner(
     ring.sent[slot] = fval;
     ring.next = (slot + 1) % COPY_SLOTS;
     COPIES_DONE.fetch_add(1, Ordering::Relaxed);
+    if fg_frac < 0.999 {
+        FG_GEN_COPIES.fetch_add(1, Ordering::Relaxed);
+    } else {
+        FG_REAL_COPIES.fetch_add(1, Ordering::Relaxed);
+    }
     if fval == 1 {
         vr_log(&format!("vr: first game frame copied into VR ring ({w}x{h}, fmt={})", fmt.0));
     }
@@ -2303,7 +2322,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
             }
             if color_r.is_some() {
                 flags |= F_AER;
-            } else if depth_snap.is_none() || ipd_m <= 1e-5 {
+            } else if stereo_mono() || depth_snap.is_none() || ipd_m <= 1e-5 {
                 flags |= F_FLAT;
             }
             if ui_tex.is_some() {
@@ -2411,18 +2430,20 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
                 if n == 1 || n % 300 == 0 {
                     let copied = COPIES_DONE.load(Ordering::Relaxed);
                     let skipped = COPIES_SKIPPED.load(Ordering::Relaxed);
+                    let fg_gen = FG_GEN_COPIES.load(Ordering::Relaxed);
+                    let fg_real = FG_REAL_COPIES.load(Ordering::Relaxed);
+                    let fg_each = crate::dlssfg::generated_each();
                     let off = six_dof_offset();
                     vr_log(&format!(
-                        "vr: submitted frame #{n} (src={src_w}x{src_h}, ren={rw}x{rh}, eye={eye_w}x{eye_h}, fov={:.0}, depth={}, aer={}, copied={copied}, skipped={skipped}, pos_ok={}, off=[{:.3},{:.3},{:.3}], ctrl={}, hands={}/{}/{})",
+                        "vr: submitted frame #{n} (src={src_w}x{src_h}, ren={rw}x{rh}, eye={eye_w}x{eye_h}, fov={:.0}, stereo={}, ofxr={}, fg={fg_each} [gen={fg_gen}/real={fg_real}], depth={}, aer={}, copied={copied}, skipped={skipped}, pos_ok={}, off=[{:.3},{:.3},{:.3}], ctrl={})",
                         vfov.to_degrees(),
+                        stereo_mode(),
+                        ofxr_mode(),
                         depth_snap.is_some(),
                         color_r.is_some(),
                         frame.position_valid,
                         off[0], off[1], off[2],
                         cs.active,
-                        cs.left_pos_valid as u8,
-                        cs.right_pos_valid as u8,
-                        cs.right_aim_valid as u8,
                     ));
                     tracing::info!(src_w, src_h, eye_w, eye_h, "vr: stereo frame submitted to OpenXR");
                 }

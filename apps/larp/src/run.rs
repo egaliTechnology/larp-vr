@@ -297,6 +297,9 @@ pub fn run(
     // True in-engine 6DoF VR camera hook (`grcViewport::SetCameraMtx`, opt-in with `LARP_VR=1`).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::vrcam::install(image.base()) };
+    // In-engine No-Nudity / CERO modesty filter hooks (opt-in via F10 -> VR or LARP_NO_NUDITY=1).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::modesty::install(image.base()) };
     // Keyboard driving and the vehicle camera auto-center switch (both opt-in).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::vehicle::install(&hash, image.base()) };

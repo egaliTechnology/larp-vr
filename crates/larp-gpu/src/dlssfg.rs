@@ -276,6 +276,9 @@ pub fn ask_generator(which: Option<u32>) {
 /// For the settings menu: how frame generation stands against what was
 /// asked for, and which generator generates; empty while none is asked for.
 pub fn status() -> String {
+    if crate::vr::active() && !crate::vr::ofxr_allow_dlssfg() && ASKED.load(Relaxed) != 0 {
+        return "off (disabled by VR Frame Gen / OFXR mode)".into();
+    }
     let asked = asked();
     if asked == 0 {
         return String::new();
@@ -2302,7 +2305,11 @@ pub(crate) fn present(
                         for index in 1..=each {
                             let result = evaluate(list, &evaluation, index);
                             if !succeeded(result) {
-                                failure = Some(evaluation_failure(result));
+                                let msg = evaluation_failure(result);
+                                if crate::vr::active() {
+                                    crate::vr::log_msg(&format!("vr: DLSS-FG evaluate failed (eye={eye}, ofa={}): {msg}", crate::vr::ofxr_use_optical_flow()));
+                                }
+                                failure = Some(msg);
                                 break;
                             }
                         }

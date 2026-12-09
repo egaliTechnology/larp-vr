@@ -86,6 +86,7 @@ pub(super) enum VrOpt {
     EdgeFade,
     HeadDeadZone,
     ContentFilter,
+    NoNudity,
     HudScale,
 }
 
@@ -118,7 +119,7 @@ fn vr_values(opt: VrOpt) -> Option<(usize, usize)> {
     use larp_gpu::vr;
     match opt {
         VrOpt::FirstPerson => Some((2, usize::from(crate::firstperson::on()))),
-        VrOpt::StereoMode => Some((4, vr::stereo_mode() as usize)),
+        VrOpt::StereoMode => Some((5, vr::stereo_mode() as usize)),
         VrOpt::OfxrMode => Some((5, vr::ofxr_mode() as usize)),
         VrOpt::SwapAerEyes => Some((2, usize::from(vr::aer_swap_eyes()))),
         VrOpt::HfovClamp => Some((VR_HFOV_CLAMP_STEPS.len(), nearest_u32(VR_HFOV_CLAMP_STEPS, vr::hfov_clamp_deg()))),
@@ -138,6 +139,7 @@ fn vr_values(opt: VrOpt) -> Option<(usize, usize)> {
         VrOpt::EdgeFade => Some((VR_FADE_STEPS.len(), nearest_f32(VR_FADE_STEPS, vr::edge_fade_deg()))),
         VrOpt::HeadDeadZone => Some((VR_DEAD_STEPS.len(), nearest_f32(VR_DEAD_STEPS, vr::head_dead_deg()))),
         VrOpt::ContentFilter => Some((2, usize::from(vr::content_filter() || crate::profanity::enabled()))),
+        VrOpt::NoNudity => Some((2, usize::from(crate::modesty::enabled()))),
         VrOpt::HudScale => Some((VR_HUD_SCALE_STEPS.len(), nearest_f32(VR_HUD_SCALE_STEPS, vr::hud_scale()))),
     }
 }
@@ -169,6 +171,7 @@ fn vr_set(opt: VrOpt, to: usize) {
             vr::set_content_filter(to != 0);
             crate::profanity::set_enabled(to != 0);
         }
+        VrOpt::NoNudity => crate::modesty::set_enabled(to != 0),
         VrOpt::HudScale => vr::set_hud_scale(VR_HUD_SCALE_STEPS[to.min(VR_HUD_SCALE_STEPS.len() - 1)]),
     }
     if opt != VrOpt::Recenter {
@@ -199,6 +202,7 @@ fn vr_default_idx(opt: VrOpt) -> usize {
         VrOpt::EdgeFade => nearest_f32(VR_FADE_STEPS, 3.0),
         VrOpt::HeadDeadZone => nearest_f32(VR_DEAD_STEPS, 0.0),
         VrOpt::ContentFilter => 0,
+        VrOpt::NoNudity => 0,
         VrOpt::HudScale => nearest_f32(VR_HUD_SCALE_STEPS, 0.68),
     }
 }
@@ -211,13 +215,14 @@ fn vr_choice_labels(opt: VrOpt) -> Vec<String> {
             "Converged (Depth 3D)".into(),
             "True Stereo (AER)".into(),
             "Synced Stereo (Non-AER)".into(),
+            "Mono (2D VR)".into(),
         ],
         VrOpt::OfxrMode => vec![
-            "Auto (OFA in Synced)".into(),
+            "Auto (DLSS-FG All Modes)".into(),
             "DLSS-FG (Optical Flow)".into(),
             "DLSS-FG (Game MVs)".into(),
-            "Depth ASW (PureDark)".into(),
-            "ATW Only (Off)".into(),
+            "Depth ASW (No DLSS-FG)".into(),
+            "ATW Only (No FG / ASW)".into(),
         ],
         VrOpt::SwapAerEyes => vec!["Normal".into(), "Swapped".into()],
         VrOpt::HfovClamp => VR_HFOV_CLAMP_STEPS
@@ -259,6 +264,7 @@ fn vr_choice_labels(opt: VrOpt) -> Vec<String> {
         VrOpt::EdgeFade => VR_FADE_STEPS.iter().map(|&v| format!("{v:.1} deg")).collect(),
         VrOpt::HeadDeadZone => VR_DEAD_STEPS.iter().map(|&v| format!("{v:.1} deg")).collect(),
         VrOpt::ContentFilter => vec!["Off".into(), "On (Mute Profanity)".into()],
+        VrOpt::NoNudity => vec!["Off".into(), "On (CERO Modesty)".into()],
         VrOpt::HudScale => VR_HUD_SCALE_STEPS
             .iter()
             .map(|&v| if v >= 0.99 { "100% (Full Edges)".into() } else { format!("{:.0}% (Centered)", v * 100.0) })
@@ -274,11 +280,11 @@ fn vr_label_and_about(opt: VrOpt) -> (&'static str, &'static str) {
         ),
         VrOpt::StereoMode => (
             "Stereo Projection",
-            "Parallel/Converged: Depth 3D (DLSS/FSR). True Stereo (AER): alternating L/R cameras. Synced Stereo (Non-AER): freezes sim on Right eye so both eyes match the exact same instant.",
+            "Parallel/Converged: Depth 3D (DLSS/FSR). True Stereo (AER): alternating L/R cameras. Synced Stereo (Non-AER): freezes sim on Right eye. Mono (2D VR): full head-tracked VR with identical L/R view and zero stereo overhead.",
         ),
         VrOpt::OfxrMode => (
             "Frame Gen / OFXR",
-            "Auto: Game-MV DLSS-FG in Depth 3D, RTX Optical Flow (OFA) DLSS-FG in Synced/AER. Optical Flow: pure per-eye RTX OFA (eliminates cross-eye MV eye strain). Depth ASW: 3D depth translational ASW. ATW Only: hardware rotational ATW.",
+            "Auto: DLSS-FG in ALL modes (Game MVs in Depth 3D/Mono, RTX Optical Flow in AER/Synced). Optical Flow / Game MVs: force DLSS-FG method in all modes. Depth ASW (No DLSS-FG) / ATW Only (No FG / ASW): disable DLSS-FG in all modes.",
         ),
         VrOpt::SwapAerEyes => (
             "Swap AER Eyes",
@@ -351,6 +357,10 @@ fn vr_label_and_about(opt: VrOpt) -> (&'static str, &'static str) {
         VrOpt::ContentFilter => (
             "Language Filter",
             "Smoothly mutes spoken profanity (F-word, shit, Lord's name in vain) using local Vosk speech recognition on voice streams.",
+        ),
+        VrOpt::NoNudity => (
+            "No Nudity (Modesty Filter)",
+            "Activates GTA VI's built-in CERO/regional modesty rules (keeps clothes/underwear on NPCs and cutscenes while keeping English language).",
         ),
         VrOpt::HudScale => (
             "HUD Scale (Center UI)",
@@ -560,6 +570,7 @@ fn tabs(s: &State) -> Vec<Tab> {
                         items: vec![
                             Item::Vr(VrOpt::HudScale),
                             Item::Vr(VrOpt::ContentFilter),
+                            Item::Vr(VrOpt::NoNudity),
                             Item::Vr(VrOpt::Sharpening),
                             Item::Vr(VrOpt::Gamma),
                             Item::Vr(VrOpt::EdgeFade),
