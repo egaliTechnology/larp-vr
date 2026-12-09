@@ -1448,10 +1448,16 @@ fn submit_frame_inner(
     let dseq = DEPTH_SEQ.load(Ordering::Acquire);
     let prev_dseq = LAST_AER_DEPTH_SEQ.swap(dseq, Ordering::AcqRel);
     let depth_fresh = dseq != prev_dseq;
-    // Keep `latest_depth()` for fresh upscaler frames AND DLSS-FG generated frames (`fg_age_ms > 0`).
-    // When DLSS/FSR is OFF (`!depth_fresh && fg_age_ms == 0`), do NOT attach a frozen stale depth
-    // texture (which would warp live video with an old depth buffer and cause heavy artifacts in AER!).
-    let depth = if depth_fresh || fg_age_ms > 0 { latest_depth() } else { None };
+    // Keep `latest_depth()` for fresh upscaler frames AND ALL DLSS-FG frames (`Generated` AND `Kept`!):
+    // Previously `Generated(0)` consumed `depth_fresh`, causing every `Kept` frame (`fg_age_ms == 0`)
+    // to drop `depth` to `None` and flicker 60x/sec between 3D Depth and 2D Flat even when head-still!
+    // When DLSS/FSR is OFF (`!depth_fresh && generated_each() == 0`), leave `depth = None` so a
+    // frozen stale depth texture is never attached.
+    let depth = if depth_fresh || fg_age_ms > 0 || crate::dlssfg::generated_each() > 0 {
+        latest_depth()
+    } else {
+        None
+    };
     let live_cam = if !depth_fresh { crate::dlssfg::current_camera() } else { None };
     let live_fov_rad = live_cam
         .map(|c| c.fov_degrees)
