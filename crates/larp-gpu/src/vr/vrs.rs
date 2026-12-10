@@ -62,10 +62,20 @@ fn caps(device: &ID3D12Device) -> &'static VrsCaps {
     })
 }
 
-struct VrsImage {
+/// Number of buffered `(tex, upload)` slots per VRS resolution so eye-tracking updates
+/// never overwrite an upload buffer or transition a shading-rate texture while an earlier
+/// command list is still reading it on the GPU.
+const VRS_RING: usize = 4;
+
+struct VrsSlot {
     tex: ID3D12Resource,
     upload: ID3D12Resource,
     upload_ptr: usize,
+}
+
+struct VrsImage {
+    slots: [VrsSlot; VRS_RING],
+    active_slot: usize,
     tw: u32,
     th: u32,
     row_pitch: u32,
@@ -132,9 +142,7 @@ pub(crate) fn fill_rates(dst: &mut [u8], tw: u32, th: u32, row_pitch: u32, gaze_
     }
 }
 
-fn create_image(device: &ID3D12Device, tw: u32, th: u32) -> Option<VrsImage> {
-    let row_pitch = (tw + 255) & !255; // D3D12_TEXTURE_DATA_PITCH_ALIGNMENT = 256
-    let upload_bytes = u64::from(row_pitch) * u64::from(th);
+fn create_slot(device: &ID3D12Device, tw: u32, th: u32, upload_bytes: u64) -> Option<VrsSlot> {
     let tex_desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
         Alignment: 0,
@@ -191,10 +199,20 @@ fn create_image(device: &ID3D12Device, tw: u32, th: u32) -> Option<VrsImage> {
     let upload = upload?;
     let mut ptr = std::ptr::null_mut();
     unsafe { upload.Map(0, None, Some(&mut ptr)).ok()? };
+    Some(VrsSlot { tex, upload, upload_ptr: ptr as usize })
+}
+
+fn create_image(device: &ID3D12Device, tw: u32, th: u32) -> Option<VrsImage> {
+    let row_pitch = (tw + 255) & !255; // D3D12_TEXTURE_DATA_PITCH_ALIGNMENT = 256
+    let upload_bytes = u64::from(row_pitch) * u64::from(th);
+    let mut v = Vec::with_capacity(VRS_RING);
+    for _ in 0..VRS_RING {
+        v.push(create_slot(device, tw, th, upload_bytes)?);
+    }
+    let slots: [VrsSlot; VRS_RING] = v.try_into().ok()?;
     Some(VrsImage {
-        tex,
-        upload,
-        upload_ptr: ptr as usize,
+        slots,
+        active_slot: 0,
         tw,
         th,
         row_pitch,
@@ -203,24 +221,25 @@ fn create_image(device: &ID3D12Device, tw: u32, th: u32) -> Option<VrsImage> {
 }
 
 /// Applies (or clears) D3D12 VRS Tier 2 eye-tracked foveated shading rate on `list` right after
-/// `OMSetRenderTargets`. Only engages on full-resolution scene color targets (`w >= 1280`,
-/// `h >= 720`, excluding the `3840×2160` HUD pass) so shadow maps and UI stay 100% `1×1` native.
+/// `OMSetRenderTargets`. Only engages on single/dual-RT internal scene lighting/forward passes
+/// (`rtv_count == 1 || rtv_count == 2`, `1280 <= target_w < 3840`), skipping multi-RT G-Buffer
+/// passes (normals/motion-vectors/material IDs), shadow maps, and output-res HUD/post-process
+/// passes so deferred lighting, TAA/DLSS, and UI stay artifact-free at `1×1` native.
 pub(crate) fn apply_for_targets(
     list: &ID3D12GraphicsCommandList,
     target_w: u32,
     target_h: u32,
-    has_color: bool,
+    rtv_count: usize,
     was_bound: &mut bool,
 ) {
     let mode = if super::active() { super::vrs_mode() } else { 0 };
-    // Only apply VRS on rectangular full-res scene color targets (skip square cubemap/shadow
-    // atlases like 2048x2048 and skip the 3840x2160 HUD pass!).
+    // Skip depth-only (0), multi-RT G-Buffer (>= 3), square shadow/cubemap atlases, and
+    // output-res HUD/post-process passes (>= 3840 wide).
     let want_vrs = mode > 0
-        && has_color
-        && target_w >= 1280
+        && (rtv_count == 1 || rtv_count == 2)
+        && (1280..3840).contains(&target_w)
         && target_h >= 720
-        && target_w != target_h
-        && !(target_w == 3840 && target_h == 2160);
+        && target_w != target_h;
 
     if !want_vrs {
         if *was_bound {
@@ -245,9 +264,9 @@ pub(crate) fn apply_for_targets(
     let tw = target_w.div_ceil(c.tile_size).max(1);
     let th = target_h.div_ceil(c.tile_size).max(1);
     let (gaze_uv, eye_tracked) = super::eye_gaze_uv();
-    // Quantize gaze to 2% grid so fixations require zero upload copies.
-    let qu = (gaze_uv[0] * 50.0).round() as u32;
-    let qv = (gaze_uv[1] * 50.0).round() as u32;
+    // Quantize gaze to 4% grid so fixations require zero upload copies.
+    let qu = (gaze_uv[0] * 25.0).round() as u32;
+    let qv = (gaze_uv[1] * 25.0).round() as u32;
     let key = (mode, qu, qv);
 
     let (tex, need_upload, upload_info) = {
@@ -265,13 +284,16 @@ pub(crate) fn apply_for_targets(
         let img = &mut g[pos];
         let dirty = img.last_key != key;
         if dirty {
+            img.active_slot = (img.active_slot + 1) % VRS_RING;
+            let slot = &img.slots[img.active_slot];
             let slice = unsafe {
-                std::slice::from_raw_parts_mut(img.upload_ptr as *mut u8, (img.row_pitch * img.th) as usize)
+                std::slice::from_raw_parts_mut(slot.upload_ptr as *mut u8, (img.row_pitch * img.th) as usize)
             };
             fill_rates(slice, img.tw, img.th, img.row_pitch, gaze_uv, mode);
             img.last_key = key;
         }
-        (img.tex.clone(), dirty, (img.upload.clone(), img.tw, img.th, img.row_pitch))
+        let slot = &img.slots[img.active_slot];
+        (slot.tex.clone(), dirty, (slot.upload.clone(), img.tw, img.th, img.row_pitch))
     };
 
     unsafe {
@@ -362,7 +384,7 @@ mod tests {
         let th = 2448u32.div_ceil(c.tile_size);
         let img = create_image(&dev, tw, th).expect("VRS image create");
         let slice = unsafe {
-            std::slice::from_raw_parts_mut(img.upload_ptr as *mut u8, (img.row_pitch * img.th) as usize)
+            std::slice::from_raw_parts_mut(img.slots[0].upload_ptr as *mut u8, (img.row_pitch * img.th) as usize)
         };
         fill_rates(slice, img.tw, img.th, img.row_pitch, [0.5, 0.5], 2);
         let alloc: ID3D12CommandAllocator =
@@ -372,7 +394,7 @@ mod tests {
         let combiners = [D3D12_SHADING_RATE_COMBINER_PASSTHROUGH, D3D12_SHADING_RATE_COMBINER_OVERRIDE];
         unsafe {
             list.RSSetShadingRate(D3D12_SHADING_RATE_1X1, Some(combiners.as_ptr()));
-            list.RSSetShadingRateImage(&img.tex);
+            list.RSSetShadingRateImage(&img.slots[0].tex);
             list.RSSetShadingRateImage(None);
             list.Close().expect("close");
         }

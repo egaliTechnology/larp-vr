@@ -115,8 +115,8 @@ static LAST_DESKTOP_MIRROR_MS: AtomicU64 = AtomicU64::new(0);
 static FOVEATED_DLSS_PCT: AtomicU32 = AtomicU32::new(100);
 /// CheekyFoveated DLSS-NR (DLSS 5 Neural Rendering, NGX Feature 18): 0 = Off, 1 = Subtle (0.5), 2 = Balanced (1.0), 3 = Strong (1.5).
 static DLSS_NR_MODE: AtomicU32 = AtomicU32::new(0);
-/// D3D12 Hardware Eye-Tracked VRS Tier 2: 0 = Off, 1 = Quality (2x2 outer), 2 = Balanced (4x4 outer), 3 = Performance (tight fovea + 4x4 outer).
-static VRS_MODE: AtomicU32 = AtomicU32::new(1);
+/// D3D12 Hardware Eye-Tracked VRS Tier 2: 0 = Off (Default), 1 = Quality (2x2 outer), 2 = Balanced (4x4 outer), 3 = Performance (tight fovea + 4x4 outer).
+static VRS_MODE: AtomicU32 = AtomicU32::new(0);
 /// Live OpenXR eye-gaze target UV (`0..10000` -> `0.0..1.0`) for dynamic eye-tracked foveation.
 static EYE_GAZE_UV_X10000: [AtomicU32; 2] = [AtomicU32::new(5000), AtomicU32::new(5000)];
 static EYE_GAZE_LIVE: AtomicBool = AtomicBool::new(false);
@@ -1682,17 +1682,15 @@ fn submit_frame_inner(
     let dseq = DEPTH_SEQ.load(Ordering::Acquire);
     let prev_dseq = LAST_AER_DEPTH_SEQ.swap(dseq, Ordering::AcqRel);
     let depth_fresh = dseq != prev_dseq;
-    // Keep `latest_depth()` for fresh upscaler frames AND ALL DLSS-FG frames (`Generated` AND `Kept`!):
-    // Previously `Generated(0)` consumed `depth_fresh`, causing every `Kept` frame (`fg_age_ms == 0`)
-    // to drop `depth` to `None` and flicker 60x/sec between 3D Depth and 2D Flat even when head-still!
-    // When DLSS/FSR is OFF (`!depth_fresh && generated_each() == 0`), leave `depth = None` so a
-    // frozen stale depth texture is never attached.
-    let depth = if depth_fresh || fg_age_ms > 0 || crate::dlssfg::generated_each() > 0 {
+    // Only attach `latest_depth()` when the active stereo/ASW mode actually needs depth copies
+    // (`needs_depth_copy()`). Otherwise switching from Depth 3D -> Synced Sequential / AER while
+    // DLSS-FG is active would keep attaching a frozen stale `depth_snap` (with its old FOV!) forever!
+    let depth = if needs_depth_copy() && (depth_fresh || fg_age_ms > 0 || crate::dlssfg::generated_each() > 0) {
         latest_depth()
     } else {
         None
     };
-    let live_cam = if !depth_fresh { crate::dlssfg::current_camera() } else { None };
+    let live_cam = crate::dlssfg::current_camera();
     let live_fov_rad = live_cam
         .map(|c| c.fov_degrees)
         .filter(|f| f.is_finite() && (5.0..=160.0).contains(f))
@@ -2538,11 +2536,9 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
                 let cf = cam_fov_deg();
                 if head_on && cf >= 55.0 { cf.to_radians() } else { 70.0_f32.to_radians() }
             };
-            let vfov = depth_snap
-                .as_ref()
-                .map(|d| d.fov_rad)
-                .or(live_fov_rad)
-                .filter(|&f| f.is_finite() && (0.2..=2.8).contains(&f))
+            let vfov = live_fov_rad
+                .or_else(|| depth_snap.as_ref().map(|d| d.fov_rad))
+                .filter(|&f| f.is_finite() && (0.45..=2.8).contains(&f))
                 .unwrap_or(fallback_fov);
             {
                 static LAST_FOV_BITS: AtomicU32 = AtomicU32::new(0);

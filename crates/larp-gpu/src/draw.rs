@@ -3319,7 +3319,7 @@ impl State {
                     (d.Width as u32, d.Height)
                 })
                 .unwrap_or((0, 0));
-            crate::vr::vrs::apply_for_targets(&list.list, tw, th, !rtvs.is_empty(), &mut self.vrs_bound);
+            crate::vr::vrs::apply_for_targets(&list.list, tw, th, rtvs.len(), &mut self.vrs_bound);
         }
         self.scratch.rtvs = rtvs;
     }

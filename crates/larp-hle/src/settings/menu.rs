@@ -284,6 +284,9 @@ fn vr_apply(r: VrRow, idx: usize) {
         }
         VrRow::NoNudity => crate::modesty::set_enabled(idx != 0),
     }
+    if !matches!(r, VrRow::Recenter) {
+        vr::save_settings();
+    }
 }
 
 fn vr_row_meta(r: VrRow) -> (&'static str, &'static str) {
