@@ -985,7 +985,12 @@ mod copy {
         let max_x = output.0.saturating_sub(panel.0);
         let max_y = output.1.saturating_sub(panel.1);
         match place {
-            Place::Corner => ((inset + pad_x).min(max_x), (inset + pad_y).min(max_y)),
+            Place::Corner => {
+                // Place the in-VR performance overlay in the comfortable upper-center FOV sweet spot.
+                let cx = output.0.saturating_sub(panel.0) / 2;
+                let cy = ((output.1 as f32) * 0.26).round() as u32;
+                (cx.min(max_x), cy.max(inset + pad_y).min(max_y))
+            }
             Place::Top => ((output.0.saturating_sub(panel.0)) / 2, (inset + pad_y).min(max_y)),
             Place::Middle => ((output.0.saturating_sub(panel.0)) / 2, (output.1.saturating_sub(panel.1)) / 2),
         }

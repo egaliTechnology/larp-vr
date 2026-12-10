@@ -1678,6 +1678,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             list.keep(r);
             r.as_raw()
         });
+        let dlss_out_res: Option<&ID3D12Resource> =
+            sharpen_src.as_ref().map(|(r, _, _)| r).or(out_res_obj.as_ref());
 
         if let Some(guides) = crate::rr::gather(list, render, ctx.flags, color_res.as_ref()) {
             let request = FeatureRequest { packed: Some(guides.packed), ..request };
@@ -1764,7 +1766,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     upscale[0], upscale[1], eval_output[0], eval_output[1],
                 ));
             }
-            let fov_pass_ready = if let (Some(r), Some(cres), Some(ores)) = (fov_rect, color_res.as_ref(), out_res_obj.as_ref()) {
+            let fov_pass_ready = if let (Some(r), Some(cres), Some(ores)) = (fov_rect, color_res.as_ref(), dlss_out_res) {
                 foveated::run_periph(&list.list, cres, ores, r, jitter)
             } else {
                 false
@@ -1811,7 +1813,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             if succeeded(result) && crate::vr::active() {
                 let nr_mode = crate::vr::dlss_nr_mode();
                 if nr_mode > 0 {
-                    if let Some(ores) = out_res_obj.as_ref() {
+                    if let Some(ores) = dlss_out_res {
                         neural_rendering::try_evaluate(
                             ngx,
                             list,
@@ -1827,7 +1829,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 }
             }
             if fov_pass_ready && succeeded(result) {
-                if let (Some(r), Some(cres), Some(ores)) = (fov_rect, color_res.as_ref(), out_res_obj.as_ref()) {
+                if let (Some(r), Some(cres), Some(ores)) = (fov_rect, color_res.as_ref(), dlss_out_res) {
                     foveated::run_feather(&list.list, cres, ores, r, jitter);
                 }
             }
