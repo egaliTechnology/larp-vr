@@ -2364,6 +2364,12 @@ mod neural_rendering {
                         map.set_u32(c"Height", sub_size[1]);
                         map.set_u32(c"OutWidth", sub_size[0]);
                         map.set_u32(c"OutHeight", sub_size[1]);
+                        map.set_u32(c"DLSSNR.Width", sub_size[0]);
+                        map.set_u32(c"DLSSNR.Height", sub_size[1]);
+                        map.set_u32(c"DLSSNR.Enabled", 1);
+                        map.set_f32(c"DLSSNR.ScalingRatio", 1.0);
+                        map.set_u32(c"DLSSNR.UseAutoMask", 1);
+                        map.set_u32(c"DLSSNR.Style", 0);
                         map.set_i32(c"FreeMemOnReleaseFeature", 1);
                         let mut handle = std::ptr::null_mut();
                         let r1 = unsafe { (ngx.create)(raw, NGX_FEATURE_NEURAL_RENDERING, params, &mut handle) };
@@ -2443,14 +2449,17 @@ mod neural_rendering {
             map.set_resource(c"DLSSNR.Output", out_res.as_raw());
             map.set_resource(c"DLSSNR.Depth", depth);
             map.set_resource(c"DLSSNR.MVec", vectors);
+            map.set_u32(c"DLSSNR.Enabled", 1);
             map.set_f32(c"DLSSNR.Intensity", intensity);
-            map.set_i32(c"DLSSNR.Reset", i32::from(reset));
-            map.set_u32(c"DLSSNR.Input.Color.Subrect.Base.X", sub_base[0]);
-            map.set_u32(c"DLSSNR.Input.Color.Subrect.Base.Y", sub_base[1]);
-            map.set_u32(c"DLSSNR.Output.Subrect.Base.X", sub_base[0]);
-            map.set_u32(c"DLSSNR.Output.Subrect.Base.Y", sub_base[1]);
-            map.set_u32(c"DLSSNR.Subrect.Width", sub_size[0]);
-            map.set_u32(c"DLSSNR.Subrect.Height", sub_size[1]);
+            map.set_u32(c"DLSSNR.Reset", u32::from(reset));
+            map.set_u32(c"DLSSNR.ColorSubrectBaseX", sub_base[0]);
+            map.set_u32(c"DLSSNR.ColorSubrectBaseY", sub_base[1]);
+            map.set_u32(c"DLSSNR.ColorSubrectWidth", sub_size[0]);
+            map.set_u32(c"DLSSNR.ColorSubrectHeight", sub_size[1]);
+            map.set_u32(c"DLSSNR.OutputSubrectBaseX", sub_base[0]);
+            map.set_u32(c"DLSSNR.OutputSubrectBaseY", sub_base[1]);
+            map.set_u32(c"DLSSNR.OutputSubrectWidth", sub_size[0]);
+            map.set_u32(c"DLSSNR.OutputSubrectHeight", sub_size[1]);
             let _ = (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null());
         }
         list.hold(Box::new((feature, scratch)));
