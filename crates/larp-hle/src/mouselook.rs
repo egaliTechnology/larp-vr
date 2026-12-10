@@ -99,17 +99,24 @@ pub fn installed() -> bool {
 /// `NativeAim` not off and the image (`blake3_hex`) is [`BUILD`]. Call
 /// before the title runs.
 pub fn install_for(blake3_hex: &str, base: usize) {
-    let Some(aim) = crate::modules::gameinput::aim_settings() else { return };
-    if !aim.native {
-        tracing::info!("mouse aiming: through the right stick (NativeAim = 0)");
+    let vr_active = larp_gpu::vr::active();
+    let aim = crate::modules::gameinput::aim_settings();
+    let mnk_native = aim.as_ref().is_some_and(|a| a.native);
+    if !mnk_native && !vr_active {
+        if aim.is_some() {
+            tracing::info!("mouse aiming: through the right stick (NativeAim = 0)");
+        }
         return;
     }
     if blake3_hex != BUILD {
         tracing::info!("mouse aiming: through the right stick (no look hook for this build)");
         return;
     }
+    let (sens, inv_y, menus) = aim
+        .map(|a| (a.sensitivity, a.invert_y, a.menus && a.native))
+        .unwrap_or((None, false, false));
     // SAFETY: the image of [`BUILD`] at `base`, before the title runs.
-    unsafe { install(base, aim.sensitivity, aim.invert_y, aim.menus) };
+    unsafe { install(base, sens, inv_y, menus) };
 }
 
 /// Installs the look hook: `base` the title's image, of [`BUILD`];
@@ -134,6 +141,9 @@ pub unsafe fn install(base: usize, sensitivity: Option<f32>, invert_y: bool, men
     // SAFETY: the caller's promise; `hook_entry` compares the prologue first.
     match unsafe { callhook::hook_entry(base + LOOK_PULL, &LOOK_PULL_PROLOGUE, look_entered) } {
         Ok(()) => {
+            if larp_gpu::vr::active() {
+                larp_gpu::vr::log_msg("vr: mouselook installed on look_pull (head tracking ready)");
+            }
             tracing::info!(
                 at = format_args!("{:#x}", PREFERRED + LOOK_PULL),
                 sensitivity = sens,
@@ -147,6 +157,9 @@ pub unsafe fn install(base: usize, sensitivity: Option<f32>, invert_y: bool, men
         }
         Err(e) => {
             BASE.store(0, Ordering::Release);
+            if larp_gpu::vr::active() {
+                larp_gpu::vr::log_msg(&format!("vr: mouselook FAILED: {e}"));
+            }
             tracing::warn!("mouse aiming: not in, the look's entry is not the code expected: {e}");
         }
     }
@@ -169,8 +182,42 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     };
     // SAFETY: the stub's return-address slot.
     unsafe { *slot = ret };
+
+    let radial = radial_wheel_active();
+    let vr_active = larp_gpu::vr::active();
+    if vr_active && !radial {
+        larp_gpu::vr::mark_camera_hook_live();
+    }
+    let (vr_dh, vr_dp) = if !vr_active {
+        (0.0, 0.0)
+    } else if radial {
+        larp_gpu::vr::clear_head_delta();
+        (0.0, 0.0)
+    } else if larp_gpu::vr::synced_freeze_active() {
+        // Pass 1 of Synced Sequential (`dt = 0`): keep deltas for Pass 0 so 100% of head rotation applies.
+        (0.0, 0.0)
+    } else {
+        let (dh0, dp0) = larp_gpu::vr::take_head_delta();
+        let (ry, rp) = larp_gpu::vr::take_cam_residual();
+        let d = (
+            dh0 + (ry * 0.65).clamp(-0.35, 0.35),
+            dp0 + (rp * 0.65).clamp(-0.35, 0.35),
+        );
+        if d.0 != 0.0 || d.1 != 0.0 {
+            static LOGGED_VR: AtomicBool = AtomicBool::new(false);
+            if !LOGGED_VR.swap(true, Ordering::Relaxed) {
+                larp_gpu::vr::log_msg(&format!(
+                    "vr: mouselook applied first head delta ({:.4}, {:.4}) rad",
+                    d.0, d.1
+                ));
+            }
+        }
+        d
+    };
+
     let (dx, dy) = take_delta(block as usize);
-    if dx == 0 && dy == 0 {
+    let vr_head_live = vr_active && !radial && larp_gpu::vr::head_tracking_live();
+    if dx == 0 && dy == 0 && vr_dh == 0.0 && vr_dp == 0.0 && !vr_head_live {
         return;
     }
     let _ = std::panic::catch_unwind(|| {
@@ -186,18 +233,30 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
             let (sx, sy) = (zoom(0x30), zoom(0x34));
             // RAGE axes: mouse right turns clockwise (heading down), mouse
             // up (dy < 0) raises the pitch.
-            let dh = -(dx as f32) * sens * sx;
-            let dp = if INVERT_Y.load(Ordering::Relaxed) { dy as f32 } else { -(dy as f32) } * sens * sy;
+            let dh = -(dx as f32) * sens * sx + vr_dh;
+            let vr_fp_pitch_lock = vr_head_live && !larp_gpu::vr::third_person_active();
+            let dp = if vr_fp_pitch_lock {
+                // In First-Person VR head tracking, disable vertical stick/mouse pitch so only real head pitch drives up/down.
+                vr_dp
+            } else {
+                (if INVERT_Y.load(Ordering::Relaxed) { dy as f32 } else { -(dy as f32) }) * sens * sy + vr_dp
+            };
             let heading = (block as *mut u8).cast::<f32>();
             let pitch = (block as *mut u8).add(0x04).cast::<f32>();
             let (h, p) = (heading.read_unaligned(), pitch.read_unaligned());
             heading.write_unaligned(if h.is_finite() { h + dh } else { dh });
-            pitch.write_unaligned(if p.is_finite() { p + dp } else { dp });
-            // As a pad's look would leave it: the input fresh, now.
-            let now_ms = ((base + ENGINE_TIME_MS) as *const u32).read_unaligned();
-            (block as *mut u8).add(0x8c).cast::<f32>().write_unaligned(1.0);
-            (block as *mut u8).add(0x90).cast::<u32>().write_unaligned(now_ms);
-            (block as *mut u8).add(0x94).write(1);
+            if vr_fp_pitch_lock {
+                pitch.write_unaligned(dp);
+            } else {
+                pitch.write_unaligned(if p.is_finite() { p + dp } else { dp });
+            }
+            if dx != 0 || dy != 0 || vr_dh != 0.0 || vr_dp != 0.0 {
+                // As a pad's look would leave it: the input fresh, now.
+                let now_ms = ((base + ENGINE_TIME_MS) as *const u32).read_unaligned();
+                (block as *mut u8).add(0x8c).cast::<f32>().write_unaligned(1.0);
+                (block as *mut u8).add(0x90).cast::<u32>().write_unaligned(now_ms);
+                (block as *mut u8).add(0x94).write(1);
+            }
         }
     });
 }
@@ -483,7 +542,7 @@ pub fn radial_wheel_active() -> bool {
     unsafe {
         let byte = |rva: usize| *((base + rva) as *const u8);
         if byte(UI_FRONTEND_ACTIVE) != 0
-            || byte(USER_PAUSE) != 0
+            || (byte(USER_PAUSE) != 0 && !larp_gpu::vr::synced_freeze_active())
             || byte(MENU_PAUSE) != 0
             || byte(SYS_PAUSE) != 0
             || ((base + LOCAL_PLAYER) as *const u64).read_unaligned() == 0

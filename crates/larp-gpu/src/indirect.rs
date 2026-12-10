@@ -676,7 +676,13 @@ pub(crate) fn bounded(hash: &str) -> Option<Bound> {
     if OVER.binary_search(&hash).is_ok() {
         return None;
     }
-    Some(BOUNDED.binary_search_by(|(h, _)| (*h).cmp(hash)).map_or(Bound::Unread, |i| BOUNDED[i].1))
+    let b = BOUNDED.binary_search_by(|(h, _)| (*h).cmp(hash)).map_or(Bound::Unread, |i| BOUNDED[i].1);
+    // Above 4K VR resolutions (e.g. 5120x5120 / 6144x4608), 16x16 screen-tile dispatches can
+    // exceed 65,535 groups — split them too so no bottom tiles keep stale/frozen pixels!
+    if b == Bound::Screen && crate::vr::active() {
+        return None;
+    }
+    Some(b)
 }
 
 /// Diagnostics: in `list`, before the execution of the record at `src` of a

@@ -456,11 +456,16 @@ fn menu_input(pad: PadState, mut keys: Vec<KeyState>) -> (PadState, Vec<KeyState
         static RECENTER_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         const CHORD_VR_RECENTER: u32 = LEFT_SHOULDER | RIGHT_SHOULDER | Y;
         const CHORD_VR_MENU: u32 = LEFT_SHOULDER | RIGHT_SHOULDER | VIEW;
+        const CHORD_VR_MENU_ALT: u32 = VIEW | MENU; // DualSense Create+Options / Xbox View+Menu (never touches L1/LB!)
         const CHORD_VR_FIRST_PERSON: u32 = LEFT_SHOULDER | RIGHT_SHOULDER | X;
         let vr = larp_gpu::vr::controller_state();
         let vr_mod = vr.active && (vr.right_thumbrest || (vr.a_touch && vr.b_touch));
         let vr_both = vr.active && vr.left_grip && vr.right_grip;
-        if (vr_mod && vr.x) || (vr_both && vr.x) || (pad.buttons & CHORD_VR_MENU) == CHORD_VR_MENU {
+        if (vr_mod && vr.x)
+            || (vr_both && vr.x)
+            || (pad.buttons & CHORD_VR_MENU) == CHORD_VR_MENU
+            || (pad.buttons & CHORD_VR_MENU_ALT) == CHORD_VR_MENU_ALT
+        {
             held |= menu::TOGGLE;
         }
         let down = (pad.buttons & CHORD_VR_RECENTER) == CHORD_VR_RECENTER || (vr_mod && vr.y) || (vr_both && vr.y);
@@ -492,18 +497,106 @@ fn menu_input(pad: PadState, mut keys: Vec<KeyState>) -> (PadState, Vec<KeyState
     }
 }
 
-/// Suppresses `VIEW/X/Y` only when held alongside `LB+RB` for gamepad VR chords,
-/// while ALWAYS allowing `LB + RB` itself through so holding LB and pressing RB
-/// switches GTA VI's radial menus (Weapons <-> Hats/Glasses/Clothes) natively!
+/// Guards gamepad VR chord presses so pressing `Create + Options` (`VIEW + MENU`) or
+/// `L1 + R1 + Create/X/Y` (`LB + RB + VIEW/X/Y`) never leaks `L1` (drawing the gun /
+/// opening the weapon wheel) or `Create`/`Options` into GTA VI, while STILL allowing
+/// holding `L1` (>95 ms) and tapping `R1` to switch GTA VI's radial menus
+/// (Weapons <-> Hats/Glasses/Clothes) natively!
 fn filter_vr_chord_pad(mut pad: PadState) -> PadState {
     if !larp_gpu::vr::active() {
         return pad;
     }
+    const LEAD_MS: u128 = 95;
+    const CHORD_HOLD_MS: u128 = 350;
+    struct PadChordGuard {
+        lb_since: Option<Instant>,
+        lb_passed_for_wheel: bool,
+        simultaneous_both_since: Option<Instant>,
+        chord_swallow: bool,
+        view_menu_since: Option<Instant>,
+        view_menu_swallow: bool,
+    }
+    static GUARD: Mutex<PadChordGuard> = Mutex::new(PadChordGuard {
+        lb_since: None,
+        lb_passed_for_wheel: false,
+        simultaneous_both_since: None,
+        chord_swallow: false,
+        view_menu_since: None,
+        view_menu_swallow: false,
+    });
+    let mut g = GUARD.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
     let b = pad.buttons;
-    if (b & (LEFT_SHOULDER | RIGHT_SHOULDER)) == (LEFT_SHOULDER | RIGHT_SHOULDER)
-        && (b & (VIEW | X | Y)) != 0
-    {
-        pad.buttons &= !(VIEW | X | Y);
+
+    // 1. Guard `Create + Options` (`VIEW | MENU`): suppress both if pressed within 95 ms of each other.
+    let has_view = (b & VIEW) != 0;
+    let has_menu = (b & MENU) != 0;
+    if has_view && has_menu {
+        g.view_menu_swallow = true;
+        pad.buttons &= !(VIEW | MENU);
+    } else if g.view_menu_swallow {
+        if !has_view && !has_menu {
+            g.view_menu_swallow = false;
+            g.view_menu_since = None;
+        } else {
+            pad.buttons &= !(VIEW | MENU);
+        }
+    } else if has_view || has_menu {
+        let since = *g.view_menu_since.get_or_insert(now);
+        if now.duration_since(since).as_millis() < LEAD_MS {
+            pad.buttons &= !(VIEW | MENU);
+        }
+    } else {
+        g.view_menu_since = None;
+    }
+
+    // 2. Guard `L1 + R1 + Create/X/Y` without blocking radial menu switching (`hold L1 -> tap R1`).
+    let has_lb = (b & LEFT_SHOULDER) != 0;
+    let has_rb = (b & RIGHT_SHOULDER) != 0;
+    let has_action = (b & (VIEW | X | Y)) != 0;
+    if !has_lb && !has_rb {
+        g.lb_since = None;
+        g.lb_passed_for_wheel = false;
+        g.simultaneous_both_since = None;
+        g.chord_swallow = false;
+        return pad;
+    }
+    if g.chord_swallow {
+        pad.buttons &= !(LEFT_SHOULDER | RIGHT_SHOULDER | VIEW | X | Y);
+        return pad;
+    }
+    if has_lb && has_rb {
+        if has_action {
+            // Active `LB + RB + VIEW/X/Y` chord: swallow until released.
+            g.chord_swallow = true;
+            pad.buttons &= !(LEFT_SHOULDER | RIGHT_SHOULDER | VIEW | X | Y);
+            return pad;
+        }
+        if !g.lb_passed_for_wheel {
+            // Both pressed together within the 95 ms chord-lead window: hold them briefly so
+            // the user can press Create/X/Y without drawing a gun; if held >350 ms without
+            // Create/X/Y, let them pass through.
+            let since = *g.simultaneous_both_since.get_or_insert(now);
+            if now.duration_since(since).as_millis() < CHORD_HOLD_MS {
+                pad.buttons &= !(LEFT_SHOULDER | RIGHT_SHOULDER);
+            }
+        }
+        // If `lb_passed_for_wheel` is true (user already held L1 >95 ms for the weapon wheel
+        // and then tapped R1), BOTH L1 and R1 pass straight through for radial switching!
+        return pad;
+    }
+    // Only one shoulder held:
+    g.simultaneous_both_since = None;
+    if has_lb {
+        let since = *g.lb_since.get_or_insert(now);
+        if now.duration_since(since).as_millis() < LEAD_MS {
+            pad.buttons &= !LEFT_SHOULDER;
+        } else {
+            g.lb_passed_for_wheel = true;
+        }
+    } else {
+        g.lb_since = None;
+        g.lb_passed_for_wheel = false;
     }
     pad
 }

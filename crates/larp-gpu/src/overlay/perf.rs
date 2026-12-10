@@ -715,6 +715,24 @@ mod sampler {
                 } else {
                     rows.push(line("1% low", "-", Tone::Dim));
                 }
+                if crate::vr::active() {
+                    let (gaze, et) = crate::vr::eye_gaze_uv();
+                    let fov = crate::vr::foveated_dlss_pct();
+                    let vrs = crate::vr::vrs_mode();
+                    let mut tags = Vec::new();
+                    if fov < 100 {
+                        tags.push(format!("{} {fov}%", if et { "ET-FOV" } else { "FOV" }));
+                    }
+                    if vrs > 0 {
+                        tags.push(format!("{} {}", if et { "ET-VRS" } else { "VRS" }, vrs));
+                    }
+                    if et {
+                        tags.push(format!("ET [{:.2},{:.2}]", gaze[0], gaze[1]));
+                    }
+                    if !tags.is_empty() {
+                        rows.push(line("VR", tags.join("  "), Tone::Rgb(super::super::ok_rgb())));
+                    }
+                }
                 return Panel { columns: COLUMNS, rows };
             }
             // The frames' times, a bar each, the top of the graph the

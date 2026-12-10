@@ -2785,11 +2785,17 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
                     let fg_real = FG_REAL_COPIES.load(Ordering::Relaxed);
                     let fg_each = crate::dlssfg::generated_each();
                     let off = six_dof_offset();
+                    let (gaze, et) = eye_gaze_uv();
                     vr_log(&format!(
-                        "vr: submitted frame #{n} (src={src_w}x{src_h}, ren={rw}x{rh}, eye={eye_w}x{eye_h}, fov={:.0}, stereo={}, ofxr={}, fg={fg_each} [gen={fg_gen}/real={fg_real}], depth={}, aer={}, copied={copied}, skipped={skipped}, cache_hits={warp_cache_hits}, pos_ok={}, off=[{:.3},{:.3},{:.3}], ctrl={})",
+                        "vr: submitted frame #{n} (src={src_w}x{src_h}, ren={rw}x{rh}, eye={eye_w}x{eye_h}, fov={:.0}, head={}, stereo={}, ofxr={}, fg={fg_each} [gen={fg_gen}/real={fg_real}], cheeky={}%, vrs={}, et={}[{:.2},{:.2}], depth={}, aer={}, copied={copied}, skipped={skipped}, cache_hits={warp_cache_hits}, pos_ok={}, off=[{:.3},{:.3},{:.3}], ctrl={})",
                         vfov.to_degrees(),
+                        head_on,
                         stereo_mode(),
                         ofxr_mode(),
+                        foveated_dlss_pct(),
+                        vrs_mode(),
+                        u8::from(et),
+                        gaze[0], gaze[1],
                         has_depth_tex,
                         color_r.is_some(),
                         frame.position_valid,
