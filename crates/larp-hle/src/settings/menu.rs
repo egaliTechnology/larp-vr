@@ -49,10 +49,7 @@ const CONTROLS_PAGE: usize = 2;
 const VR_PAGE: usize = 3;
 const PAGE_COUNT: usize = 4;
 
-const VR_HFOV_CLAMP_STEPS: &[u32] = &[0, 115, 110, 105, 100, 95, 90, 85, 80, 75, 70];
 const VR_VFOV_CLAMP_STEPS: &[u32] = &[105, 100, 95, 90, 85, 80, 75, 70, 65, 0];
-const VR_ATW_STEPS: &[u32] = &[0, 15, 25, 30, 35, 40, 50, 60];
-const VR_IPD_STEPS: &[f32] = &[0.0, 45.0, 50.0, 55.0, 58.0, 60.0, 63.0, 65.0, 68.0, 70.0, 72.0, 75.0, 80.0];
 const VR_SCALE_STEPS: &[f32] = &[0.50, 0.75, 0.85, 1.00, 1.15, 1.25, 1.50, 2.00];
 const VR_SHARP_STEPS: &[f32] = &[0.0, 0.2, 0.4, 0.6, 0.8, 1.0];
 const VR_FADE_STEPS: &[f32] = &[0.0, 1.5, 3.0, 5.0, 8.0];
@@ -76,15 +73,11 @@ enum VrRow {
     RayTracing,
     TimeOfDay,
     PerfOverlay,
-    HfovClamp,
-    VfovClamp,
-    SixDof,
+    Fov,
     MotionControls,
     Recenter,
-    Ipd,
     WorldScale,
     HudScale,
-    AtwDelay,
     Sharpening,
     EdgeFade,
     ThrottleMirror,
@@ -104,15 +97,11 @@ const VR_ROWS: &[VrRow] = &[
     VrRow::RayTracing,
     VrRow::TimeOfDay,
     VrRow::PerfOverlay,
-    VrRow::HfovClamp,
-    VrRow::VfovClamp,
-    VrRow::SixDof,
+    VrRow::Fov,
     VrRow::MotionControls,
     VrRow::Recenter,
-    VrRow::Ipd,
     VrRow::WorldScale,
     VrRow::HudScale,
-    VrRow::AtwDelay,
     VrRow::Sharpening,
     VrRow::EdgeFade,
     VrRow::ThrottleMirror,
@@ -186,15 +175,11 @@ fn vr_choices(s: &State, r: VrRow) -> Vec<String> {
         ],
         VrRow::TimeOfDay => vec!["Auto".into(), "Morning (7:00)".into(), "Afternoon (14:00)".into(), "Evening (18:30)".into(), "Night (22:30)".into()],
         VrRow::PerfOverlay => vec!["Off".into(), "Small (Compact In-VR Pill)".into(), "Medium (Full Stats)".into()],
-        VrRow::HfovClamp => VR_HFOV_CLAMP_STEPS.iter().map(|&d| if d == 0 { "Auto (1:1 Aspect)".into() } else { format!("{d} deg") }).collect(),
-        VrRow::VfovClamp => VR_VFOV_CLAMP_STEPS.iter().map(|&d| match d { 0 => "Game Default".into(), 95 => "95 deg (Full VR)".into(), v => format!("{v} deg") }).collect(),
-        VrRow::SixDof => vec!["Off (3DoF)".into(), "On (In-Engine 6DoF)".into()],
+        VrRow::Fov => VR_VFOV_CLAMP_STEPS.iter().map(|&d| match d { 0 => "Game Default".into(), 95 => "95 deg (Full VR)".into(), v => format!("{v} deg") }).collect(),
         VrRow::MotionControls => vec!["Off".into(), "On (Gun Aim + Fist Punch)".into()],
         VrRow::Recenter => vec!["Recenter Now".into()],
-        VrRow::Ipd => VR_IPD_STEPS.iter().map(|&v| if v <= 0.0 { "0 mm (Flat)".into() } else { format!("{v:.0} mm") }).collect(),
         VrRow::WorldScale => VR_SCALE_STEPS.iter().map(|&v| format!("{v:.2}x")).collect(),
         VrRow::HudScale => VR_HUD_STEPS.iter().map(|&v| if v >= 0.99 { "100% (Full Edges)".into() } else { format!("{:.0}% (Centered)", v * 100.0) }).collect(),
-        VrRow::AtwDelay => VR_ATW_STEPS.iter().map(|&v| if v == 0 { "0 ms (Present)".into() } else { format!("{v} ms") }).collect(),
         VrRow::Sharpening => VR_SHARP_STEPS.iter().map(|&v| format!("{:.0}%", v * 100.0)).collect(),
         VrRow::EdgeFade => VR_FADE_STEPS.iter().map(|&v| format!("{v:.1} deg")).collect(),
         VrRow::ThrottleMirror => vec!["Full Rate".into(), "Throttled (VR Perf)".into()],
@@ -217,15 +202,11 @@ fn vr_current_idx(s: &State, r: VrRow) -> usize {
         VrRow::RayTracing => (vr::rt_mode() as usize).min(3),
         VrRow::TimeOfDay => (vr::time_of_day_mode() as usize).min(4),
         VrRow::PerfOverlay => larp_gpu::overlay::perf::size() as usize,
-        VrRow::HfovClamp => nearest_u32(VR_HFOV_CLAMP_STEPS, vr::hfov_clamp_deg()),
-        VrRow::VfovClamp => nearest_u32(VR_VFOV_CLAMP_STEPS, vr::vfov_clamp_deg()),
-        VrRow::SixDof => usize::from(vr::six_dof()),
+        VrRow::Fov => nearest_u32(VR_VFOV_CLAMP_STEPS, vr::vfov_clamp_deg()),
         VrRow::MotionControls => usize::from(vr::motion_controls()),
         VrRow::Recenter => 0,
-        VrRow::Ipd => nearest_idx(VR_IPD_STEPS, vr::ipd_mm()),
         VrRow::WorldScale => nearest_idx(VR_SCALE_STEPS, vr::world_scale()),
         VrRow::HudScale => nearest_idx(VR_HUD_STEPS, vr::hud_scale()),
-        VrRow::AtwDelay => nearest_u32(VR_ATW_STEPS, vr::atw_delay_ms()),
         VrRow::Sharpening => nearest_idx(VR_SHARP_STEPS, vr::sharpness()),
         VrRow::EdgeFade => nearest_idx(VR_FADE_STEPS, vr::edge_fade_deg()),
         VrRow::ThrottleMirror => usize::from(vr::throttle_desktop_mirror()),
@@ -276,15 +257,14 @@ fn vr_apply(s: &mut State, r: VrRow, idx: usize) {
                 _ => Size::Off,
             });
         }
-        VrRow::HfovClamp => vr::set_hfov_clamp_deg(VR_HFOV_CLAMP_STEPS[idx.min(VR_HFOV_CLAMP_STEPS.len() - 1)]),
-        VrRow::VfovClamp => vr::set_vfov_clamp_deg(VR_VFOV_CLAMP_STEPS[idx.min(VR_VFOV_CLAMP_STEPS.len() - 1)]),
-        VrRow::SixDof => vr::set_six_dof(idx != 0),
+        VrRow::Fov => {
+            vr::set_hfov_clamp_deg(0);
+            vr::set_vfov_clamp_deg(VR_VFOV_CLAMP_STEPS[idx.min(VR_VFOV_CLAMP_STEPS.len() - 1)]);
+        }
         VrRow::MotionControls => vr::set_motion_controls(idx != 0),
         VrRow::Recenter => vr::recenter(),
-        VrRow::Ipd => vr::set_ipd_mm(VR_IPD_STEPS[idx.min(VR_IPD_STEPS.len() - 1)]),
         VrRow::WorldScale => vr::set_world_scale(VR_SCALE_STEPS[idx.min(VR_SCALE_STEPS.len() - 1)]),
         VrRow::HudScale => vr::set_hud_scale(VR_HUD_STEPS[idx.min(VR_HUD_STEPS.len() - 1)]),
-        VrRow::AtwDelay => vr::set_atw_delay_ms(VR_ATW_STEPS[idx.min(VR_ATW_STEPS.len() - 1)]),
         VrRow::Sharpening => vr::set_sharpness(VR_SHARP_STEPS[idx.min(VR_SHARP_STEPS.len() - 1)]),
         VrRow::EdgeFade => vr::set_edge_fade_deg(VR_FADE_STEPS[idx.min(VR_FADE_STEPS.len() - 1)]),
         VrRow::ThrottleMirror => vr::set_throttle_desktop_mirror(idx != 0),
@@ -317,15 +297,11 @@ fn vr_row_meta(r: VrRow) -> (&'static str, &'static str) {
         VrRow::RayTracing => ("VR Ray Tracing", "Live RT toggle (Off uses an empty TLAS and skips BVH builds for max FPS with zero stale textures)."),
         VrRow::TimeOfDay => ("Time of Day", "Instantly jumps GTA VI's world clock to Morning, Afternoon, Evening (sunset), or Night."),
         VrRow::PerfOverlay => ("Performance Overlay (F9)", "Shows FPS, post-FG FPS, ET-FOV status, and frame times directly inside VR."),
-        VrRow::HfovClamp => ("Horizontal FOV", "Controls horizontal VR FOV directly (Auto matches Vertical FOV 1:1 with zero stretch)."),
-        VrRow::VfovClamp => ("Vertical FOV", "Controls GTA VI's native vertical camera FOV (95 deg fills headset; lower = sharper)."),
-        VrRow::SixDof => ("6DoF Head Position", "Moves the in-game 3D camera when you lean, crouch, or step in real life."),
+        VrRow::Fov => ("FOV", "Controls VR camera FOV (horizontal FOV auto-matches 1:1; 95 deg fills headset, lower = sharper)."),
         VrRow::MotionControls => ("Motion Controls (Guns/Fists)", "Point your right VR controller to aim while holding LT/RT, and swing to punch."),
         VrRow::Recenter => ("Recenter VR View", "Resets forward orientation (also Right Thumbrest+Y, A+B Touch+Y, or LB+RB+Y)."),
-        VrRow::Ipd => ("IPD Override", "0 = flat/auto, or override stereo eye separation in millimeters."),
         VrRow::WorldScale => ("World Scale", "Scales stereo IPD separation (1.00x = real-world scale)."),
         VrRow::HudScale => ("VR HUD Scale", "Pulls GTA VI's HUD and F9 overlay inward into the headset sweet spot."),
-        VrRow::AtwDelay => ("ATW Latency Match", "ATW pose lookback delay in ms to match game render pipeline latency."),
         VrRow::Sharpening => ("VR Sharpening", "Post-warp contrast-adaptive sharpening strength inside the headset."),
         VrRow::EdgeFade => ("VR Edge Vignette", "Softens outer FOV edges (in degrees) during rapid head movement."),
         VrRow::ThrottleMirror => ("Desktop Mirror", "Throttles the desktop mirror window to ~2 Hz for higher VR FPS."),

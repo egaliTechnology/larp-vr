@@ -570,14 +570,14 @@ fn load_saved_settings() {
             "stereo_mode" => if let Ok(n) = val.parse::<u32>() { set_stereo_mode(n); loaded += 1; },
             "ofxr_mode" => if let Ok(n) = val.parse::<u32>() { set_ofxr_mode(n); loaded += 1; },
             "swap_aer_eyes" => { set_aer_swap_eyes(b); loaded += 1; }
-            "hfov" => if let Ok(n) = val.parse::<u32>() { set_hfov_clamp_deg(n); loaded += 1; },
+            "hfov" => { /* always kept on Auto (0) matching vertical FOV 1:1 */ }
             "vfov" => if let Ok(n) = val.parse::<u32>() { set_vfov_clamp_deg(n); loaded += 1; },
             "display_mode" => if let Ok(n) = val.parse::<u32>() { set_display_mode(n); loaded += 1; },
-            "six_dof" => { set_six_dof(b); loaded += 1; }
+            "six_dof" => { /* always kept enabled (true) */ }
             "motion_controls" => { set_motion_controls(b); loaded += 1; }
             "head_gain" => if let Ok(f) = val.parse::<f32>() { set_head_gain(f); loaded += 1; },
-            "atw_delay_ms" => if let Ok(n) = val.parse::<u32>() { set_atw_delay_ms(n); loaded += 1; },
-            "ipd_mm" => if let Ok(f) = val.parse::<f32>() { set_ipd_mm(f); loaded += 1; },
+            "atw_delay_ms" => { /* always kept at default (35 ms) */ }
+            "ipd_mm" => { /* always uses live headset OpenXR IPD */ }
             "world_scale" => if let Ok(f) = val.parse::<f32>() { set_world_scale(f); loaded += 1; },
             "disparity_cap" => if let Ok(n) = val.parse::<u32>() { set_cap_px(n); loaded += 1; },
             "hole_mirror" => { set_hole_mirror(b); loaded += 1; }
@@ -2599,6 +2599,13 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
                 (tw, th)
             };
 
+            let dx = frame.views[1].pose.position.x - frame.views[0].pose.position.x;
+            let dy = frame.views[1].pose.position.y - frame.views[0].pose.position.y;
+            let dz = frame.views[1].pose.position.z - frame.views[0].pose.position.z;
+            let xr_ipd_mm = (dx * dx + dy * dy + dz * dz).sqrt() * 1000.0;
+            if xr_ipd_mm.is_finite() && (45.0..=85.0).contains(&xr_ipd_mm) {
+                IPD_MM_X10.store((xr_ipd_mm * 10.0).round() as u32, Ordering::Relaxed);
+            }
             let ipd_m = (IPD_MM_X10.load(Ordering::Relaxed) as f32 * 0.0001) * world_scale();
             if cs.eye_gaze_valid && tw > 0.05 && th > 0.05 {
                 let u = (0.5 + cs.eye_gaze_tan[0] / (2.0 * tw)).clamp(0.10, 0.90);
