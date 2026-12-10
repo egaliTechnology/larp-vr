@@ -16,23 +16,42 @@ if not exist "%LARP_EXE%" (
 )
 
 set "GAME_DIR=%~1"
+set "SAVED_LOCAL=%LARP_DIR%\game_path.txt"
+set "SAVED_GLOBAL=%LOCALAPPDATA%\larp\game_path.txt"
+
 if "%GAME_DIR%"=="" (
     if exist "%LARP_DIR%\Game\game_scarlett_master.exe" (
         set "GAME_DIR=%LARP_DIR%\Game"
     ) else if exist "%LARP_DIR%\game_scarlett_master.exe" (
         set "GAME_DIR=%LARP_DIR%"
-    ) else if exist "%LARP_DIR%\game_path.txt" (
-        set /p "GAME_DIR="<"%LARP_DIR%\game_path.txt"
     )
 )
-if "%GAME_DIR%"=="" (
-    echo Drag and drop your GTA VI "Game" dump folder onto Launch-VR.cmd, or enter its path below.
-    echo (Your path will be saved to game_path.txt for future 1-click launches.)
-    set /p "GAME_DIR=Path to folder containing game_scarlett_master.exe: "
+if "%GAME_DIR%"=="" if exist "%SAVED_LOCAL%" (
+    for /f "usebackq delims=" %%I in ("%SAVED_LOCAL%") do if not defined GAME_DIR set "GAME_DIR=%%I"
 )
-:: Strip surrounding quotes and trailing backslash if pasted
+if "%GAME_DIR%"=="" if exist "%SAVED_GLOBAL%" (
+    for /f "usebackq delims=" %%I in ("%SAVED_GLOBAL%") do if not defined GAME_DIR set "GAME_DIR=%%I"
+)
+if "%GAME_DIR%"=="" (
+    echo Drag and drop your GTA VI "Game" dump folder ^(or game_scarlett_master.exe^) onto Launch-VR.cmd,
+    echo or paste its path below. Your path will be saved automatically for future 1-click launches.
+    set /p "GAME_DIR=Path to Game folder or game_scarlett_master.exe: "
+)
+:: Strip surrounding quotes, trailing spaces, and trailing backslash
 set "GAME_DIR=%GAME_DIR:"=%"
-if "%GAME_DIR:~-1%"=="\" set "GAME_DIR=%GAME_DIR:~0,-1%"
+for /f "tokens=* delims= " %%A in ("%GAME_DIR%") do set "GAME_DIR=%%A"
+:trim_tail
+if not "%GAME_DIR%"=="" if "%GAME_DIR:~-1%"==" " (
+    set "GAME_DIR=%GAME_DIR:~0,-1%"
+    goto :trim_tail
+)
+if not "%GAME_DIR%"=="" if "%GAME_DIR:~-1%"=="\" set "GAME_DIR=%GAME_DIR:~0,-1%"
+
+:: If user pasted the full path to game_scarlett_master.exe, use its parent folder
+for %%F in ("%GAME_DIR%") do (
+    if /i "%%~nxF"=="game_scarlett_master.exe" set "GAME_DIR=%%~dpF"
+)
+if not "%GAME_DIR%"=="" if "%GAME_DIR:~-1%"=="\" set "GAME_DIR=%GAME_DIR:~0,-1%"
 
 :: If user dropped the outer GTA folder containing a "Game" subfolder, descend automatically
 if not exist "%GAME_DIR%\game_scarlett_master.exe" (
@@ -44,13 +63,16 @@ if not exist "%GAME_DIR%\game_scarlett_master.exe" (
 if not exist "%GAME_DIR%\game_scarlett_master.exe" (
     echo ERROR: Could not find game_scarlett_master.exe in "%GAME_DIR%".
     echo Usage: Launch-VR.cmd "D:\Path\To\Game"
-    if exist "%LARP_DIR%\game_path.txt" del "%LARP_DIR%\game_path.txt"
+    if exist "%SAVED_LOCAL%" del "%SAVED_LOCAL%" >nul 2>&1
+    if exist "%SAVED_GLOBAL%" del "%SAVED_GLOBAL%" >nul 2>&1
     pause
     exit /b 1
 )
 
-:: Remember the dump folder for future 1-click launches
->"%LARP_DIR%\game_path.txt" echo %GAME_DIR%
+:: Remember the dump folder locally AND in %LOCALAPPDATA%\larp\game_path.txt (persists across updates!)
+(echo(%GAME_DIR%)>"%SAVED_LOCAL%" 2>nul
+if not exist "%LOCALAPPDATA%\larp" mkdir "%LOCALAPPDATA%\larp" >nul 2>&1
+(echo(%GAME_DIR%)>"%SAVED_GLOBAL%" 2>nul
 
 :: Bundled replacement shaders & upscaler runtimes (no separate LarpCity/VODKA install needed)
 if not defined LARP_SHADER_REPLACE (
