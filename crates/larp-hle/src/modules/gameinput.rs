@@ -963,6 +963,14 @@ impl Hub {
         if let Some(ps) = hid_ps_pad {
             host_pad = with_keys(host_pad, &ps);
         }
+        if let Some(vp) = host::vr_controller_pad() {
+            if vp.pressed() {
+                note_input(LastInput::Pad);
+                menumouse::on_pad_activity();
+                HOST_PAD_USED.store(true, Ordering::Relaxed);
+            }
+            host_pad = with_keys(host_pad, &vp);
+        }
         let (pad, keys) = held_at_menu(menu_input(host_pad, perf_key(keys)));
         let events = self.state().poll(&self.devices, pad, keys);
         stats::polled();
@@ -1767,7 +1775,7 @@ mod host {
     }
 
     /// Converts OpenXR VR controller sticks, triggers, grips, and buttons into a `PadState`.
-    fn vr_controller_pad() -> Option<PadState> {
+    pub(super) fn vr_controller_pad() -> Option<PadState> {
         if !larp_gpu::vr::active() {
             return None;
         }
@@ -1850,7 +1858,6 @@ mod host {
 
     impl Source for Host {
         fn pad(&mut self, slot: usize) -> Option<PadState> {
-            let vr_pad = if slot == 0 { vr_controller_pad() } else { None };
             // The slots are asked about once here, so that the first poll
             // sees the pads there are, then by a thread of their own.
             static EMPTY: std::sync::Once = std::sync::Once::new();
@@ -1865,7 +1872,7 @@ mod host {
                 });
             });
             if !CONNECTED[slot].load(Ordering::Relaxed) {
-                return vr_pad;
+                return None;
             }
             let mut state = XINPUT_STATE::default();
             let asked = Instant::now();
@@ -1875,15 +1882,12 @@ mod host {
             if failed {
                 CONNECTED[slot].store(false, Ordering::Relaxed);
                 self.packets.gone(slot);
-                return vr_pad;
+                return None;
             }
             let down = u32::from(state.Gamepad.wButtons)
                 | (u32::from(state.Gamepad.bLeftTrigger >= TRIGGER_DOWN) << 16)
                 | (u32::from(state.Gamepad.bRightTrigger >= TRIGGER_DOWN) << 17);
-            let pad = match vr_pad {
-                Some(vp) => with_keys(convert(&state.Gamepad), &vp),
-                None => convert(&state.Gamepad),
-            };
+            let pad = convert(&state.Gamepad);
             self.packets.read(slot, state.dwPacketNumber, down, &pad);
             Some(pad)
         }
