@@ -458,15 +458,16 @@ fn menu_input(pad: PadState, mut keys: Vec<KeyState>) -> (PadState, Vec<KeyState
         const CHORD_VR_MENU: u32 = LEFT_SHOULDER | RIGHT_SHOULDER | VIEW;
         const CHORD_VR_FIRST_PERSON: u32 = LEFT_SHOULDER | RIGHT_SHOULDER | X;
         let vr = larp_gpu::vr::controller_state();
+        let vr_mod = vr.active && vr.right_thumbrest;
         let vr_both = vr.active && vr.left_grip && vr.right_grip;
-        if (vr_both && vr.x) || (pad.buttons & CHORD_VR_MENU) == CHORD_VR_MENU {
+        if (vr_mod && vr.x) || (vr_both && vr.x) || (pad.buttons & CHORD_VR_MENU) == CHORD_VR_MENU {
             held |= menu::TOGGLE;
         }
-        let down = (pad.buttons & CHORD_VR_RECENTER) == CHORD_VR_RECENTER || (vr_both && vr.y);
+        let down = (pad.buttons & CHORD_VR_RECENTER) == CHORD_VR_RECENTER || (vr_mod && vr.y) || (vr_both && vr.y);
         let was = RECENTER_HELD.swap(down, Ordering::Relaxed);
         if down && !was {
             larp_gpu::vr::recenter();
-            tracing::info!("vr: recentering headset view (Both Grips + Y / LB + RB + Y)");
+            tracing::info!("vr: recentering headset view (Right Thumbrest + Y / LB + RB + Y)");
         }
         if (pad.buttons & CHORD_VR_FIRST_PERSON) == CHORD_VR_FIRST_PERSON {
             held |= menu::FIRST_PERSON;
@@ -491,55 +492,18 @@ fn menu_input(pad: PadState, mut keys: Vec<KeyState>) -> (PadState, Vec<KeyState
     }
 }
 
-/// Prevents DualSense / Xbox controller VR chords (`L1+R1+Create/View`, `L1+R1+Y/X`) from leaking
-/// a stray `LB` (pull out weapon) tap into GTA VI.
+/// Suppresses `VIEW/X/Y` only when held alongside `LB+RB` for gamepad VR chords,
+/// while ALWAYS allowing `LB + RB` itself through so holding LB and pressing RB
+/// switches GTA VI's radial menus (Weapons <-> Hats/Glasses/Clothes) natively!
 fn filter_vr_chord_pad(mut pad: PadState) -> PadState {
     if !larp_gpu::vr::active() {
         return pad;
     }
-    struct PadChordGuard {
-        lb_since: Option<Instant>,
-        rb_since: Option<Instant>,
-        lockout_until: Option<Instant>,
-    }
-    static GUARD: Mutex<PadChordGuard> = Mutex::new(PadChordGuard {
-        lb_since: None,
-        rb_since: None,
-        lockout_until: None,
-    });
-    let now = Instant::now();
-    let mut g = GUARD.lock().unwrap_or_else(|e| e.into_inner());
     let b = pad.buttons;
-    let both = (b & (LEFT_SHOULDER | RIGHT_SHOULDER)) == (LEFT_SHOULDER | RIGHT_SHOULDER);
-    if both {
-        g.lockout_until = Some(now + Duration::from_millis(320));
-        g.lb_since = None;
-        g.rb_since = None;
-        pad.buttons &= !(LEFT_SHOULDER | RIGHT_SHOULDER | VIEW | X | Y);
-        return pad;
-    }
-    if g.lockout_until.is_some_and(|until| now < until) {
-        g.lb_since = None;
-        g.rb_since = None;
-        pad.buttons &= !(LEFT_SHOULDER | RIGHT_SHOULDER);
-        return pad;
-    }
-    const LEAD: Duration = Duration::from_millis(90);
-    if b & LEFT_SHOULDER != 0 {
-        let t0 = *g.lb_since.get_or_insert(now);
-        if now.saturating_duration_since(t0) < LEAD {
-            pad.buttons &= !LEFT_SHOULDER;
-        }
-    } else {
-        g.lb_since = None;
-    }
-    if b & RIGHT_SHOULDER != 0 {
-        let t0 = *g.rb_since.get_or_insert(now);
-        if now.saturating_duration_since(t0) < LEAD {
-            pad.buttons &= !RIGHT_SHOULDER;
-        }
-    } else {
-        g.rb_since = None;
+    if (b & (LEFT_SHOULDER | RIGHT_SHOULDER)) == (LEFT_SHOULDER | RIGHT_SHOULDER)
+        && (b & (VIEW | X | Y)) != 0
+    {
+        pad.buttons &= !(VIEW | X | Y);
     }
     pad
 }
@@ -1725,65 +1689,24 @@ mod host {
         if vr.b || larp_gpu::vr::punch_active() {
             buttons |= B;
         }
-        if vr.x {
+        // Right Thumbrest touch (or Index/WMR right touchpad touch) acts as the VR D-Pad & Menu modifier:
+        //   - Right Thumbrest + Left Stick -> D-Pad Up/Down/Left/Right (Phone, Radio, Character Switch)
+        //   - Right Thumbrest + X          -> F10 VR Settings Menu (never touches Left Grip!)
+        //   - Right Thumbrest + Y          -> Recenter VR View
+        // Left Grip (LB) and Right Grip (RB) pass cleanly to GTA VI so Hold Left Grip + Tap Right Grip
+        // switches GTA VI's radial menus (Weapons <-> Hats/Glasses/Clothes) natively!
+        let thumbrest_mod = vr.right_thumbrest;
+        let both_grips = vr.left_grip && vr.right_grip;
+        if vr.x && !thumbrest_mod && !both_grips {
             buttons |= X;
         }
-        if vr.y {
+        if vr.y && !thumbrest_mod && !both_grips {
             buttons |= Y;
         }
-        use std::sync::Mutex;
-        use std::time::{Duration, Instant};
-        struct GripGuard {
-            left_since: Option<Instant>,
-            right_since: Option<Instant>,
-            chord_released_at: Option<Instant>,
-        }
-        static GRIP_GUARD: Mutex<GripGuard> = Mutex::new(GripGuard {
-            left_since: None,
-            right_since: None,
-            chord_released_at: None,
-        });
-        let now = Instant::now();
-        let both_grips = vr.left_grip && vr.right_grip;
-        let (allow_lb, allow_rb) = {
-            let mut gg = GRIP_GUARD.lock().unwrap_or_else(|e| e.into_inner());
-            if both_grips {
-                gg.chord_released_at = Some(now);
-                gg.left_since = None;
-                gg.right_since = None;
-                (false, false)
-            } else {
-                let post_chord_lock = gg
-                    .chord_released_at
-                    .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(300));
-                if post_chord_lock {
-                    gg.left_since = None;
-                    gg.right_since = None;
-                    (false, false)
-                } else {
-                    const CHORD_LEAD: Duration = Duration::from_millis(110);
-                    let lb = if vr.left_grip {
-                        let t0 = *gg.left_since.get_or_insert(now);
-                        now.saturating_duration_since(t0) >= CHORD_LEAD
-                    } else {
-                        gg.left_since = None;
-                        false
-                    };
-                    let rb = if vr.right_grip {
-                        let t0 = *gg.right_since.get_or_insert(now);
-                        now.saturating_duration_since(t0) >= CHORD_LEAD
-                    } else {
-                        gg.right_since = None;
-                        false
-                    };
-                    (lb, rb)
-                }
-            }
-        };
-        if allow_lb {
+        if vr.left_grip {
             buttons |= LEFT_SHOULDER;
         }
-        if allow_rb {
+        if vr.right_grip {
             buttons |= RIGHT_SHOULDER;
         }
         if vr.left_stick_click {
@@ -1806,28 +1729,20 @@ mod host {
         };
         let trig_dz = |v: f32| if v <= 0.05 { 0.0 } else { ((v - 0.05) / 0.95).min(1.0) };
         let (mut left_x, mut left_y) = stick_dz(vr.left_x, vr.left_y);
-        let (mut right_x, mut right_y) = stick_dz(vr.right_x, vr.right_y);
-        if both_grips {
-            buttons &= !(LEFT_SHOULDER | RIGHT_SHOULDER | X | Y | VIEW);
-            let (dx, dy) = if (left_x * left_x + left_y * left_y) >= (right_x * right_x + right_y * right_y) {
-                (left_x, left_y)
-            } else {
-                (right_x, right_y)
-            };
-            if dy > 0.45 {
+        let (right_x, right_y) = stick_dz(vr.right_x, vr.right_y);
+        if thumbrest_mod {
+            if left_y > 0.45 {
                 buttons |= UP;
-            } else if dy < -0.45 {
+            } else if left_y < -0.45 {
                 buttons |= DOWN;
             }
-            if dx < -0.45 {
+            if left_x < -0.45 {
                 buttons |= LEFT;
-            } else if dx > 0.45 {
+            } else if left_x > 0.45 {
                 buttons |= RIGHT;
             }
             left_x = 0.0;
             left_y = 0.0;
-            right_x = 0.0;
-            right_y = 0.0;
         }
         Some(PadState {
             buttons,

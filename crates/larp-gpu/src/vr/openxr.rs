@@ -736,6 +736,7 @@ pub struct VrControllerState {
     pub y: bool,
     pub left_stick_click: bool,
     pub right_stick_click: bool,
+    pub right_thumbrest: bool,
     pub menu: bool,
     pub left_pos: XrVector3f,
     pub left_pos_valid: bool,
@@ -754,6 +755,7 @@ struct ControllerActions {
     right_stick: XrAction,
     left_stick_click: XrAction,
     right_stick_click: XrAction,
+    right_thumbrest: XrAction,
     left_trigger: XrAction,
     right_trigger: XrAction,
     left_grip: XrAction,
@@ -1554,6 +1556,7 @@ impl OpenXrSession {
         let y_btn = get_b(a.btn_y);
         let left_stick_click = get_b(a.left_stick_click);
         let right_stick_click = get_b(a.right_stick_click);
+        let right_thumbrest = get_b(a.right_thumbrest);
         let menu = get_b(a.btn_menu);
         let (left_pose, left_pos_valid, _) = locate(a.left_space);
         let (right_pose, right_pos_valid, right_aim_valid) = locate(a.right_space);
@@ -1604,6 +1607,7 @@ impl OpenXrSession {
             y: y_btn,
             left_stick_click,
             right_stick_click,
+            right_thumbrest,
             menu,
             left_pos: left_pose.position,
             left_pos_valid,
@@ -1702,6 +1706,7 @@ fn init_controller_actions(
             right_stick: make_action(b"right_stick", b"Right Stick", XR_ACTION_TYPE_VECTOR2F_INPUT)?,
             left_stick_click: make_action(b"left_stick_click", b"Left Stick Click", XR_ACTION_TYPE_BOOLEAN_INPUT)?,
             right_stick_click: make_action(b"right_stick_click", b"Right Stick Click", XR_ACTION_TYPE_BOOLEAN_INPUT)?,
+            right_thumbrest: make_action(b"right_thumbrest", b"Right Thumbrest Touch (D-Pad Mod)", XR_ACTION_TYPE_BOOLEAN_INPUT)?,
             left_trigger: make_action(b"left_trigger", b"Left Trigger", XR_ACTION_TYPE_FLOAT_INPUT)?,
             right_trigger: make_action(b"right_trigger", b"Right Trigger", XR_ACTION_TYPE_FLOAT_INPUT)?,
             left_grip: make_action(b"left_grip", b"Left Grip (LB)", XR_ACTION_TYPE_FLOAT_INPUT)?,
@@ -1753,6 +1758,7 @@ fn init_controller_actions(
             (a.btn_x, "/user/hand/left/input/x/click"),
             (a.btn_y, "/user/hand/left/input/y/click"),
             (a.btn_menu, "/user/hand/left/input/menu/click"),
+            (a.right_thumbrest, "/user/hand/right/input/thumbrest/touch"),
             (a.left_pose, "/user/hand/left/input/grip/pose"),
             (a.right_pose, "/user/hand/right/input/aim/pose"),
         ]);
@@ -1771,6 +1777,7 @@ fn init_controller_actions(
             (a.btn_b, "/user/hand/right/input/b/click"),
             (a.btn_x, "/user/hand/left/input/a/click"),
             (a.btn_y, "/user/hand/left/input/b/click"),
+            (a.right_thumbrest, "/user/hand/right/input/trackpad/touch"),
             (a.left_pose, "/user/hand/left/input/grip/pose"),
             (a.right_pose, "/user/hand/right/input/aim/pose"),
         ]);
@@ -1787,6 +1794,7 @@ fn init_controller_actions(
             (a.right_grip, "/user/hand/right/input/squeeze/click"),
             (a.btn_menu, "/user/hand/left/input/menu/click"),
             (a.btn_b, "/user/hand/right/input/menu/click"),
+            (a.right_thumbrest, "/user/hand/right/input/trackpad/touch"),
             (a.left_pose, "/user/hand/left/input/grip/pose"),
             (a.right_pose, "/user/hand/right/input/aim/pose"),
         ]);
@@ -1803,6 +1811,7 @@ fn init_controller_actions(
             (a.right_grip, "/user/hand/right/input/squeeze/click"),
             (a.btn_menu, "/user/hand/left/input/menu/click"),
             (a.btn_b, "/user/hand/right/input/menu/click"),
+            (a.right_thumbrest, "/user/hand/right/input/trackpad/touch"),
             (a.left_pose, "/user/hand/left/input/grip/pose"),
             (a.right_pose, "/user/hand/right/input/aim/pose"),
         ]);

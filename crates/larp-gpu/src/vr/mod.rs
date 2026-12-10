@@ -342,6 +342,7 @@ static VR_CONTROLLER: Mutex<VrControllerState> = Mutex::new(VrControllerState {
     y: false,
     left_stick_click: false,
     right_stick_click: false,
+    right_thumbrest: false,
     menu: false,
     left_pos: XrVector3f { x: 0.0, y: 0.0, z: 0.0 },
     left_pos_valid: false,

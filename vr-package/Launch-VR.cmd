@@ -100,8 +100,9 @@ echo  Game Dir  : %GAME_DIR%
 echo  Console   : %LARP_CONSOLE%
 echo  IPD       : %LARP_VR_IPD% mm (0 = flat 2D)
 echo  Zoom      : %LARP_VR_FOV_SCALE%x  ^|  Turn: %LARP_VR_HEAD_GAIN%x  ^|  ATW: %LARP_VR_ATW_MS% ms
-echo  Recenter  : F8 or LB+RB+Y (VR: Both Grips + Y)
-echo  VR Menu   : F10 or View+Menu (VR: Both Grips + X)
+echo  D-Pad     : Right Thumbrest + Left Stick
+echo  Recenter  : F8 or LB+RB+Y (VR: Right Thumbrest + Y)
+echo  VR Menu   : F10 or View+Menu (VR: Right Thumbrest + X)
 echo  FirstPers : F7
 echo ============================================================
 echo.
