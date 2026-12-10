@@ -990,6 +990,10 @@ struct Presenting {
     /// The time between the title's last two presents.
     step: Duration,
     failures: u32,
+    /// When the first generated picture of the current frame is ready on the GPU,
+    /// shift the waiting queue by the GPU generation time so `Generated` and `Kept`
+    /// stay evenly spaced instead of bunching into short/long double-pulses.
+    anchor: Option<(u64, Instant)>,
 }
 
 // SAFETY: host objects that are free-threaded (a swap chain, a fence, lists
@@ -1025,6 +1029,7 @@ impl Presenting {
             anew: [true, true],
             step: Duration::from_micros(33_333),
             failures: 0,
+            anchor: None,
         })
     }
 
@@ -1199,6 +1204,7 @@ impl Presenting {
     /// The title's next frame is here: of what still waits, the generated
     /// pictures are let go and the title's own picture is shown now.
     fn catch_up(&mut self, host: &Host) {
+        self.anchor = None;
         let waiting = std::mem::take(&mut self.waiting);
         for (_, shown, eye_opt) in waiting {
             match shown {
@@ -1857,6 +1863,9 @@ pub(crate) fn present(
     // even steps of its frame time (tagged with `eye_opt` so Dual Per-Eye
     // VR never mixes Left & Right eye textures or poses across the pacer!).
     p.show(host, Shown::Generated(0), eye_opt);
+    // Anchor pacing to when the GPU finishes generating `Generated(0)` so
+    // `Kept` follows by a full half-interval instead of bunching up!
+    p.anchor = pace_from_made().then_some((p.sent, now));
     let step = p.interval / (each + 1);
     for k in 1..each {
         p.waiting.push_back((now + step * k, Shown::Generated(k as usize), eye_opt));
@@ -2437,18 +2446,65 @@ pub(crate) fn before_resize() {
     let Some(p) = presenting.as_mut() else { return };
     DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
     p.waiting.clear();
+    p.anchor = None;
     p.anew = [true, true];
     p.earlier = None;
     p.vr_eye_earlier = [None, None];
     p.wait();
 }
 
+/// Whether the steps between shown pictures start when the card has made
+/// the first generated one (`LARP_FG_PACE_MADE`, on unless `0`).
+fn pace_from_made() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_FG_PACE_MADE").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Maximum fence-wait / schedule-shift budget for `pacer()`'s anchor so `Kept`
+/// always stays strictly ahead of the next title present across 2x, 3x, and 4x.
+fn anchor_wait_cap(interval: Duration, each: u32) -> Duration {
+    let slot = interval / (each.max(1) + 1);
+    let margin = Duration::from_millis(1).min(slot / 4);
+    slot.saturating_sub(margin)
+}
+
 /// The thread that shows the pictures that wait, each at its time.
 fn pacer() {
     crate::host::frame_thread();
+    // Elevate NGX FG pacer to THREAD_PRIORITY_HIGHEST (+2) so half-frame fence
+    // checks and `Shown::Kept` flips are never jittered by background threads.
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+        };
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    }
     let Some(host) = crate::host::host() else { return };
     let mut presenting = held(&PRESENTING);
     loop {
+        if let Some(p) = presenting.as_mut()
+            && let Some((value, since)) = p.anchor
+        {
+            // SAFETY: our fence.
+            let made = unsafe { p.fence.GetCompletedValue() } >= value;
+            let took = since.elapsed();
+            let each = (p.waiting.len() as u32).max(generated_each()).max(1);
+            let most = anchor_wait_cap(p.interval, each);
+            if made || took >= most {
+                p.anchor = None;
+                let shift = took.min(most);
+                for (at, _, _) in p.waiting.iter_mut() {
+                    *at += shift;
+                }
+            } else {
+                presenting = WAITING
+                    .wait_timeout(presenting, Duration::from_micros(500))
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+                continue;
+            }
+        }
         let due = presenting.as_ref().and_then(|p| p.waiting.front().map(|(at, _, _)| *at));
         presenting = match due {
             None => WAITING.wait(presenting).unwrap_or_else(|e| e.into_inner()),
