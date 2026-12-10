@@ -37,6 +37,17 @@ use crate::pipeline::host::HostPipeline;
 /// blake3's first 16 hex digits), as `victory-gpu` names the same draw.
 pub(crate) const INTERFACE_COMPOSITE: [&str; 2] = ["0602c2384acbb3b2", "a78d088fa55aa495"];
 
+/// Set when `dlssfg::present` observes a separate interface plane (`!over.is_empty()`),
+/// in which case hudless capture is discarded anyway — lets `draw.rs` skip `before_shown_target`
+/// across all ~10,000+ draw calls/frame with a single relaxed atomic load!
+static SEPARATE_OVER_PLANE: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn note_separate_over_plane(separate: bool) {
+    if SEPARATE_OVER_PLANE.load(Ordering::Relaxed) != separate {
+        SEPARATE_OVER_PLANE.store(separate, Ordering::Relaxed);
+    }
+}
+
 /// Whether draws are looked at for the colour without the interface:
 /// frame generation is on (`crate::dlssfg`), and the capture has not been
 /// switched off with `LARP_FG_HUDLESS=0` (the escape hatch if the composite
@@ -44,6 +55,9 @@ pub(crate) const INTERFACE_COMPOSITE: [&str; 2] = ["0602c2384acbb3b2", "a78d088f
 /// exactly as it did before this capture existed).
 #[inline]
 pub(crate) fn wanted() -> bool {
+    if SEPARATE_OVER_PLANE.load(Ordering::Relaxed) {
+        return false;
+    }
     static OFF: AtomicBool = AtomicBool::new(false);
     static CHECKED: AtomicBool = AtomicBool::new(false);
     if !CHECKED.load(Ordering::Relaxed) {

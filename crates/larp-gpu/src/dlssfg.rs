@@ -906,8 +906,10 @@ pub(crate) const CARD_INPUTS: &str = "layer: frame generation's copies of depth 
 /// `title_list`: the frame's depth and motion vectors are copied where the
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
+    let fg_active = generated_each() != 0 || (crate::slfg::live() && asked() != 0);
+    let vr_active = crate::vr::active();
     // Streamline's frame generation (`crate::slfg`) and PCVR (`crate::vr`) tag the same copies.
-    if generated_each() == 0 && !(crate::slfg::live() && asked() != 0) && !crate::vr::active() {
+    if !fg_active && !vr_active {
         return;
     }
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
@@ -916,26 +918,49 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     };
     let Some(copies) = input_copies(depth, vectors) else { return };
     const COPY_SOURCE: u32 = 0x800;
-    crate::list::uses(list, d.depth, COPY_SOURCE);
-    crate::list::uses(list, d.vectors, COPY_SOURCE);
-    crate::cardzones::own(list, CARD_INPUTS);
+    // Skip redundant 32 MB GPU copies + barriers on GTA VI's main graphics queue:
+    // - When FG is OFF in VR, skip BOTH `copies.depth` and `copies.vectors` (64 MB/frame saved!).
+    // - When VR Optical Flow (OFA) is active in Synced/AER, NGX zeros MvecScaleX/Y so skip `copies.vectors` (32 MB/frame saved!).
+    let vr_ofa = vr_active && crate::vr::ofxr_use_optical_flow();
+    let copy_fg_depth = fg_active;
+    let copy_fg_vectors = fg_active && !vr_ofa;
+    let vr_needs_depth = vr_active && crate::vr::needs_depth_copy();
+    if copy_fg_depth || vr_needs_depth {
+        crate::list::uses(list, d.depth, COPY_SOURCE);
+    }
+    if copy_fg_vectors {
+        crate::list::uses(list, d.vectors, COPY_SOURCE);
+    }
+    if copy_fg_depth || copy_fg_vectors || vr_needs_depth {
+        crate::cardzones::own(list, CARD_INPUTS);
+    }
     // SAFETY: an open host list; the title's two textures in the layouts
     // it hands them to its upscaler in, which shaders read and so a copy
     // may (`crate::barriers`); our two, which every list leaves in their
     // state of rest.
     unsafe {
-        list.list.ResourceBarrier(&[
-            transition(&copies.depth, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
-            transition(&copies.vectors, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
-        ]);
-        list.list.CopyResource(&copies.depth, depth);
-        list.list.CopyResource(&copies.vectors, vectors);
-        list.list.ResourceBarrier(&[
-            transition(&copies.depth, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
-            transition(&copies.vectors, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
-        ]);
+        if copy_fg_depth && copy_fg_vectors {
+            list.list.ResourceBarrier(&[
+                transition(&copies.depth, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
+                transition(&copies.vectors, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
+            ]);
+            list.list.CopyResource(&copies.depth, depth);
+            list.list.CopyResource(&copies.vectors, vectors);
+            list.list.ResourceBarrier(&[
+                transition(&copies.depth, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
+                transition(&copies.vectors, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
+            ]);
+        } else if copy_fg_depth {
+            list.list.ResourceBarrier(&[transition(&copies.depth, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            list.list.CopyResource(&copies.depth, depth);
+            list.list.ResourceBarrier(&[transition(&copies.depth, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST)]);
+        } else if copy_fg_vectors {
+            list.list.ResourceBarrier(&[transition(&copies.vectors, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            list.list.CopyResource(&copies.vectors, vectors);
+            list.list.ResourceBarrier(&[transition(&copies.vectors, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST)]);
+        }
     }
-    let vr_depth = if crate::vr::active() {
+    let vr_depth = if vr_needs_depth {
         crate::host::host().and_then(|host| crate::vr::record_depth_copy(&host.device, &list.list, depth))
     } else {
         None
@@ -1026,7 +1051,7 @@ pub(crate) fn submitted(lists: &[This]) {
                     p.is_finite().then_some(p)
                 });
                 crate::vr::update_depth(crate::vr::DepthSnapshot {
-                    depth: inputs.vr_depth.clone().unwrap_or_else(|| inputs.copies.depth.clone()),
+                    depth: inputs.vr_depth.clone(),
                     render: inputs.render,
                     near,
                     far,
@@ -1034,6 +1059,7 @@ pub(crate) fn submitted(lists: &[This]) {
                     depth_inverted: inputs.depth_inverted,
                     game_pitch_rad,
                     cam_mtx: inputs.camera.map(|c| c.matrix),
+                    seq: 0,
                 });
             }
             let mut submitted = held(&SUBMITTED);
@@ -1479,15 +1505,42 @@ impl Presenting {
             Shown::Kept => &pictures.kept,
             Shown::Generated(i) => &pictures.generated[i],
         };
+        let (size, format) = self.window;
+        let own = [pictures.made_for.0, pictures.made_for.1];
+        // Fast VR-only path: when Desktop Mirror throttling is enabled in VR (and F10 overlay is
+        // closed), skip the full-res desktop swapchain blit + `Present()` on ~97% of frames and
+        // hand `source` + `over` directly to VR (still refreshing the desktop window at ~2 Hz).
+        if crate::vr::active() && !crate::overlay::shown() && crate::vr::should_skip_desktop_present() {
+            let (fg_age_ms, fg_frac) = match shown {
+                Shown::Kept => (0, 1.0f32),
+                Shown::Generated(i) => {
+                    let n = pictures.generated.len();
+                    let step_ms = self.interval.as_secs_f32() * 1000.0;
+                    let frac_back = (n.saturating_sub(i) as f32) / (n as f32 + 1.0);
+                    let frac_fwd = ((i + 1) as f32) / (n as f32 + 1.0);
+                    ((frac_back * step_ms).round().clamp(0.0, 50.0) as u64, frac_fwd.clamp(0.0, 1.0))
+                }
+            };
+            let exact_q = self.pose_q[eye].map(|(qp, qc)| {
+                if fg_frac < 0.999 {
+                    crate::vr::nlerp_pose(qp, qc, fg_frac)
+                } else {
+                    qc
+                }
+            });
+            let ui = pictures.over.first().map(|(p, _)| (p, OVER_REST));
+            crate::vr::submit_frame_eye(host, source, PICTURE_REST, ui, DXGI_FORMAT(pictures.made_for.2), fg_age_ms, fg_frac, eye_opt, exact_q);
+            PRESENTED.fetch_add(1, Relaxed);
+            return;
+        }
         // SAFETY: our swap chain.
         let back = unsafe {
             let index = self.swap_chain.GetCurrentBackBufferIndex();
             self.swap_chain.GetBuffer::<ID3D12Resource>(index)
         };
         let Ok(back) = back else { return };
-        let (size, format) = self.window;
         // Copied where it has the window's size, drawn stretched where not.
-        let whole = [pictures.made_for.0, pictures.made_for.1] == size
+        let whole = own == size
             && !crate::planes::exposure_active()
             && crate::planes::aspect_viewport(size).is_none();
         // The layer's panel over the picture, if one shows: its buffer.
@@ -1550,10 +1603,11 @@ impl Presenting {
                         qc
                     }
                 });
-                let own = [pictures.made_for.0, pictures.made_for.1];
-                if !crate::overlay::shown() && own != size {
-                    // Pass the unstretched native-aspect 3D frame (e.g. 2880x2160 or 3360x2520)
-                    // directly to VR instead of the 16:9-stretched swapchain back buffer.
+                if !crate::overlay::shown() {
+                    // Always pass the clean 3D frame (`source`) + separate `ui` plane to VR
+                    // whenever the F10 overlay is closed (even if `own == size`), so the 2 Hz
+                    // desktop mirror tick never bakes UI or cinematic black bars into `&back`
+                    // for one eye!
                     let ui = pictures.over.first().map(|(p, _)| (p, OVER_REST));
                     crate::vr::submit_frame_eye(host, source, PICTURE_REST, ui, DXGI_FORMAT(pictures.made_for.2), fg_age_ms, fg_frac, eye_opt, exact_q);
                 } else {
@@ -2264,8 +2318,17 @@ pub(crate) fn present(
     let swap_chain = p.swap_chain.as_raw();
     let frame_ms = p.step.as_secs_f32() * 1000.0;
     // The colour without the interface is only wanted where the interface is no
-    // plane of the present ([`crate::hudless`]).
+    // plane of the present ([`crate::hudless`]). Tell `hudless` so `draw.rs` skips
+    // per-draw-call interface-composite checks when a separate UI plane is active!
+    crate::hudless::note_separate_over_plane(!over.is_empty());
     let hudless = if over.is_empty() { hudless } else { None };
+    // In Synced Sequential with Desktop Mirror throttled, Pass 1 (Right eye) never reads
+    // `pictures[1].over` in VR (`aer_pair` locks to Pass 0 `fl.ui`), saving a 33 MB GPU copy!
+    let copy_over = !(vr_true
+        && crate::vr::stereo_synced()
+        && eye == 1
+        && !crate::overlay::shown()
+        && crate::vr::throttle_desktop_mirror());
     let ran = p.run(host, CARD_KEPT, |list, zones| {
         if feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
@@ -2277,18 +2340,22 @@ pub(crate) fn present(
         // their states of rest, which they are left in.
         unsafe {
             let (mut read, mut unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_SOURCE);
-            for plane in over {
-                let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_COPY_SOURCE);
-                read.extend(there);
-                unread.extend(from);
+            if copy_over {
+                for plane in over {
+                    let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_COPY_SOURCE);
+                    read.extend(there);
+                    unread.extend(from);
+                }
             }
             crate::barriers::record_textures(list, &read);
             list.ResourceBarrier(&[transition(&pictures.kept, PICTURE_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
             list.CopyResource(&pictures.kept, &shown.texture);
-            for ((ours, _), plane) in pictures.over.iter().zip(over) {
-                list.ResourceBarrier(&[transition(ours, OVER_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
-                list.CopyResource(ours, &plane.0.texture);
-                list.ResourceBarrier(&[transition(ours, D3D12_RESOURCE_STATE_COPY_DEST, OVER_REST)]);
+            if copy_over {
+                for ((ours, _), plane) in pictures.over.iter().zip(over) {
+                    list.ResourceBarrier(&[transition(ours, OVER_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                    list.CopyResource(ours, &plane.0.texture);
+                    list.ResourceBarrier(&[transition(ours, D3D12_RESOURCE_STATE_COPY_DEST, OVER_REST)]);
+                }
             }
             crate::barriers::record_textures(list, &unread);
             list.ResourceBarrier(&[transition(

@@ -361,7 +361,7 @@ void CS_Warp(uint3 tid : SV_DispatchThreadID)
         dot(float3(rot3, rot4, rot5), ray),
         dot(float3(rot6, rot7, rot8), ray)
     );
-    if ((flags & F_AER) != 0u && e == (int)asw_stale)
+    if ((flags & F_AER) != 0u && e == (int)asw_stale && asw_qr_w < 0.999999)
     {
         wr = q_rotate(float4(asw_qr_x, asw_qr_y, asw_qr_z, asw_qr_w), wr);
     }
@@ -384,8 +384,12 @@ void CS_Warp(uint3 tid : SV_DispatchThreadID)
     float edge = 1.0;
     if (edge_fade > 0.0)
     {
-        edge = smoothstep(0.0, edge_fade, atan(eff_tw) - atan(abs(t.x))) *
-               smoothstep(0.0, edge_fade, atan(eff_th) - atan(abs(t.y)));
+        // Fast exact-derivative angular edge fade (`d(tan theta)/dtheta = 1 + tan^2(theta)`),
+        // replacing 4x `atan()` transcendentals per pixel (96M atan/frame) with 2 multiplies!
+        float fade_tx = edge_fade * (1.0 + eff_tw * eff_tw);
+        float fade_ty = edge_fade * (1.0 + eff_th * eff_th);
+        edge = smoothstep(0.0, fade_tx, eff_tw - abs(t.x)) *
+               smoothstep(0.0, fade_ty, eff_th - abs(t.y));
     }
 
     float e2s = (float)src_w / (float)eye_w;
@@ -396,11 +400,6 @@ void CS_Warp(uint3 tid : SV_DispatchThreadID)
     float2 f = (t / float2(tw, th) + 1.0) * 0.5 * float2((float)src_w, (float)src_h);
     float ex = f.x * s2e;
     float y = f.y;
-
-    int lcol = clamp((int)ex, 0, (int)eye_w - 1);
-    int lrow = clamp((int)(y * sy2e), 0, (int)eye_h - 1);
-    uint mark = land[land_index(e, lcol, lrow)];
-    float landed = ((mark & 0xffff0000u) == tag_hi) ? (float)(mark & 0xffffu) * (1.0 / 128.0) : 0.0;
 
     float2 q0 = float2(ex * e2s, y);
     float2 dv = baseline_vec() * e2s;
@@ -414,6 +413,13 @@ void CS_Warp(uint3 tid : SV_DispatchThreadID)
 
     if ((flags & (F_FLAT | F_AER)) == 0u && k > 0.0)
     {
+        // Only read the 96 MB `land` occlusion buffer in Depth 3D mode (saves 96 MB/frame VRAM
+        // bandwidth in Synced Sequential, True Stereo AER, and Mono modes!).
+        int lcol = clamp((int)ex, 0, (int)eye_w - 1);
+        int lrow = clamp((int)(y * sy2e), 0, (int)eye_h - 1);
+        uint mark = land[land_index(e, lcol, lrow)];
+        float landed = ((mark & 0xffff0000u) == tag_hi) ? (float)(mark & 0xffffu) * (1.0 / 128.0) : 0.0;
+
         // 1. Fixed-point backward disparity iteration (up to 4 steps).
         float pd = disparity_at(q0);
         if (pd > 0.0 || conv_px > 0.0)
@@ -599,10 +605,11 @@ void CS_Warp(uint3 tid : SV_DispatchThreadID)
             float edge_sharp = sharp;
             if ((flags & (F_FLAT | F_AER)) == 0u)
             {
-                float d_c = disparity_at(q);
+                // Fast 3-tap `dmap` gradient check (avoids 3x full edge-guided `disparity_at` lookups).
+                float d_c = dmap_srv.Load(int3(texel_at(q), 0)).x;
                 float d_grad = max(
-                    abs(disparity_at(q + 2.0 * dv) - d_c),
-                    abs(disparity_at(q - 2.0 * dv) - d_c)
+                    abs(dmap_srv.Load(int3(texel_at(q + 2.0 * dv), 0)).x - d_c),
+                    abs(dmap_srv.Load(int3(texel_at(q - 2.0 * dv), 0)).x - d_c)
                 );
                 edge_sharp = sharp * (1.0 - saturate((d_grad - 2.0) * 0.25));
             }
@@ -642,6 +649,23 @@ void CS_Warp(uint3 tid : SV_DispatchThreadID)
         if (ui_uv.x >= 0.0 && ui_uv.x <= 1.0 && ui_uv.y >= 0.0 && ui_uv.y <= 1.0)
         {
             float4 h = ui_tex.SampleLevel(lin_clamp, ui_uv, 0.0);
+            // Strip horizontal full-width black cinematic letterbox bars (both solid and fading
+            // in/out) from the HUD plane. Probe left & right margins away from centered subtitles
+            // so subtitles appearing on the bottom bar never cause the bar to flash back in!
+            if (h.a > 0.05 && max(h.r, max(h.g, h.b)) < 0.015)
+            {
+                float4 pl0 = ui_tex.SampleLevel(lin_clamp, float2(0.08, ui_uv.y), 0.0);
+                float4 pl1 = ui_tex.SampleLevel(lin_clamp, float2(0.26, ui_uv.y), 0.0);
+                float4 pr0 = ui_tex.SampleLevel(lin_clamp, float2(0.74, ui_uv.y), 0.0);
+                float4 pr1 = ui_tex.SampleLevel(lin_clamp, float2(0.92, ui_uv.y), 0.0);
+                float4 mid = ui_tex.SampleLevel(lin_clamp, float2(0.50, 0.50), 0.0);
+                bool left_blk  = (pl0.a > 0.05 && max(pl0.r, max(pl0.g, pl0.b)) < 0.015)
+                              || (pl1.a > 0.05 && max(pl1.r, max(pl1.g, pl1.b)) < 0.015);
+                bool right_blk = (pr0.a > 0.05 && max(pr0.r, max(pr0.g, pr0.b)) < 0.015)
+                              || (pr1.a > 0.05 && max(pr1.r, max(pr1.g, pr1.b)) < 0.015);
+                if (left_blk && right_blk && mid.a < 0.50)
+                    h = 0.0;
+            }
             if ((flags & (F_RETICLE | F_HIDE_UI_CENTER)) != 0u && length(ui_uv - float2(0.5, 0.5)) < 0.075)
                 h = 0.0;
             c.rgb = c.rgb * (1.0 - h.a) + h.rgb;

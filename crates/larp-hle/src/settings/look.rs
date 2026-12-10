@@ -88,6 +88,7 @@ pub(super) enum VrOpt {
     ContentFilter,
     NoNudity,
     HudScale,
+    ThrottleMirror,
 }
 
 const VR_HFOV_CLAMP_STEPS: &[u32] = &[0, 115, 110, 105, 100, 95, 90, 85, 80, 75, 70];
@@ -141,6 +142,7 @@ fn vr_values(opt: VrOpt) -> Option<(usize, usize)> {
         VrOpt::ContentFilter => Some((2, usize::from(vr::content_filter() || crate::profanity::enabled()))),
         VrOpt::NoNudity => Some((2, usize::from(crate::modesty::enabled()))),
         VrOpt::HudScale => Some((VR_HUD_SCALE_STEPS.len(), nearest_f32(VR_HUD_SCALE_STEPS, vr::hud_scale()))),
+        VrOpt::ThrottleMirror => Some((2, usize::from(vr::throttle_desktop_mirror()))),
     }
 }
 
@@ -173,6 +175,7 @@ fn vr_set(opt: VrOpt, to: usize) {
         }
         VrOpt::NoNudity => crate::modesty::set_enabled(to != 0),
         VrOpt::HudScale => vr::set_hud_scale(VR_HUD_SCALE_STEPS[to.min(VR_HUD_SCALE_STEPS.len() - 1)]),
+        VrOpt::ThrottleMirror => vr::set_throttle_desktop_mirror(to != 0),
     }
     if opt != VrOpt::Recenter {
         vr::save_settings();
@@ -204,6 +207,7 @@ fn vr_default_idx(opt: VrOpt) -> usize {
         VrOpt::ContentFilter => 0,
         VrOpt::NoNudity => 0,
         VrOpt::HudScale => nearest_f32(VR_HUD_SCALE_STEPS, 0.68),
+        VrOpt::ThrottleMirror => 1,
     }
 }
 
@@ -269,6 +273,7 @@ fn vr_choice_labels(opt: VrOpt) -> Vec<String> {
             .iter()
             .map(|&v| if v >= 0.99 { "100% (Full Edges)".into() } else { format!("{:.0}% (Centered)", v * 100.0) })
             .collect(),
+        VrOpt::ThrottleMirror => vec!["Full Rate".into(), "Throttled (VR Perf)".into()],
     }
 }
 
@@ -365,6 +370,10 @@ fn vr_label_and_about(opt: VrOpt) -> (&'static str, &'static str) {
         VrOpt::HudScale => (
             "HUD Scale (Center UI)",
             "Pulls GTA VI's HUD (minimap, health, subtitles, prompts) inward toward the center of your VR FOV for easy reading.",
+        ),
+        VrOpt::ThrottleMirror => (
+            "Desktop Mirror (VR Perf)",
+            "Throttles the desktop monitor mirror to ~2 Hz while playing in VR (always full-rate when F10 menu is open) to save GPU copy and DWM overhead.",
         ),
     }
 }
@@ -569,6 +578,7 @@ fn tabs(s: &State) -> Vec<Tab> {
                         title: "PICTURE & COMFORT",
                         items: vec![
                             Item::Vr(VrOpt::HudScale),
+                            Item::Vr(VrOpt::ThrottleMirror),
                             Item::Vr(VrOpt::ContentFilter),
                             Item::Vr(VrOpt::NoNudity),
                             Item::Vr(VrOpt::Sharpening),
