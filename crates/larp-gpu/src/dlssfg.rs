@@ -967,21 +967,18 @@ struct Presenting {
     /// The value last signalled behind a list of ours.
     sent: u64,
     lists: Vec<OwnList>,
-    pictures: Option<Arc<Pictures>>,
+    pictures: [Option<Arc<Pictures>>; 2],
     feature: Option<Arc<Feature>>,
     /// Direct NGX DLSS-G per-eye feature slots for VR (so Left and Right eyes keep independent history).
     vr_ngx_features: [Option<Arc<NgxDlssFeature>>; 2],
     vr_eye_earlier: [Option<View>; 2],
-    vr_eye_pose: [Option<[f32; 4]>; 2],
-    vr_cur_poses: Option<([f32; 4], [f32; 4])>,
-    vr_cur_eye: Option<usize>,
-    vr_eye_toggle: u32,
+    vr_eye_poses: [Option<([f32; 4], [f32; 4])>; 2],
     /// What a feature that could not be made was asked for: not asked again.
     refused: Option<Made>,
     /// Things lists of ours name, each until our fence passes its value.
     retiring: Vec<(u64, Box<dyn std::any::Any + Send>)>,
-    /// The pictures still to show of the title's last frame, with their times.
-    waiting: VecDeque<(Instant, Shown)>,
+    /// The pictures still to show of the title's last frame, with their times and eye index.
+    waiting: VecDeque<(Instant, Shown, Option<usize>)>,
     /// The title's last present, and the time between its presents.
     last: Option<Instant>,
     interval: Duration,
@@ -989,7 +986,7 @@ struct Presenting {
     earlier: Option<View>,
     /// The next evaluation starts anew: the frame before it was not given
     /// to the feature.
-    anew: bool,
+    anew: [bool; 2],
     /// The time between the title's last two presents.
     step: Duration,
     failures: u32,
@@ -1014,21 +1011,18 @@ impl Presenting {
             fence,
             sent: 0,
             lists: Vec::new(),
-            pictures: None,
+            pictures: [None, None],
             feature: None,
             vr_ngx_features: [None, None],
             vr_eye_earlier: [None, None],
-            vr_eye_pose: [None, None],
-            vr_cur_poses: None,
-            vr_cur_eye: None,
-            vr_eye_toggle: 0,
+            vr_eye_poses: [None, None],
             refused: None,
             retiring: Vec::new(),
             waiting: VecDeque::new(),
             last: None,
             interval: Duration::from_micros(33_333),
             earlier: None,
-            anew: true,
+            anew: [true, true],
             step: Duration::from_micros(33_333),
             failures: 0,
         })
@@ -1103,27 +1097,33 @@ impl Presenting {
 
     /// Shows one of our pictures: put into the swap chain's buffer on a
     /// list of ours, with the planes over it, then presented.
-    fn show(&mut self, host: &Host, shown: Shown) {
-        let Some(pictures) = self.pictures.clone() else { return };
+    fn show(&mut self, host: &Host, shown: Shown, eye_opt: Option<usize>) {
+        let eye = eye_opt.unwrap_or(0);
+        let Some(pictures) = self.pictures[eye].clone() else { return };
         let source = match shown {
             Shown::Kept => &pictures.kept,
             Shown::Generated(i) => &pictures.generated[i],
         };
-        let fg_frac = match shown {
-            Shown::Kept => 1.0_f32,
-            Shown::Generated(i) => (i as f32 + 1.0) / (pictures.generated.len() as f32 + 1.0),
+        let (fg_age_ms, fg_frac) = match shown {
+            Shown::Kept => (0u64, 1.0_f32),
+            Shown::Generated(i) => {
+                let n = pictures.generated.len();
+                let step_ms = self.interval.as_secs_f32() * 1000.0;
+                let age = ((n - i) as f32 / (n + 1) as f32 * step_ms).round() as u64;
+                let frac = (i as f32 + 1.0) / (n as f32 + 1.0);
+                (age, frac)
+            }
         };
-        let exact_q = self.vr_cur_poses.map(|(qp, qc)| {
+        let exact_q = self.vr_eye_poses[eye].map(|(qp, qc)| {
             if matches!(shown, Shown::Kept) {
                 qc
             } else {
                 crate::vr::nlerp_pose(qp, qc, fg_frac)
             }
         });
-        let eye_opt = self.vr_cur_eye;
         if crate::vr::active() && !crate::overlay::menu_shown() && crate::vr::should_skip_desktop_present() {
-            let ui = pictures.over.first().map(|(r, _)| (r, PICTURE_REST));
-            crate::vr::submit_frame_eye(host, source, PICTURE_REST, ui, DXGI_FORMAT(pictures.made_for.2), 0, fg_frac, eye_opt, exact_q);
+            let ui = pictures.over.first().map(|(r, _)| (r, OVER_REST));
+            crate::vr::submit_frame_eye(host, source, PICTURE_REST, ui, DXGI_FORMAT(pictures.made_for.2), fg_age_ms, fg_frac, eye_opt, exact_q);
             crate::overlay::perf::presented();
             PRESENTED.fetch_add(1, Relaxed);
             return;
@@ -1179,10 +1179,10 @@ impl Presenting {
         if ran {
             if crate::vr::active() {
                 if !crate::overlay::menu_shown() {
-                    let ui = pictures.over.first().map(|(r, _)| (r, PICTURE_REST));
-                    crate::vr::submit_frame_eye(host, source, PICTURE_REST, ui, DXGI_FORMAT(pictures.made_for.2), 0, fg_frac, eye_opt, exact_q);
+                    let ui = pictures.over.first().map(|(r, _)| (r, OVER_REST));
+                    crate::vr::submit_frame_eye(host, source, PICTURE_REST, ui, DXGI_FORMAT(pictures.made_for.2), fg_age_ms, fg_frac, eye_opt, exact_q);
                 } else {
-                    crate::vr::submit_frame_eye(host, &back, D3D12_RESOURCE_STATE_PRESENT, None, format, 0, fg_frac, eye_opt, exact_q);
+                    crate::vr::submit_frame_eye(host, &back, D3D12_RESOURCE_STATE_PRESENT, None, format, fg_age_ms, fg_frac, eye_opt, exact_q);
                 }
             }
             self.present();
@@ -1200,14 +1200,14 @@ impl Presenting {
     /// pictures are let go and the title's own picture is shown now.
     fn catch_up(&mut self, host: &Host) {
         let waiting = std::mem::take(&mut self.waiting);
-        for (_, shown) in waiting {
+        for (_, shown, eye_opt) in waiting {
             match shown {
                 Shown::Generated(_) => {
                     DROPPED.fetch_add(1, Relaxed);
                 }
                 Shown::Kept => {
                     LATE.fetch_add(1, Relaxed);
-                    self.show(host, Shown::Kept);
+                    self.show(host, Shown::Kept, eye_opt);
                 }
             }
         }
@@ -1225,11 +1225,11 @@ impl Presenting {
 
     /// Our pictures for a frame of this size and format, with `count`
     /// generated ones, and our copies for the planes `over` it.
-    fn pictures_for(&mut self, size: [u32; 2], format: DXGI_FORMAT, count: usize, over: &[Over]) -> Option<Arc<Pictures>> {
+    fn pictures_for(&mut self, eye: usize, size: [u32; 2], format: DXGI_FORMAT, count: usize, over: &[Over]) -> Option<Arc<Pictures>> {
         let key = (size[0], size[1], format.0);
         let (over_descs, over_for): (Vec<_>, Vec<_>) = over.iter().map(|plane| describe(&plane.0.texture)).unzip();
         if let Some(p) =
-            self.pictures.as_ref().filter(|p| p.made_for == key && p.generated.len() == count && p.over_for == over_for)
+            self.pictures[eye].as_ref().filter(|p| p.made_for == key && p.generated.len() == count && p.over_for == over_for)
         {
             return Some(p.clone());
         }
@@ -1258,7 +1258,7 @@ impl Presenting {
             })
             .collect::<Option<Vec<_>>>()?;
         let made = Arc::new(Pictures { kept, generated, over, made_for: key, over_for });
-        if let Some(old) = self.pictures.replace(made.clone()) {
+        if let Some(old) = self.pictures[eye].replace(made.clone()) {
             self.retire(Box::new(old));
         }
         Some(made)
@@ -1507,7 +1507,8 @@ fn switch(
     }
     match presenting {
         Some(p) => {
-            p.anew = true;
+            p.anew = [true, true];
+            p.vr_eye_earlier = [None, None];
             p.earlier = None;
             p.failures = 0;
         }
@@ -1609,8 +1610,9 @@ pub(crate) fn present(
     // Why this frame is presented as it is, if it is.
     let aside = |p: &mut Presenting, counter: &AtomicU64| {
         counter.fetch_add(1, Relaxed);
-        p.anew = true;
+        p.anew = [true, true];
         p.earlier = None;
+        p.vr_eye_earlier = [None, None];
         false
     };
     if plain {
@@ -1657,38 +1659,36 @@ pub(crate) fn present(
     if p.refused == Some(wanted) {
         return aside(p, failed);
     }
-    let Some(pictures) = p.pictures_for(size, format, each as usize, over) else {
+    let vr_true = crate::vr::active() && crate::vr::stereo_true();
+    let eye = if vr_true { (view.near.to_bits() & 1) as usize } else { 0 };
+    let eye_opt = vr_true.then_some(eye);
+    let Some(pictures) = p.pictures_for(eye, size, format, each as usize, over) else {
         give_up(generator, format_args!("no textures for the generated frames"));
         return aside(p, failed);
     };
-    let vr_true = crate::vr::active() && crate::vr::stereo_true();
-    let eye = if vr_true {
-        let e = p.vr_eye_toggle as usize & 1;
-        p.vr_eye_toggle = p.vr_eye_toggle.wrapping_add(1);
-        e
-    } else {
-        0
-    };
-    p.vr_cur_eye = vr_true.then_some(eye);
-    if crate::vr::active() {
-        let qc = crate::vr::lookup_near_pose(view.near);
-        let qp = p.vr_eye_pose[eye].or(qc);
-        p.vr_cur_poses = match (qp, qc) {
-            (Some(a), Some(b)) => Some((a, b)),
-            _ => None,
-        };
-        if qc.is_some() {
-            p.vr_eye_pose[eye] = qc;
-        }
-    } else {
-        p.vr_cur_poses = None;
-    }
     let earlier_view = if generator == Generator::Dlss {
         p.vr_eye_earlier[eye].clone()
     } else {
         p.earlier.clone()
     };
-    let reset = p.anew || inputs.reset || earlier_view.is_none();
+    let reset = p.anew[eye] || inputs.reset || earlier_view.is_none();
+    if crate::vr::active() {
+        let qc = crate::vr::lookup_near_pose(view.near);
+        let qp = if reset {
+            qc
+        } else {
+            earlier_view
+                .as_ref()
+                .and_then(|ev| crate::vr::lookup_near_pose(ev.near))
+                .or(qc)
+        };
+        p.vr_eye_poses[eye] = match (qp, qc) {
+            (Some(a), Some(b)) => Some((a, b)),
+            _ => None,
+        };
+    } else {
+        p.vr_eye_poses[eye] = None;
+    }
     let mut feature = if generator == Generator::Fsr {
         p.feature.clone().filter(|f| f.made_for == wanted)
     } else {
@@ -1838,14 +1838,14 @@ pub(crate) fn present(
             }
         }
         // The title's picture is in ours: shown from there, once.
-        p.anew = true;
+        p.anew[eye] = true;
         p.earlier = None;
         p.vr_eye_earlier[eye] = None;
-        p.show(host, Shown::Kept);
+        p.show(host, Shown::Kept, eye_opt);
         return true;
     }
     p.failures = 0;
-    p.anew = false;
+    p.anew[eye] = false;
     if generator == Generator::Dlss {
         p.vr_eye_earlier[eye] = Some(view);
     } else {
@@ -1854,13 +1854,14 @@ pub(crate) fn present(
     RESETS.fetch_add(u64::from(reset), Relaxed);
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
     // The first generated frame now; the others and the title's own at
-    // even steps of its frame time.
-    p.show(host, Shown::Generated(0));
+    // even steps of its frame time (tagged with `eye_opt` so Dual Per-Eye
+    // VR never mixes Left & Right eye textures or poses across the pacer!).
+    p.show(host, Shown::Generated(0), eye_opt);
     let step = p.interval / (each + 1);
     for k in 1..each {
-        p.waiting.push_back((now + step * k, Shown::Generated(k as usize)));
+        p.waiting.push_back((now + step * k, Shown::Generated(k as usize), eye_opt));
     }
-    p.waiting.push_back((now + step * each, Shown::Kept));
+    p.waiting.push_back((now + step * each, Shown::Kept, eye_opt));
     drop(presenting);
     WAITING.notify_one();
     true
@@ -2436,8 +2437,9 @@ pub(crate) fn before_resize() {
     let Some(p) = presenting.as_mut() else { return };
     DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
     p.waiting.clear();
-    p.anew = true;
+    p.anew = [true, true];
     p.earlier = None;
+    p.vr_eye_earlier = [None, None];
     p.wait();
 }
 
@@ -2447,7 +2449,7 @@ fn pacer() {
     let Some(host) = crate::host::host() else { return };
     let mut presenting = held(&PRESENTING);
     loop {
-        let due = presenting.as_ref().and_then(|p| p.waiting.front().map(|(at, _)| *at));
+        let due = presenting.as_ref().and_then(|p| p.waiting.front().map(|(at, _, _)| *at));
         presenting = match due {
             None => WAITING.wait(presenting).unwrap_or_else(|e| e.into_inner()),
             Some(at) => {
@@ -2456,10 +2458,10 @@ fn pacer() {
                     WAITING.wait_timeout(presenting, at - now).unwrap_or_else(|e| e.into_inner()).0
                 } else {
                     if let Some(p) = presenting.as_mut()
-                        && let Some((_, shown)) = p.waiting.pop_front()
+                        && let Some((_, shown, eye_opt)) = p.waiting.pop_front()
                     {
                         let _zone = larp_tracy::zone!("frame generation: show a waiting picture");
-                        p.show(host, shown);
+                        p.show(host, shown, eye_opt);
                     }
                     presenting
                 }
