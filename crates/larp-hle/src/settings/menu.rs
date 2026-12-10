@@ -79,6 +79,7 @@ enum VrRow {
     RayTracing,
     StereoPass1Reuse,
     TimeOfDay,
+    PerfOverlay,
     HfovClamp,
     VfovClamp,
     SixDof,
@@ -112,6 +113,7 @@ const VR_ROWS: &[VrRow] = &[
     VrRow::RayTracing,
     VrRow::StereoPass1Reuse,
     VrRow::TimeOfDay,
+    VrRow::PerfOverlay,
     VrRow::HfovClamp,
     VrRow::VfovClamp,
     VrRow::SixDof,
@@ -187,6 +189,7 @@ fn vr_choices(r: VrRow) -> Vec<String> {
         ],
         VrRow::StereoPass1Reuse => vec!["Off (Full 2-Pass)".into(), "On (Reuse BVH + World GI)".into()],
         VrRow::TimeOfDay => vec!["Auto".into(), "Morning (7:00)".into(), "Afternoon (14:00)".into(), "Evening (18:30)".into(), "Night (22:30)".into()],
+        VrRow::PerfOverlay => vec!["Off".into(), "Simple (Compact In-VR)".into(), "Full (Graphs + VRAM)".into()],
         VrRow::HfovClamp => VR_HFOV_CLAMP_STEPS.iter().map(|&d| if d == 0 { "Auto (1:1 Aspect)".into() } else { format!("{d} deg") }).collect(),
         VrRow::VfovClamp => VR_VFOV_CLAMP_STEPS.iter().map(|&d| match d { 0 => "Game Default".into(), 95 => "95 deg (Full VR)".into(), v => format!("{v} deg") }).collect(),
         VrRow::SixDof => vec!["Off (3DoF)".into(), "On (In-Engine 6DoF)".into()],
@@ -223,6 +226,7 @@ fn vr_current_idx(r: VrRow) -> usize {
         VrRow::RayTracing => (vr::rt_mode() as usize).min(3),
         VrRow::StereoPass1Reuse => usize::from(vr::pass1_reuse_mode() != 0),
         VrRow::TimeOfDay => (vr::time_of_day_mode() as usize).min(4),
+        VrRow::PerfOverlay => larp_gpu::overlay::perf::size() as usize,
         VrRow::HfovClamp => nearest_u32(VR_HFOV_CLAMP_STEPS, vr::hfov_clamp_deg()),
         VrRow::VfovClamp => nearest_u32(VR_VFOV_CLAMP_STEPS, vr::vfov_clamp_deg()),
         VrRow::SixDof => usize::from(vr::six_dof()),
@@ -259,6 +263,14 @@ fn vr_apply(r: VrRow, idx: usize) {
         VrRow::RayTracing => vr::set_rt_mode(idx as u32),
         VrRow::StereoPass1Reuse => vr::set_pass1_reuse_mode(u32::from(idx != 0)),
         VrRow::TimeOfDay => vr::set_time_of_day_mode(idx as u32),
+        VrRow::PerfOverlay => {
+            use larp_gpu::overlay::perf::{Size, set_size};
+            set_size(match idx {
+                1 => Size::Simple,
+                2 => Size::Full,
+                _ => Size::Off,
+            });
+        }
         VrRow::HfovClamp => vr::set_hfov_clamp_deg(VR_HFOV_CLAMP_STEPS[idx.min(VR_HFOV_CLAMP_STEPS.len() - 1)]),
         VrRow::VfovClamp => vr::set_vfov_clamp_deg(VR_VFOV_CLAMP_STEPS[idx.min(VR_VFOV_CLAMP_STEPS.len() - 1)]),
         VrRow::SixDof => vr::set_six_dof(idx != 0),
@@ -301,6 +313,7 @@ fn vr_row_meta(r: VrRow) -> (&'static str, &'static str) {
         VrRow::RayTracing => ("VR Ray Tracing", "Live RT shader toggle (Off disables RT + FinalGather for ~14% more FPS)."),
         VrRow::StereoPass1Reuse => ("Pass-1 Stereo Reuse", "Skips redundant Pass-1 TLAS + world-space GI/shadow updates in Synced Stereo."),
         VrRow::TimeOfDay => ("Time of Day", "Instantly jumps GTA VI's world clock to Morning, Afternoon, Evening (sunset), or Night."),
+        VrRow::PerfOverlay => ("Performance Overlay (F9)", "Shows FPS, post-FG FPS, ET-FOV/VRS status, and frame times directly inside VR without switching to a virtual screen."),
         VrRow::HfovClamp => ("Horizontal FOV", "Controls horizontal VR FOV directly (Auto matches Vertical FOV 1:1 with zero stretch)."),
         VrRow::VfovClamp => ("Vertical FOV", "Controls GTA VI's native vertical camera FOV (95 deg fills headset; lower = sharper)."),
         VrRow::SixDof => ("6DoF Head Position", "Moves the in-game 3D camera when you lean, crouch, or step in real life."),

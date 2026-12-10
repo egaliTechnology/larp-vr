@@ -107,9 +107,9 @@ fn transition(
 #[inline]
 pub(crate) fn mode_radii(mode: u32) -> (f32, f32, u8) {
     match mode {
-        1 => (0.48, 0.78, RATE_2X2), // Quality: large 1x1 fovea, 2x2 periphery (near-native!)
-        2 => (0.38, 0.65, RATE_4X4), // Balanced: medium 1x1 fovea, 2x2 mid, 4x4 outer
-        _ => (0.28, 0.52, RATE_4X4), // Performance: tight eye-tracked 1x1 fovea, aggressive 4x4 outer
+        1 => (0.55, 0.85, RATE_2X2), // Quality: wide 1x1 fovea, 2x2 periphery
+        2 => (0.42, 0.70, RATE_4X4), // Balanced: medium 1x1 fovea, 2x2 mid, 4x4 outer
+        _ => (0.30, 0.56, RATE_4X4), // Performance: tight eye-tracked 1x1 fovea, 4x4 outer
     }
 }
 
@@ -221,21 +221,23 @@ fn create_image(device: &ID3D12Device, tw: u32, th: u32) -> Option<VrsImage> {
 }
 
 /// Applies (or clears) D3D12 VRS Tier 2 eye-tracked foveated shading rate on `list` right after
-/// `OMSetRenderTargets`. Only engages on single/dual-RT internal scene lighting/forward passes
-/// (`rtv_count == 1 || rtv_count == 2`, `1280 <= target_w < 3840`), skipping multi-RT G-Buffer
-/// passes (normals/motion-vectors/material IDs), shadow maps, and output-res HUD/post-process
-/// passes so deferred lighting, TAA/DLSS, and UI stay artifact-free at `1×1` native.
+/// `OMSetRenderTargets`. Only engages on 3D geometry passes that have BOTH a depth buffer
+/// (`has_depth`) and 1–2 color targets (`rtv_count == 1 || rtv_count == 2`, `1280 <= target_w < 3840`),
+/// strictly excluding multi-RT G-Buffer passes (`rtv_count >= 3`), shadow maps, and all fullscreen
+/// 2D post-process / TAA / bloom / tonemapping / HUD passes (`!has_depth`).
 pub(crate) fn apply_for_targets(
     list: &ID3D12GraphicsCommandList,
     target_w: u32,
     target_h: u32,
     rtv_count: usize,
+    has_depth: bool,
     was_bound: &mut bool,
 ) {
     let mode = if super::active() { super::vrs_mode() } else { 0 };
-    // Skip depth-only (0), multi-RT G-Buffer (>= 3), square shadow/cubemap atlases, and
-    // output-res HUD/post-process passes (>= 3840 wide).
+    // Strictly require a depth buffer (`has_depth`) so fullscreen 2D post-process, TAA,
+    // deferred lighting composite, tonemapping, and HUD quads ALWAYS run at 1x1 native!
     let want_vrs = mode > 0
+        && has_depth
         && (rtv_count == 1 || rtv_count == 2)
         && (1280..3840).contains(&target_w)
         && target_h >= 720

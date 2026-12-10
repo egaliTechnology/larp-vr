@@ -58,6 +58,37 @@ fn toggles() -> u32 {
     TOGGLES.load(Ordering::Acquire)
 }
 
+/// Returns the current performance overlay size (`Off`, `Simple`, or `Full`).
+pub fn size() -> Size {
+    Size::of(toggles())
+}
+
+/// Directly sets the performance overlay size (`Off`, `Simple`, or `Full`).
+pub fn set_size(target: Size) {
+    toggles();
+    let mut held = sampler::lock();
+    let cur = TOGGLES.load(Ordering::Acquire);
+    if Size::of(cur) == target {
+        return;
+    }
+    // Bump TOGGLES so the session counter always advances while landing on `target`.
+    let base = cur.wrapping_add(3 - (cur % 3));
+    let next = base.wrapping_add(target as u32);
+    TOGGLES.store(next, Ordering::Release);
+    match target {
+        Size::Off => {
+            *held = None;
+            sampler::clear();
+            super::hide_corner();
+        }
+        Size::Simple | Size::Full => {
+            if let Some(s) = held.as_mut() {
+                s.switch_session(next);
+            }
+        }
+    }
+}
+
 /// Cycles the performance overlay: Off -> Simple -> Full -> Off.
 pub fn toggle() {
     toggles();
