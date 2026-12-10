@@ -1846,7 +1846,9 @@ mod host {
         if vr.left_grip && vr.right_grip && vr.x {
             buttons |= VIEW;
         }
-        // Chord: Left Grip + Right Grip + Left Stick -> D-Pad Up / Down / Left / Right (Phone, Char Switch, Radio).
+        // Chord: Left Grip + Right Grip + Left Stick (or Right Stick) -> pure D-Pad Up/Down/Left/Right
+        // (Phone, Character Switch, Radio, Prompts). Suppresses LB (Weapon Wheel) and RB (Cover) while
+        // both grips are held so GTA VI receives clean D-Pad input without opening the weapon wheel!
         let stick_dz = |x: f32, y: f32| -> (f32, f32) {
             let r = (x * x + y * y).sqrt();
             if r <= 0.08 {
@@ -1858,20 +1860,32 @@ mod host {
         };
         let trig_dz = |v: f32| if v <= 0.05 { 0.0 } else { ((v - 0.05) / 0.95).min(1.0) };
         let (mut left_x, mut left_y) = stick_dz(vr.left_x, vr.left_y);
-        let (right_x, right_y) = stick_dz(vr.right_x, vr.right_y);
+        let (mut right_x, mut right_y) = stick_dz(vr.right_x, vr.right_y);
         if vr.left_grip && vr.right_grip {
-            if left_y > 0.5 {
+            // Keep LB+RB only for the F10 menu chord (`Both Grips + X`) and Recenter (`Both Grips + Y`);
+            // otherwise suppress LB/RB so holding both grips acts as a clean D-Pad shift modifier!
+            if !vr.x && !vr.y {
+                buttons &= !(LEFT_SHOULDER | RIGHT_SHOULDER);
+            }
+            let (dx, dy) = if (left_x * left_x + left_y * left_y) >= (right_x * right_x + right_y * right_y) {
+                (left_x, left_y)
+            } else {
+                (right_x, right_y)
+            };
+            if dy > 0.45 {
                 buttons |= UP;
-            } else if left_y < -0.5 {
+            } else if dy < -0.45 {
                 buttons |= DOWN;
             }
-            if left_x < -0.5 {
+            if dx < -0.45 {
                 buttons |= LEFT;
-            } else if left_x > 0.5 {
+            } else if dx > 0.45 {
                 buttons |= RIGHT;
             }
             left_x = 0.0;
             left_y = 0.0;
+            right_x = 0.0;
+            right_y = 0.0;
         }
         Some(PadState {
             buttons,

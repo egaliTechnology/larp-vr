@@ -110,6 +110,14 @@ static NO_NUDITY: AtomicBool = AtomicBool::new(false);      // true = in-engine 
 static HUD_SCALE_X100: AtomicU32 = AtomicU32::new(68);      // 0.68x HUD scale pulls UI elements toward FOV center
 static THROTTLE_DESKTOP_MIRROR: AtomicBool = AtomicBool::new(true); // throttle desktop mirror to 2Hz in VR to save GPU copy + DWM
 static LAST_DESKTOP_MIRROR_MS: AtomicU64 = AtomicU64::new(0);
+/// CheekyFoveated DLSS center subrect percentage (`100` = Off / Full, `75` = Quality, `65` = Balanced, `55` = Perf, `45` = Aggressive, `35` = Ultra, `25` = Extreme).
+static FOVEATED_DLSS_PCT: AtomicU32 = AtomicU32::new(100);
+/// Live OpenXR eye-gaze target UV (`0..10000` -> `0.0..1.0`) for dynamic eye-tracked foveation.
+static EYE_GAZE_UV_X10000: [AtomicU32; 2] = [AtomicU32::new(5000), AtomicU32::new(5000)];
+static EYE_GAZE_LIVE: AtomicBool = AtomicBool::new(false);
+static LAST_EYE_GAZE_MS: AtomicU64 = AtomicU64::new(0);
+/// Live Ray Tracing mode in VR: 0 = Full (Default), 1 = No RT Reflections, 2 = GI Only (No Refl/Shadows), 3 = Off (All RT).
+static RT_MODE: AtomicU32 = AtomicU32::new(0);
 static RECENTER_REQ: AtomicBool = AtomicBool::new(false);
 static RECENTER_VK: AtomicI32 = AtomicI32::new(0x77);     // VK_F8
 
@@ -306,6 +314,8 @@ static VR_CONTROLLER: Mutex<VrControllerState> = Mutex::new(VrControllerState {
     right_pos_valid: false,
     right_aim_quat: XrQuaternionf::IDENTITY,
     right_aim_valid: false,
+    eye_gaze_tan: [0.0, 0.0],
+    eye_gaze_valid: false,
 });
 
 pub fn controller_state() -> VrControllerState {
@@ -462,7 +472,9 @@ pub fn save_settings() {
          content_filter = {}\n\
          no_nudity = {}\n\
          hud_scale = {:.2}\n\
-         throttle_mirror = {}\n",
+         throttle_mirror = {}\n\
+         foveated_dlss_pct = {}\n\
+         rt_mode = {}\n",
         stereo_mode(),
         ofxr_mode(),
         u8::from(aer_swap_eyes()),
@@ -485,6 +497,8 @@ pub fn save_settings() {
         u8::from(no_nudity()),
         hud_scale(),
         u8::from(throttle_desktop_mirror()),
+        foveated_dlss_pct(),
+        rt_mode(),
     );
     let _ = std::fs::write(&path, body);
 }
@@ -529,6 +543,8 @@ fn load_saved_settings() {
             "no_nudity" => { set_no_nudity(b); loaded += 1; }
             "hud_scale" => if let Ok(f) = val.parse::<f32>() { set_hud_scale(f); loaded += 1; },
             "throttle_mirror" => { set_throttle_desktop_mirror(b); loaded += 1; }
+            "foveated_dlss_pct" => if let Ok(n) = val.parse::<u32>() { set_foveated_dlss_pct(n); loaded += 1; },
+            "rt_mode" => if let Ok(n) = val.parse::<u32>() { set_rt_mode(n); loaded += 1; },
             _ => {}
         }
     }
@@ -545,11 +561,38 @@ pub fn throttle_desktop_mirror() -> bool {
 pub fn set_throttle_desktop_mirror(on: bool) {
     THROTTLE_DESKTOP_MIRROR.store(on, Ordering::Relaxed);
 }
+pub fn foveated_dlss_pct() -> u32 {
+    FOVEATED_DLSS_PCT.load(Ordering::Relaxed)
+}
+pub fn set_foveated_dlss_pct(pct: u32) {
+    let v = if pct >= 95 { 100 } else { pct.clamp(20, 90) };
+    FOVEATED_DLSS_PCT.store(v, Ordering::Relaxed);
+}
+pub fn rt_mode() -> u32 {
+    RT_MODE.load(Ordering::Relaxed)
+}
+pub fn set_rt_mode(m: u32) {
+    RT_MODE.store(m.min(3), Ordering::Relaxed);
+}
+/// Returns `(gaze_uv, is_eye_tracked)` for CheekyFoveated DLSS (`[0.5, 0.5]` when fixed).
+pub(crate) fn eye_gaze_uv() -> ([f32; 2], bool) {
+    if EYE_GAZE_LIVE.load(Ordering::Relaxed) {
+        (
+            [
+                (EYE_GAZE_UV_X10000[0].load(Ordering::Relaxed) as f32 * 1e-4).clamp(0.05, 0.95),
+                (EYE_GAZE_UV_X10000[1].load(Ordering::Relaxed) as f32 * 1e-4).clamp(0.05, 0.95),
+            ],
+            true,
+        )
+    } else {
+        ([0.5, 0.5], false)
+    }
+}
 /// Returns `true` when the desktop monitor mirror blit + `SwapChain::Present` can be skipped
 /// to save GPU bandwidth & DWM overhead while playing in VR (still refreshes at ~2 Hz so the
-/// desktop window stays responsive, and never skips while the F10 overlay is open).
+/// desktop window stays responsive, and never skips while the F10 menu is open).
 pub(crate) fn should_skip_desktop_present() -> bool {
-    if !active() || !THROTTLE_DESKTOP_MIRROR.load(Ordering::Relaxed) || crate::overlay::shown() {
+    if !active() || !THROTTLE_DESKTOP_MIRROR.load(Ordering::Relaxed) || crate::overlay::menu_shown() {
         return false;
     }
     let now = elapsed_ms();
@@ -851,13 +894,13 @@ pub fn mark_camera_hook_live() {
     LAST_CAM_HOOK_MS.store(elapsed_ms(), Ordering::Relaxed);
 }
 
-fn camera_hook_recently_live() -> bool {
+pub(crate) fn camera_hook_recently_live() -> bool {
     let last = LAST_CAM_HOOK_MS.load(Ordering::Relaxed);
     last != 0 && elapsed_ms().saturating_sub(last) < 1500
 }
 
 pub fn head_tracking_live() -> bool {
-    HEAD_LIVE.load(Ordering::Relaxed) && DISPLAY_MODE.load(Ordering::Relaxed) == 0 && !crate::overlay::shown()
+    HEAD_LIVE.load(Ordering::Relaxed) && DISPLAY_MODE.load(Ordering::Relaxed) == 0 && !crate::overlay::menu_shown()
 }
 
 pub fn take_head_delta() -> (f32, f32) {
@@ -1384,7 +1427,13 @@ fn submit_frame_inner(
             ring.ring = std::array::from_fn(|_| None);
             ring.dims = (w, h, fmt.0);
         }
-        match create_copy_texture(&host.device, w, h, fmt) {
+        match create_copy_texture_with_flags(
+            &host.device,
+            w,
+            h,
+            fmt,
+            windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        ) {
             Ok(tex) => ring.ring[slot] = Some(tex),
             Err(e) => {
                 tracing::warn!(error = %e, "vr: copy texture allocation failed");
@@ -1397,7 +1446,10 @@ fn submit_frame_inner(
     // - In Synced Sequential, Pass 1 (Right eye) never reads its own UI (`aer_pair` locks to Pass 0).
     // - With DLSS-FG, `Kept` shares the exact same `pictures.over` as its preceding `Generated` frame.
     let ui_eye = explicit_eye.unwrap_or(0) & 1;
-    let skip_right_synced_ui = stereo_synced() && explicit_eye == Some(1);
+    // Only skip Pass-1 (Right eye) UI copy during live 3D stereo gameplay (`camera_hook_recently_live()`);
+    // in GTA VI's pause/settings menus, `vr_worker_thread` displays `mailbox.latest` directly so
+    // every frame MUST keep its UI plane or menus will flash at 30-60 Hz!
+    let skip_right_synced_ui = stereo_synced() && explicit_eye == Some(1) && camera_hook_recently_live() && !crate::overlay::menu_shown();
     let mut reused_ui: Option<ID3D12Resource> = None;
     let ui_copy = if skip_right_synced_ui {
         None
@@ -1446,6 +1498,7 @@ fn submit_frame_inner(
     let alloc = &ring.allocs[slot];
     let list = &ring.lists[slot];
 
+    let mut vr_hud_bufs: Option<Vec<ID3D12Resource>> = None;
     let rec = unsafe {
         alloc.Reset().and_then(|()| list.Reset(alloc, None)).and_then(|()| {
             if !pre_barriers.is_empty() {
@@ -1470,6 +1523,11 @@ fn submit_frame_inner(
             list.CopyResource(dst, shown);
             if let Some((ui_src, _, udst)) = ui_copy {
                 list.CopyResource(udst, ui_src);
+            }
+            // Composite the live in-game Performance Overlay / Pipeline Banner directly inside
+            // VR (`dst`, in `COPY_DEST`) while keeping full head-tracked 3D VR active!
+            if crate::overlay::hud_only_shown() {
+                vr_hud_bufs = crate::overlay::record_vr_hud(host, list, dst, fmt, w, h);
             }
             let mut post = Vec::with_capacity(4);
             if let Some(st) = shown_state {
@@ -1502,6 +1560,9 @@ fn submit_frame_inner(
     ring.held[slot].push(shown.clone());
     if let Some((ui_src, _, _)) = ui_copy {
         ring.held[slot].push(ui_src.clone());
+    }
+    if let Some(bufs) = vr_hud_bufs {
+        ring.held[slot].extend(bufs);
     }
 
     ring.fence_val += 1;
@@ -1799,7 +1860,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
         } else {
             prev_raw_head = None;
         }
-        let overlay_open = crate::overlay::shown();
+        let overlay_open = crate::overlay::menu_shown();
         let mode = DISPLAY_MODE.load(Ordering::Relaxed);
         if RECENTER_REQ.swap(false, Ordering::AcqRel) || pose_snapped || ref_quat.is_none() {
             RECENTER_GEN.fetch_add(1, Ordering::Relaxed);
@@ -2005,7 +2066,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
             };
             // One-shot horizon pitch leveling right after VR Recenter (never runs during normal
             // up/down head movement so vertical look has zero bounce or overshoot!).
-            if recenter_level_frames > 0 && !gun_aiming && !right_stick_active && !third_person_active() {
+            if recenter_level_frames > 0 && !gun_aiming && !right_stick_active && !third_person_active() && !in_veh {
                 recenter_level_frames -= 1;
                 if let Some(gp) = last_game_pitch {
                     let err = (pitch - gp).clamp(-1.2, 1.2);
@@ -2458,6 +2519,29 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
             };
 
             let ipd_m = (IPD_MM_X10.load(Ordering::Relaxed) as f32 * 0.0001) * world_scale();
+            if cs.eye_gaze_valid && tw > 0.05 && th > 0.05 {
+                let u = (0.5 + cs.eye_gaze_tan[0] / (2.0 * tw)).clamp(0.10, 0.90);
+                let v = (0.5 - cs.eye_gaze_tan[1] / (2.0 * th)).clamp(0.10, 0.90);
+                let cur_u = EYE_GAZE_UV_X10000[0].load(Ordering::Relaxed) as f32 * 1e-4;
+                let cur_v = EYE_GAZE_UV_X10000[1].load(Ordering::Relaxed) as f32 * 1e-4;
+                let was_live = EYE_GAZE_LIVE.swap(true, Ordering::Relaxed);
+                LAST_EYE_GAZE_MS.store(now_ms, Ordering::Relaxed);
+                // Saccade hysteresis deadzone (+/- 6% of screen): hold the DLSS subrect 100%
+                // static during fixations & micro-saccades so NGX DLSS temporal AA stays razor
+                // sharp and rock-solid, only shifting when your gaze moves > 6%!
+                if !was_live || (u - cur_u).abs() > 0.06 || (v - cur_v).abs() > 0.06 {
+                    EYE_GAZE_UV_X10000[0].store((u * 10_000.0).round() as u32, Ordering::Relaxed);
+                    EYE_GAZE_UV_X10000[1].store((v * 10_000.0).round() as u32, Ordering::Relaxed);
+                    if !was_live {
+                        vr_log(&format!("vr: live OpenXR eye tracking active (gaze_uv=[{u:.2}, {v:.2}])"));
+                    }
+                }
+            } else if EYE_GAZE_LIVE.load(Ordering::Relaxed)
+                && now_ms.saturating_sub(LAST_EYE_GAZE_MS.load(Ordering::Relaxed)) > 1500
+            {
+                // Hold last gaze through blinks (< 1.5 s); only fall back to center if untracked > 1.5 s.
+                EYE_GAZE_LIVE.store(false, Ordering::Relaxed);
+            }
             let f_eye = (eye_w as f32 * 0.5) / tw;
             let k = f_eye * ipd_m;
             let cap = (CAP_PX.load(Ordering::Relaxed) as f32) * (eye_w as f32 / 1920.0);

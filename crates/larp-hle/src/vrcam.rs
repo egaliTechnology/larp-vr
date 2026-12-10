@@ -97,8 +97,9 @@ unsafe extern "C" fn propagate_cam_frame_hook(
         //    (During normal play, `mousehook` drives GTA's camera natively so motion vectors, TAA,
         //    RTGI, and DLSS-FG stay 100% consistent!)
         let is_third_person = !crate::firstperson::on();
+        let in_vehicle = crate::vehicle::seat() != crate::vehicle::Seat::None;
         larp_gpu::vr::set_third_person_active(is_third_person);
-        larp_gpu::vr::set_in_vehicle(crate::vehicle::seat() != crate::vehicle::Seat::None);
+        larp_gpu::vr::set_in_vehicle(in_vehicle);
         let (hd, six_dof_off) = if larp_gpu::vr::stereo_synced() && larp_gpu::vr::synced_freeze_active() {
             // Pass 1 (Right eye, `dt = 0`): reuse Pass 0's exact head orientation & 6DoF offset
             // so Left and Right eyes share the identical pose `Q_0` (zero Right-eye ATW judder!).
@@ -200,15 +201,18 @@ unsafe extern "C" fn propagate_cam_frame_hook(
             }
             larp_gpu::vr::set_aim_reticle(None);
 
-            if is_third_person {
+            if is_third_person || in_vehicle {
                 *FP_ANCHOR.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 larp_gpu::vr::set_cam_residual(0.0, 0.0);
-                // In Third-Person VR (when NOT aiming), rotate the camera IN PLACE around its own
-                // vantage point `f[3]` by exact 1:1 head `(yaw, pitch)` instead of orbiting on a stick
-                // boom arm, while preserving GTA's vertical stick pitch (`f[1][2].asin()`).
-                // While aiming (`third_person_aiming()`), keep `f[0..3]` aligned with GTA's real aim
-                // camera so the aiming reticle and bullet trajectory match 100%!
-                if !larp_gpu::vr::third_person_aiming() {
+                // In Third-Person VR (when NOT aiming) OR First-Person inside a vehicle:
+                // rotate GTA's camera basis IN PLACE around its own vantage point `f[3]` by exact
+                // 1:1 head `(yaw, pitch)`. In vehicles, GTA's native cockpit camera turns with the
+                // car, so rotating relative to `f[0..3]` turns your view automatically with the
+                // car while still allowing full 1:1 VR head look around the cabin (and without
+                // `mousehook` fighting the vehicle's heading).
+                // While aiming in third-person (`third_person_aiming()`), keep `f[0..3]` aligned
+                // with GTA's real aim camera so the aiming reticle and bullet trajectory match 100%!
+                if in_vehicle || !larp_gpu::vr::third_person_aiming() {
                     if let Some(basis) = tp_in_place_basis(f) {
                         f[0] = basis[0];
                         f[1] = basis[1];

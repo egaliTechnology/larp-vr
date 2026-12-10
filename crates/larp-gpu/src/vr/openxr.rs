@@ -199,6 +199,7 @@ pub struct XrRect2Di {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct XrApplicationInfo {
     applicationName: [c_char; 128],
     applicationVersion: u32,
@@ -742,6 +743,9 @@ pub struct VrControllerState {
     pub right_pos_valid: bool,
     pub right_aim_quat: XrQuaternionf,
     pub right_aim_valid: bool,
+    /// Head-local eye gaze tangent `(tx, ty)` (`+X` right, `+Y` up) from `XR_EXT_eye_gaze_interaction`.
+    pub eye_gaze_tan: [f32; 2],
+    pub eye_gaze_valid: bool,
 }
 
 struct ControllerActions {
@@ -763,6 +767,8 @@ struct ControllerActions {
     right_pose: XrAction,
     left_space: XrSpace,
     right_space: XrSpace,
+    eye_gaze_pose: XrAction,
+    eye_gaze_space: XrSpace,
 }
 
 /// Live OpenXR D3D12 session.
@@ -772,6 +778,7 @@ pub struct OpenXrSession {
     system_id: XrSystemId,
     session: XrSession,
     space: XrSpace,
+    view_space: XrSpace,
     fns: Functions,
     actions: Option<ControllerActions>,
     pub eyes: [EyeSwapchain; 2],
@@ -813,23 +820,43 @@ impl OpenXrSession {
         copy_cstr(&mut app_info.engineName, b"larp");
 
         let ext_d3d12 = CString::new("XR_KHR_D3D12_enable").unwrap();
-        let ext_ptrs = [ext_d3d12.as_ptr()];
-        let ici = XrInstanceCreateInfo {
+        let ext_eye_gaze = CString::new("XR_EXT_eye_gaze_interaction").unwrap();
+        let ext_with_eye = [ext_d3d12.as_ptr(), ext_eye_gaze.as_ptr()];
+        let ext_base = [ext_d3d12.as_ptr()];
+        let mut instance: XrInstance = XR_NULL_HANDLE;
+        let mut eye_gaze_ext = true;
+        let ici_eye = XrInstanceCreateInfo {
             ty: XR_TYPE_INSTANCE_CREATE_INFO,
             next: ptr::null(),
             createFlags: 0,
             applicationInfo: app_info,
             enabledApiLayerCount: 0,
             enabledApiLayerNames: ptr::null(),
-            enabledExtensionCount: ext_ptrs.len() as u32,
-            enabledExtensionNames: ext_ptrs.as_ptr(),
+            enabledExtensionCount: ext_with_eye.len() as u32,
+            enabledExtensionNames: ext_with_eye.as_ptr(),
         };
-
-        let mut instance: XrInstance = XR_NULL_HANDLE;
-        let r = unsafe { create_instance(&ici, &mut instance) };
+        let mut r = unsafe { create_instance(&ici_eye, &mut instance) };
+        if !xr_succeeded(r) || instance == XR_NULL_HANDLE {
+            eye_gaze_ext = false;
+            instance = XR_NULL_HANDLE;
+            let ici = XrInstanceCreateInfo {
+                ty: XR_TYPE_INSTANCE_CREATE_INFO,
+                next: ptr::null(),
+                createFlags: 0,
+                applicationInfo: app_info,
+                enabledApiLayerCount: 0,
+                enabledApiLayerNames: ptr::null(),
+                enabledExtensionCount: ext_base.len() as u32,
+                enabledExtensionNames: ext_base.as_ptr(),
+            };
+            r = unsafe { create_instance(&ici, &mut instance) };
+        }
         if !xr_succeeded(r) || instance == XR_NULL_HANDLE {
             unsafe { FreeLibrary(module) };
             return Err(format!("xrCreateInstance failed (XrResult={r}); is SteamVR / OpenXR runtime running?"));
+        }
+        if eye_gaze_ext {
+            super::vr_log("vr: OpenXR XR_EXT_eye_gaze_interaction enabled (dynamic eye-tracked foveation ready)");
         }
 
         let load_all = || -> Result<Functions, String> {
@@ -949,6 +976,20 @@ impl OpenXrSession {
                 FreeLibrary(module);
             }
             return Err(format!("xrCreateReferenceSpace(LOCAL) failed (XrResult={r})"));
+        }
+        // Create head-locked VIEW reference space (`XR_REFERENCE_SPACE_TYPE_VIEW = 1`) for eye gaze.
+        let mut view_space: XrSpace = XR_NULL_HANDLE;
+        if eye_gaze_ext {
+            let vsci = XrReferenceSpaceCreateInfo {
+                ty: XR_TYPE_REFERENCE_SPACE_CREATE_INFO,
+                next: ptr::null(),
+                referenceSpaceType: 1, // XR_REFERENCE_SPACE_TYPE_VIEW
+                poseInReferenceSpace: XrPosef::IDENTITY,
+            };
+            let vr = unsafe { (fns.create_reference_space)(session, &vsci, &mut view_space) };
+            if !xr_succeeded(vr) {
+                view_space = XR_NULL_HANDLE;
+            }
         }
 
         // Query recommended stereo eye dimensions.
@@ -1138,7 +1179,7 @@ impl OpenXrSession {
             }
         };
 
-        let actions = match init_controller_actions(&fns, instance, session) {
+        let actions = match init_controller_actions(&fns, instance, session, eye_gaze_ext) {
             Ok(a) => {
                 super::vr_log("vr: OpenXR controller actions attached (Touch / Index / WMR / Vive)");
                 Some(a)
@@ -1156,6 +1197,7 @@ impl OpenXrSession {
             uav = left.uav_capable,
             images = left.images.len(),
             controllers = actions.is_some(),
+            eye_tracking = eye_gaze_ext,
             "vr: OpenXR D3D12 session initialized"
         );
 
@@ -1165,6 +1207,7 @@ impl OpenXrSession {
             system_id,
             session,
             space,
+            view_space,
             fns,
             actions,
             eyes: [left, right],
@@ -1514,6 +1557,36 @@ impl OpenXrSession {
         let menu = get_b(a.btn_menu);
         let (left_pose, left_pos_valid, _) = locate(a.left_space);
         let (right_pose, right_pos_valid, right_aim_valid) = locate(a.right_space);
+        let (eye_gaze_tan, eye_gaze_valid) = if a.eye_gaze_space != XR_NULL_HANDLE
+            && self.view_space != XR_NULL_HANDLE
+            && display_time != 0
+        {
+            let mut loc = XrSpaceLocation {
+                ty: XR_TYPE_SPACE_LOCATION,
+                next: ptr::null_mut(),
+                locationFlags: 0,
+                pose: XrPosef::IDENTITY,
+            };
+            if xr_succeeded(unsafe {
+                (self.fns.locate_space)(a.eye_gaze_space, self.view_space, display_time, &mut loc)
+            }) && (loc.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) != 0
+            {
+                // Rotate head-forward `(0, 0, -1)` by `loc.pose.orientation` in VIEW space.
+                let q = loc.pose.orientation;
+                let gx = -2.0 * (q.x * q.z + q.w * q.y);
+                let gy = -2.0 * (q.y * q.z - q.w * q.x);
+                let gz = -(1.0 - 2.0 * (q.x * q.x + q.y * q.y));
+                if gz < -0.15 && gx.is_finite() && gy.is_finite() {
+                    ([(gx / -gz).clamp(-1.5, 1.5), (gy / -gz).clamp(-1.5, 1.5)], true)
+                } else {
+                    ([0.0, 0.0], false)
+                }
+            } else {
+                ([0.0, 0.0], false)
+            }
+        } else {
+            ([0.0, 0.0], false)
+        };
 
         VrControllerState {
             active: any_active.get(),
@@ -1538,6 +1611,8 @@ impl OpenXrSession {
             right_pos_valid,
             right_aim_quat: right_pose.orientation,
             right_aim_valid,
+            eye_gaze_tan,
+            eye_gaze_valid,
         }
     }
 }
@@ -1553,6 +1628,7 @@ fn init_controller_actions(
     fns: &Functions,
     instance: XrInstance,
     session: XrSession,
+    eye_gaze_ext: bool,
 ) -> Result<ControllerActions, String> {
     let mut set_ci = XrActionSetCreateInfo {
         ty: XR_TYPE_ACTION_SET_CREATE_INFO,
@@ -1612,6 +1688,14 @@ fn init_controller_actions(
         let right_pose = make_action(b"right_pose", b"Right Hand Aim Pose", XR_ACTION_TYPE_POSE_INPUT)?;
         let left_space = make_space(left_pose, "left_pose");
         let right_space = make_space(right_pose, "right_pose");
+        let (eye_gaze_pose, eye_gaze_space) = if eye_gaze_ext {
+            match make_action(b"eye_gaze_pose", b"Eye Gaze Pose", XR_ACTION_TYPE_POSE_INPUT) {
+                Ok(act) => (act, make_space(act, "eye_gaze_pose")),
+                Err(_) => (XR_NULL_HANDLE, XR_NULL_HANDLE),
+            }
+        } else {
+            (XR_NULL_HANDLE, XR_NULL_HANDLE)
+        };
         let a = ControllerActions {
             set,
             left_stick: make_action(b"left_stick", b"Left Stick", XR_ACTION_TYPE_VECTOR2F_INPUT)?,
@@ -1631,6 +1715,8 @@ fn init_controller_actions(
             right_pose,
             left_space,
             right_space,
+            eye_gaze_pose,
+            eye_gaze_space,
         };
 
         let suggest = |profile: &str, pairs: &[(XrAction, &str)]| {
@@ -1730,6 +1816,12 @@ fn init_controller_actions(
             (a.right_pose, "/user/hand/right/input/aim/pose"),
         ]);
 
+        if a.eye_gaze_pose != XR_NULL_HANDLE {
+            suggest("/interaction_profiles/ext/eye_gaze_interaction", &[
+                (a.eye_gaze_pose, "/user/eyes_ext/input/gaze_ext/pose"),
+            ]);
+        }
+
         let attach = XrSessionActionSetsAttachInfo {
             ty: XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO,
             next: ptr::null(),
@@ -1768,9 +1860,15 @@ impl Drop for OpenXrSession {
                 if a.right_space != XR_NULL_HANDLE {
                     let _ = (self.fns.destroy_space)(a.right_space);
                 }
+                if a.eye_gaze_space != XR_NULL_HANDLE {
+                    let _ = (self.fns.destroy_space)(a.eye_gaze_space);
+                }
                 if a.set != XR_NULL_HANDLE {
                     let _ = (self.fns.destroy_action_set)(a.set);
                 }
+            }
+            if self.view_space != XR_NULL_HANDLE {
+                let _ = (self.fns.destroy_space)(self.view_space);
             }
             if self.space != XR_NULL_HANDLE {
                 let _ = (self.fns.destroy_space)(self.space);

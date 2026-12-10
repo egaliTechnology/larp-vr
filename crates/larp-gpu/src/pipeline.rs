@@ -671,12 +671,47 @@ pub(crate) fn is_skipped(this: This) -> bool {
     if crate::vr::active() {
         // Disable Depth of Field completely in VR: skip DoF blur passes and pixel DoF composites
         // (compute `CS_Composite` is cleanly replaced by `CS_SkipComposite` in `host_pipeline`).
-        return shaders.iter().any(|s| {
+        if shaders.iter().any(|s| {
             crate::dof::program(&s.hash).is_some_and(|p| {
                 matches!(p.role, crate::dof::Role::Blur)
                     || (p.stage == "pixel" && matches!(p.role, crate::dof::Role::Composite))
             })
-        });
+        }) {
+            return true;
+        }
+        // Live VR Ray Tracing mode toggle (`F10 -> VR -> Ray Tracing`):
+        //   0 = Full (Console Default)
+        //   1 = No RT Reflections (fixes blown-out white indoor speculars + boosts FPS)
+        //   2 = GI Only (skips RT Reflections + RT Shadows, keeps RTGI)
+        //   3 = Off (skips all 13 RT BVH-walking shaders)
+        let rt = crate::vr::rt_mode();
+        if rt != 0 {
+            const RT_REFL: [&str; 3] = [
+                "6d7fe7745ab9c6d8", // RaytraceVBuffer_RayBinning_ShaderBinning_Mixed_WithFar
+                "3592426e3e9142d8", // Primary_GatherVBuffer_WithFar
+                "36f04a4ed0ad1d9b", // GatherAlphaVBuffer_WithFar
+            ];
+            const RT_SHADOWS: [&str; 7] = [
+                "0873f80dd84a3c5c", // RaytraceShadows_Mixed
+                "17829ac71aab4e8d", // RTDistantShadowTraceTemporalUpsample4X32_Tiled
+                "32ed072b9f845048", // LaserLightShadowRaytracing
+                "559d9f0184e15fe3", // TraceShadowRays_Checkerboard
+                "a1b20bc47e3c9597", // RTDistantShadowTrace32_Tiled
+                "afeea48bbb9913ad", // RTDistantShadowTraceLeakPlugTemporalUpsample4X32_Tiled
+                "e8c962358d862e3f", // RTDistantShadowTraceLeakPlug32_Tiled
+            ];
+            const RT_GI: [&str; 3] = [
+                "f22a76fcb967ee59", // ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning_WithFar
+                "b58eb3ca6ee46427", // IrradianceCache_GatherVBuffer_WithFar
+                "f607780aa8e502d0", // IrradianceCache_ShadowTrace_WithFar
+            ];
+            return shaders.iter().any(|s| {
+                let h = s.hash.as_str();
+                RT_REFL.contains(&h)
+                    || (rt >= 2 && RT_SHADOWS.contains(&h))
+                    || (rt >= 3 && RT_GI.contains(&h))
+            });
+        }
     }
     false
 }

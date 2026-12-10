@@ -918,12 +918,12 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     };
     let Some(copies) = input_copies(depth, vectors) else { return };
     const COPY_SOURCE: u32 = 0x800;
-    // Skip redundant 32 MB GPU copies + barriers on GTA VI's main graphics queue:
-    // - When FG is OFF in VR, skip BOTH `copies.depth` and `copies.vectors` (64 MB/frame saved!).
-    // - When VR Optical Flow (OFA) is active in Synced/AER, NGX zeros MvecScaleX/Y so skip `copies.vectors` (32 MB/frame saved!).
-    let vr_ofa = vr_active && crate::vr::ofxr_use_optical_flow();
+    // Skip redundant 64 MB GPU copies + barriers when FrameGen is OFF in VR.
+    // When FrameGen IS active, ALWAYS copy `copies.vectors` even in VR OFA mode (`MvecScale = 0`):
+    // leaving `copies.vectors` uninitialized can leave NaN/Inf VRAM bits (`NaN * 0.0 = NaN` in GPU
+    // shaders), causing NGX DLSS-FG to abort optical-flow interpolation and fall back to `Q_{N-1}`!
     let copy_fg_depth = fg_active;
-    let copy_fg_vectors = fg_active && !vr_ofa;
+    let copy_fg_vectors = fg_active;
     let vr_needs_depth = vr_active && crate::vr::needs_depth_copy();
     if copy_fg_depth || vr_needs_depth {
         crate::list::uses(list, d.depth, COPY_SOURCE);
@@ -1510,7 +1510,7 @@ impl Presenting {
         // Fast VR-only path: when Desktop Mirror throttling is enabled in VR (and F10 overlay is
         // closed), skip the full-res desktop swapchain blit + `Present()` on ~97% of frames and
         // hand `source` + `over` directly to VR (still refreshing the desktop window at ~2 Hz).
-        if crate::vr::active() && !crate::overlay::shown() && crate::vr::should_skip_desktop_present() {
+        if crate::vr::active() && !crate::overlay::menu_shown() && crate::vr::should_skip_desktop_present() {
             let (fg_age_ms, fg_frac) = match shown {
                 Shown::Kept => (0, 1.0f32),
                 Shown::Generated(i) => {
@@ -1530,6 +1530,7 @@ impl Presenting {
             });
             let ui = pictures.over.first().map(|(p, _)| (p, OVER_REST));
             crate::vr::submit_frame_eye(host, source, PICTURE_REST, ui, DXGI_FORMAT(pictures.made_for.2), fg_age_ms, fg_frac, eye_opt, exact_q);
+            crate::overlay::perf::presented();
             PRESENTED.fetch_add(1, Relaxed);
             return;
         }
@@ -1603,7 +1604,7 @@ impl Presenting {
                         qc
                     }
                 });
-                if !crate::overlay::shown() {
+                if !crate::overlay::menu_shown() {
                     // Always pass the clean 3D frame (`source`) + separate `ui` plane to VR
                     // whenever the F10 overlay is closed (even if `own == size`), so the 2 Hz
                     // desktop mirror tick never bakes UI or cinematic black bars into `&back`
@@ -2303,7 +2304,11 @@ pub(crate) fn present(
     let earlier = p.earlier[eye].unwrap_or(view);
     if crate::vr::active() {
         let qc = crate::vr::lookup_near_pose(view.near);
-        let qp = crate::vr::lookup_near_pose(earlier.near).or(qc);
+        let qp = if reset {
+            qc
+        } else {
+            crate::vr::lookup_near_pose(earlier.near).or(qc)
+        };
         p.pose_q[eye] = match (qp, qc) {
             (Some(a), Some(b)) => Some((a, b)),
             _ => None,
@@ -2323,11 +2328,13 @@ pub(crate) fn present(
     crate::hudless::note_separate_over_plane(!over.is_empty());
     let hudless = if over.is_empty() { hudless } else { None };
     // In Synced Sequential with Desktop Mirror throttled, Pass 1 (Right eye) never reads
-    // `pictures[1].over` in VR (`aer_pair` locks to Pass 0 `fl.ui`), saving a 33 MB GPU copy!
+    // `pictures[1].over` during live 3D stereo gameplay (`aer_pair` locks to Pass 0 `fl.ui`),
+    // saving a 33 MB GPU copy — but ALWAYS copy `over` in pause/settings menus (`!camera_hook_recently_live()`)!
     let copy_over = !(vr_true
         && crate::vr::stereo_synced()
         && eye == 1
-        && !crate::overlay::shown()
+        && crate::vr::camera_hook_recently_live()
+        && !crate::overlay::menu_shown()
         && crate::vr::throttle_desktop_mirror());
     let ran = p.run(host, CARD_KEPT, |list, zones| {
         if feature.is_none() {

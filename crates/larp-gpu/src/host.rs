@@ -17333,7 +17333,7 @@ impl Host {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
             }
             if crate::vr::active() {
-                if !overlay_shown {
+                if !crate::overlay::menu_shown() {
                     let (mut pre, mut post) = crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_SOURCE);
                     let ui = over.first().map(|plane| {
                         let (upre, upost) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_COPY_SOURCE);
@@ -17359,6 +17359,8 @@ impl Host {
                 if flown != 0 {
                     present_ahead(flown, air, called.elapsed());
                 }
+            } else {
+                crate::overlay::perf::presented();
             }
             p.meter.frame(p.hwnd);
             #[cfg(feature = "diagnostics")]

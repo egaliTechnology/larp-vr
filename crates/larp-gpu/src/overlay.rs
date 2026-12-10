@@ -244,9 +244,21 @@ pub(crate) fn hide_top() {
     take_away(Place::Top);
 }
 
-/// Whether a panel is to be drawn.
+/// Whether any panel is to be drawn.
 pub(crate) fn shown() -> bool {
     SHOWN.load(Ordering::Acquire)
+}
+
+/// Whether the interactive center settings menu (`F10`, `Place::Middle`) is open.
+/// In VR, only `menu_shown()` switches to the floating menu screen; the performance overlay
+/// (`Place::Corner`) and pipeline progress (`Place::Top`) stay in full head-tracked 3D VR!
+pub(crate) fn menu_shown() -> bool {
+    SLOTS[Place::Middle as usize].shown.load(Ordering::Acquire)
+}
+
+/// Whether a non-menu HUD overlay (Performance Overlay or Pipeline Progress) is shown.
+pub(crate) fn hud_only_shown() -> bool {
+    shown() && !menu_shown()
 }
 
 /// A cell of the grid before scaling: the smoothed glyph (10 x 18) and a
@@ -716,7 +728,7 @@ fn squeeze_of(width: u32, height: u32) -> (u32, u32) {
     }
 }
 
-pub(crate) use copy::record;
+pub(crate) use copy::{record, record_vr_hud};
 
 /// A painted picture blended over the back buffer by each pixel's alpha:
 /// one triangle whose pixel shader reads the picture from an upload
@@ -974,7 +986,28 @@ mod copy {
         let buffers: Vec<ID3D12Resource> = PLACES
             .iter()
             .filter(|&&place| SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire))
-            .filter_map(|&place| record_one(host, list, back, format, texel, width, height, place))
+            .filter_map(|&place| record_one(host, list, back, format, texel, width, height, place, false))
+            .collect();
+        (!buffers.is_empty()).then_some(buffers)
+    }
+
+    /// Records ONLY the non-menu HUD overlays (`Place::Corner` performance overlay & `Place::Top`
+    /// pipeline banner) directly into a VR frame copy texture (`back`, in `COPY_DEST` state),
+    /// inset inward by `vr::hud_scale()` so the FPS/GPU/CPU overlay sits comfortably inside the
+    /// VR headset's FOV sweet spot while keeping full head-tracked 3D VR active!
+    pub(crate) fn record_vr_hud(
+        host: &crate::host::Host,
+        list: &ID3D12GraphicsCommandList,
+        back: &ID3D12Resource,
+        format: DXGI_FORMAT,
+        width: u32,
+        height: u32,
+    ) -> Option<Vec<ID3D12Resource>> {
+        let texel = texel(format)?;
+        let buffers: Vec<ID3D12Resource> = [Place::Corner, Place::Top]
+            .iter()
+            .filter(|&&place| SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire))
+            .filter_map(|&place| record_one(host, list, back, format, texel, width, height, place, true))
             .collect();
         (!buffers.is_empty()).then_some(buffers)
     }
@@ -990,6 +1023,7 @@ mod copy {
         width: u32,
         height: u32,
         place: Place,
+        vr_inset: bool,
     ) -> Option<ID3D12Resource> {
         let mut drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
         let sq = squeeze_of(width, height);
@@ -1035,7 +1069,7 @@ mod copy {
                 d.number = number;
                 d.inset = 0;
                 d.blend = true;
-                return blended(host, list, back, format, width, height, d, place);
+                return blended(host, list, back, format, width, height, d, place, vr_inset);
             }
             d.blend = false;
             let pitch = (picture.width as u64 * texel.bytes() as u64)
@@ -1059,7 +1093,7 @@ mod copy {
             d.inset = inset;
         }
         if d.blend {
-            return blended(host, list, back, format, width, height, d, place);
+            return blended(host, list, back, format, width, height, d, place, vr_inset);
         }
         let (buffer, footprint) = d.buffer.as_ref()?;
         let f = footprint.Footprint;
@@ -1067,10 +1101,14 @@ mod copy {
         if f.Width + inset > width || f.Height + inset > height {
             return None;
         }
-        let (x, y) = match place {
-            Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
-            Place::Corner => super::panels::place((f.Width, f.Height), (width, height), inset),
-            Place::Top => ((width - f.Width) / 2, inset),
+        let (x, y) = if vr_inset {
+            vr_place(place, (f.Width, f.Height), (width, height), inset)
+        } else {
+            match place {
+                Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
+                Place::Corner => super::panels::place((f.Width, f.Height), (width, height), inset),
+                Place::Top => ((width - f.Width) / 2, inset),
+            }
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
@@ -1091,7 +1129,28 @@ mod copy {
         Some(buffer.clone())
     }
 
+    /// Positions a HUD panel (`Corner` performance overlay or `Top` banner) inside the VR FOV
+    /// sweet spot using `vr::hud_scale()` so it is easily readable inside the headset.
+    fn vr_place(place: Place, panel: (u32, u32), output: (u32, u32), inset: u32) -> (u32, u32) {
+        let s = crate::vr::hud_scale().clamp(0.50, 1.0);
+        let pad_x = ((output.0 as f32) * (1.0 - s) * 0.5).round() as u32;
+        let pad_y = ((output.1 as f32) * (1.0 - s) * 0.5).round() as u32;
+        let max_x = output.0.saturating_sub(panel.0);
+        let max_y = output.1.saturating_sub(panel.1);
+        match place {
+            Place::Corner => {
+                let (bx, by) = super::panels::place(panel, output, inset);
+                let x = if bx < output.0 / 2 { (bx + pad_x).min(max_x) } else { bx.saturating_sub(pad_x) };
+                let y = if by < output.1 / 2 { (by + pad_y).min(max_y) } else { by.saturating_sub(pad_y) };
+                (x, y)
+            }
+            Place::Top => ((output.0.saturating_sub(panel.0)) / 2, (inset + pad_y).min(max_y)),
+            Place::Middle => ((output.0.saturating_sub(panel.0)) / 2, (output.1.saturating_sub(panel.1)) / 2),
+        }
+    }
+
     /// The painted picture in `d`, blended over the middle of the output.
+    #[allow(clippy::too_many_arguments)]
     fn blended(
         host: &crate::host::Host,
         list: &ID3D12GraphicsCommandList,
@@ -1101,15 +1160,20 @@ mod copy {
         height: u32,
         d: &Drawn,
         place: Place,
+        vr_inset: bool,
     ) -> Option<ID3D12Resource> {
         let (buffer, footprint) = d.buffer.as_ref()?;
         let f = footprint.Footprint;
         if f.Width > width || f.Height > height {
             return None;
         }
-        let at = match place {
-            Place::Corner => super::panels::place((f.Width, f.Height), (width, height), (14 * height).div_ceil(941)),
-            _ => ((width - f.Width) / 2, (height - f.Height) / 2),
+        let at = if vr_inset {
+            vr_place(place, (f.Width, f.Height), (width, height), (14 * height).div_ceil(941))
+        } else {
+            match place {
+                Place::Corner => super::panels::place((f.Width, f.Height), (width, height), (14 * height).div_ceil(941)),
+                _ => ((width - f.Width) / 2, (height - f.Height) / 2),
+            }
         };
         super::blend::draw(host, list, back, format, (width, height), buffer, f.RowPitch, at, (f.Width, f.Height))
             .then(|| buffer.clone())

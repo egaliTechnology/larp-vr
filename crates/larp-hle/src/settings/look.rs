@@ -89,6 +89,8 @@ pub(super) enum VrOpt {
     NoNudity,
     HudScale,
     ThrottleMirror,
+    FoveatedDlss,
+    RayTracing,
 }
 
 const VR_HFOV_CLAMP_STEPS: &[u32] = &[0, 115, 110, 105, 100, 95, 90, 85, 80, 75, 70];
@@ -103,6 +105,7 @@ const VR_FADE_STEPS: &[f32] = &[0.0, 1.5, 3.0, 5.0, 8.0];
 const VR_DEAD_STEPS: &[f32] = &[0.0, 0.2, 0.5, 1.0, 1.5];
 const VR_GAIN_STEPS: &[f32] = &[1.00, 1.25, 1.40, 1.50, 1.60, 1.70, 1.75, 1.85, 2.00, 2.25, 2.50];
 const VR_HUD_SCALE_STEPS: &[f32] = &[0.50, 0.56, 0.62, 0.68, 0.75, 0.82, 0.90, 1.00];
+const VR_FOVEATED_DLSS_STEPS: &[u32] = &[100, 75, 65, 55, 45, 35, 25];
 
 fn nearest_f32(steps: &[f32], val: f32) -> usize {
     steps
@@ -143,6 +146,8 @@ fn vr_values(opt: VrOpt) -> Option<(usize, usize)> {
         VrOpt::NoNudity => Some((2, usize::from(crate::modesty::enabled()))),
         VrOpt::HudScale => Some((VR_HUD_SCALE_STEPS.len(), nearest_f32(VR_HUD_SCALE_STEPS, vr::hud_scale()))),
         VrOpt::ThrottleMirror => Some((2, usize::from(vr::throttle_desktop_mirror()))),
+        VrOpt::FoveatedDlss => Some((VR_FOVEATED_DLSS_STEPS.len(), nearest_u32(VR_FOVEATED_DLSS_STEPS, vr::foveated_dlss_pct()))),
+        VrOpt::RayTracing => Some((4, (vr::rt_mode() as usize).min(3))),
     }
 }
 
@@ -176,6 +181,8 @@ fn vr_set(opt: VrOpt, to: usize) {
         VrOpt::NoNudity => crate::modesty::set_enabled(to != 0),
         VrOpt::HudScale => vr::set_hud_scale(VR_HUD_SCALE_STEPS[to.min(VR_HUD_SCALE_STEPS.len() - 1)]),
         VrOpt::ThrottleMirror => vr::set_throttle_desktop_mirror(to != 0),
+        VrOpt::FoveatedDlss => vr::set_foveated_dlss_pct(VR_FOVEATED_DLSS_STEPS[to.min(VR_FOVEATED_DLSS_STEPS.len() - 1)]),
+        VrOpt::RayTracing => vr::set_rt_mode(to as u32),
     }
     if opt != VrOpt::Recenter {
         vr::save_settings();
@@ -208,6 +215,8 @@ fn vr_default_idx(opt: VrOpt) -> usize {
         VrOpt::NoNudity => 0,
         VrOpt::HudScale => nearest_f32(VR_HUD_SCALE_STEPS, 0.68),
         VrOpt::ThrottleMirror => 1,
+        VrOpt::FoveatedDlss => nearest_u32(VR_FOVEATED_DLSS_STEPS, 100),
+        VrOpt::RayTracing => 0,
     }
 }
 
@@ -274,6 +283,21 @@ fn vr_choice_labels(opt: VrOpt) -> Vec<String> {
             .map(|&v| if v >= 0.99 { "100% (Full Edges)".into() } else { format!("{:.0}% (Centered)", v * 100.0) })
             .collect(),
         VrOpt::ThrottleMirror => vec!["Full Rate".into(), "Throttled (VR Perf)".into()],
+        VrOpt::FoveatedDlss => vec![
+            "Off (100% Full)".into(),
+            "Quality (75% Center)".into(),
+            "Balanced (65% Center)".into(),
+            "Performance (55% Center)".into(),
+            "Aggressive (45% Center)".into(),
+            "Ultra (35% — Eye-Tracked)".into(),
+            "Extreme (25% — Eye-Tracked)".into(),
+        ],
+        VrOpt::RayTracing => vec![
+            "Full (Console Default)".into(),
+            "No RT Reflections".into(),
+            "GI Only (No Refl / Shadows)".into(),
+            "Off (All RT Disabled)".into(),
+        ],
     }
 }
 
@@ -374,6 +398,14 @@ fn vr_label_and_about(opt: VrOpt) -> (&'static str, &'static str) {
         VrOpt::ThrottleMirror => (
             "Desktop Mirror (VR Perf)",
             "Throttles the desktop monitor mirror to ~2 Hz while playing in VR (always full-rate when F10 menu is open) to save GPU copy and DWM overhead.",
+        ),
+        VrOpt::FoveatedDlss => (
+            "Foveated DLSS (Cheeky)",
+            "Runs DLSS Super Resolution only on the sharp center subrect and uses fast feathered bilinear upscaling on the periphery (cuts DLSS-SR GPU cost by 45-80%).",
+        ),
+        VrOpt::RayTracing => (
+            "Ray Tracing (Live)",
+            "Live toggle for GTA VI's ray-tracing compute passes: disable RT Reflections to fix blown-out white indoor reflections & boost FPS, or GI Only / Off for maximum performance.",
         ),
     }
 }
@@ -579,6 +611,8 @@ fn tabs(s: &State) -> Vec<Tab> {
                         items: vec![
                             Item::Vr(VrOpt::HudScale),
                             Item::Vr(VrOpt::ThrottleMirror),
+                            Item::Vr(VrOpt::FoveatedDlss),
+                            Item::Vr(VrOpt::RayTracing),
                             Item::Vr(VrOpt::ContentFilter),
                             Item::Vr(VrOpt::NoNudity),
                             Item::Vr(VrOpt::Sharpening),

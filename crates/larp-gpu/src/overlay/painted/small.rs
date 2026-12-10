@@ -26,6 +26,14 @@ pub(super) fn paint(s: &Snapshot, height: u32) -> Canvas {
         parts.push(("FG".into(), 400, O_LABEL));
         parts.push((format!("{:.0}", s.screen_fps), 600, O_CYAN));
     }
+    if crate::vr::active() {
+        let fov_pct = crate::vr::foveated_dlss_pct();
+        if fov_pct < 100 {
+            let label = if crate::vr::eye_gaze_uv().1 { "ET-FOV" } else { "FOV" };
+            parts.push((label.into(), 400, O_LABEL));
+            parts.push((format!("{fov_pct}%"), 600, O_CYAN));
+        }
+    }
     if panels::shows(Part::SmallDetail) {
         parts.push((format!("{:.1}", s.frame_ms), 600, O_WHITE));
         parts.push(("ms".into(), 400, O_LABEL));
@@ -45,6 +53,8 @@ pub(super) fn paint(s: &Snapshot, height: u32) -> Canvas {
             } else if p.1 == 600
                 && parts[i - 1].1 == 400
                 && parts[i - 1].0 != "FG"
+                && parts[i - 1].0 != "FOV"
+                && parts[i - 1].0 != "ET-FOV"
                 && parts[i - 1].0 != "1%"
             {
                 14.0

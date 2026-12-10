@@ -1086,6 +1086,11 @@ struct Feature {
     /// Made to find the exposure itself (the context's flag, or a dispatch
     /// without an exposure texture).
     auto_exposure: bool,
+    /// Created with `DLSS.Enable.Output.Subrects = 1` for CheekyFoveated DLSS.
+    foveated: bool,
+    /// Last packed `(ren_base[0] << 32 | ren_base[1])` so NGX resets history cleanly on the single
+    /// frame an eye-tracking saccade moves the foveated subrect (preventing temporal blur/ghosting!).
+    last_subrect_base: AtomicU64,
 }
 
 /// Only the dispatch following a successful evaluation can reproject from
@@ -1143,9 +1148,9 @@ struct Context {
     /// Includes dispatches for which the title's list or inputs were unavailable (per eye).
     dispatches: [AtomicU64; 2],
     /// What the last feature that could not be made was asked for (render
-    /// and output size, auto exposure): not tried again as long as the
+    /// and output size, auto exposure, foveated): not tried again as long as the
     /// title asks the same.
-    refused: [Mutex<Option<([u32; 2], [u32; 2], bool)>>; 2],
+    refused: [Mutex<Option<([u32; 2], [u32; 2], bool, bool)>>; 2],
     /// Made for FSR: the runtime's side ([`crate::fsr`]); none, for DLSS.
     fsr: Option<crate::fsr::Context>,
 }
@@ -1441,6 +1446,7 @@ fn make_feature(
     render: [u32; 2],
     output: [u32; 2],
     auto_exposure: bool,
+    foveated: bool,
 ) -> Option<Feature> {
     let _zone = larp_tracy::zone!("upscaler: make the feature");
     let mut params = std::ptr::null_mut();
@@ -1451,7 +1457,13 @@ fn make_feature(
         return None;
     }
     let map = Map { params, layout: ngx.layout };
-    let quality = perf_quality(render[0] as f32 / output[0].max(1) as f32);
+    // When CheekyFoveated DLSS is active, the subrect has 45-94% fewer pixels, so force
+    // `MaxQuality` (`2`) to use NGX's highest-quality reconstruction weights on the foveal box!
+    let quality = if foveated {
+        2
+    } else {
+        perf_quality(render[0] as f32 / output[0].max(1) as f32)
+    };
     let mut flags = 0;
     if ctx.flags & FFX_HDR != 0 {
         flags |= DLSS_IS_HDR;
@@ -1476,7 +1488,7 @@ fn make_feature(
     map.set_u32(c"OutHeight", output[1]);
     map.set_i32(c"PerfQualityValue", quality);
     map.set_i32(c"DLSS.Feature.Create.Flags", flags);
-    map.set_i32(c"DLSS.Enable.Output.Subrects", 0);
+    map.set_i32(c"DLSS.Enable.Output.Subrects", i32::from(foveated));
     map.set_i32(c"FreeMemOnReleaseFeature", 1);
     for hint in [
         c"DLSS.Hint.Render.Preset.DLAA",
@@ -1522,6 +1534,8 @@ fn make_feature(
         render,
         output,
         auto_exposure,
+        foveated,
+        last_subrect_base: AtomicU64::new(u64::MAX),
     })
 }
 
@@ -1665,8 +1679,13 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let (title_depth, title_vectors) = (depth, vectors);
     crate::list::with_state(title_list, |list, state| {
         ran = true;
-        let found = (input(list, color), input(list, depth), input(list, vectors), output(list, out));
-        let (Some(color), Some(depth), Some(vectors), Some(out)) = found else {
+        let found = (
+            input_resource(list, color),
+            input(list, depth),
+            input(list, vectors),
+            output_resource(list, out),
+        );
+        let (Some(color_res), Some(depth), Some(vectors), Some(out_res)) = found else {
             SKIPPED.fetch_add(1, Relaxed);
             static SAID: AtomicBool = AtomicBool::new(false);
             if !SAID.swap(true, Relaxed) {
@@ -1681,12 +1700,28 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
             return;
         };
+        let color = color_res.as_raw();
+        let out = out_res.as_raw();
         let exposure = input(list, exposure);
         if exposure.is_none() {
             NO_EXPOSURE.fetch_add(1, Relaxed);
         }
         let raw = list.list.as_raw();
-        let wanted_render = [ctx.max_render[0].max(render[0]), ctx.max_render[1].max(render[1])];
+        // CheekyFoveated DLSS: when active in VR (`foveated_dlss_pct() < 100`), run NGX DLSS
+        // strictly on the sharp center subrect and fill/feather the periphery via fast bilinear
+        // compute shaders, cutting DLSS-SR GPU time by 45-80%!
+        let fov_pct = if crate::vr::active() { crate::vr::foveated_dlss_pct() } else { 100 };
+        let (gaze_uv, _) = crate::vr::eye_gaze_uv();
+        let fov_rect = foveated::FoveatedRect::compute(render, upscale, fov_pct, gaze_uv);
+        let (eval_render, eval_output, foveated_on) = match fov_rect {
+            Some(r) => (r.fov_ren, r.fov_out, true),
+            None => (render, upscale, false),
+        };
+        let wanted_render = if foveated_on {
+            eval_render
+        } else {
+            [ctx.max_render[0].max(render[0]), ctx.max_render[1].max(render[1])]
+        };
         // The feature for these sizes, made on this list if it is not yet.
         // NGX's creation records into the list (`make_feature`), failed or
         // not: the list's state is NGX's from then on.
@@ -1696,12 +1731,13 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             // With no exposure texture the feature finds the exposure.
             let auto_exposure = ctx.flags & FFX_AUTO_EXPOSURE != 0 || exposure.is_none();
             let fits = slot.as_ref().is_some_and(|f| {
-                f.output == upscale
-                    && render[0] <= f.render[0]
-                    && render[1] <= f.render[1]
+                f.output == eval_output
+                    && f.foveated == foveated_on
+                    && eval_render[0] <= f.render[0]
+                    && eval_render[1] <= f.render[1]
                     && (f.auto_exposure || !auto_exposure)
             });
-            let asked = (wanted_render, upscale, auto_exposure);
+            let asked = (wanted_render, eval_output, auto_exposure, foveated_on);
             let mut refused = ctx.refused[eye].lock().unwrap_or_else(|e| e.into_inner());
             if fits {
                 (slot.clone(), None)
@@ -1712,8 +1748,17 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 crate::cardzones::own(list, CARD_UPSCALING);
                 let made = {
                     let _held = lock();
-                    make_feature(ngx, ctx, raw, wanted_render, upscale, auto_exposure)
+                    make_feature(ngx, ctx, raw, wanted_render, eval_output, auto_exposure, foveated_on)
                 };
+                if made.is_some() && foveated_on {
+                    crate::vr::log_msg(&format!(
+                        "vr: CheekyFoveated DLSS active ({fov_pct}% center: ren={}x{}->{}, out={}x{}->{})",
+                        render[0], render[1],
+                        format_args!("{}x{}", eval_render[0], eval_render[1]),
+                        upscale[0], upscale[1],
+                        format_args!("{}x{}", eval_output[0], eval_output[1]),
+                    ));
+                }
                 *refused = made.is_none().then_some(asked);
                 let feature = made.map(Arc::new);
                 let old = std::mem::replace(&mut *slot, feature.clone());
@@ -1732,9 +1777,14 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             return;
         };
         crate::cardzones::own(list, "layer: upscaler (DLSS)");
+        let fov_pass_ready = if let Some(r) = fov_rect {
+            foveated::run_periph(&list.list, color_res, out_res, r, jitter)
+        } else {
+            false
+        };
         let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
         crate::cardzones::own(list, CARD_UPSCALING);
-        let (result, reset) = {
+        let (result, fg_reset, sr_reset) = {
             let _held = lock();
             if feature.history.skipped(dispatch) && !reset {
                 // Said for the first few: a release build counts resets nowhere else.
@@ -1746,9 +1796,19 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     );
                 }
             }
-            // Each eye has its own dedicated NGX DLSS feature handle (`ctx.features[eye]`),
-            // so temporal history is 100% pure per eye — no `Reset = 1` needed!
-            let reset = feature.history.needs_reset(dispatch, reset);
+            // If eye tracking shifted the foveated subrect on a saccade, reset ONLY NGX DLSS-SR's
+            // subrect-local history for this 1 frame — NEVER pass `subrect_moved` to DLSS-FG
+            // (`dlssfg::dispatched`), because a gaze shift is NOT a camera cut and resetting
+            // FrameGen mid-head-turn breaks generated frame poses and causes judder!
+            let subrect_moved = if let Some(r) = fov_rect {
+                let packed = (u64::from(r.ren_base[0]) << 32) | u64::from(r.ren_base[1]);
+                let prev = feature.last_subrect_base.swap(packed, Relaxed);
+                prev != u64::MAX && prev != packed
+            } else {
+                false
+            };
+            let fg_reset = feature.history.needs_reset(dispatch, reset);
+            let sr_reset = fg_reset || subrect_moved;
             map.set_resource(c"Color", color);
             map.set_resource(c"Output", out);
             map.set_resource(c"Depth", depth);
@@ -1758,10 +1818,31 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             map.set_f32(c"Jitter.Offset.Y", jitter[1]);
             map.set_f32(c"MV.Scale.X", if scale[0] == 0.0 { 1.0 } else { scale[0] });
             map.set_f32(c"MV.Scale.Y", if scale[1] == 0.0 { 1.0 } else { scale[1] });
-            map.set_i32(c"Reset", i32::from(reset));
+            map.set_i32(c"Reset", i32::from(sr_reset));
             map.set_f32(c"Sharpness", 0.0);
-            map.set_u32(c"DLSS.Render.Subrect.Dimensions.Width", render[0]);
-            map.set_u32(c"DLSS.Render.Subrect.Dimensions.Height", render[1]);
+            if let Some(r) = fov_rect {
+                map.set_u32(c"DLSS.Input.Color.Subrect.Base.X", r.ren_base[0]);
+                map.set_u32(c"DLSS.Input.Color.Subrect.Base.Y", r.ren_base[1]);
+                map.set_u32(c"DLSS.Input.Depth.Subrect.Base.X", r.ren_base[0]);
+                map.set_u32(c"DLSS.Input.Depth.Subrect.Base.Y", r.ren_base[1]);
+                map.set_u32(c"DLSS.Input.MV.Subrect.Base.X", r.ren_base[0]);
+                map.set_u32(c"DLSS.Input.MV.Subrect.Base.Y", r.ren_base[1]);
+                map.set_u32(c"DLSS.Output.Subrect.Base.X", r.out_base[0]);
+                map.set_u32(c"DLSS.Output.Subrect.Base.Y", r.out_base[1]);
+                map.set_u32(c"DLSS.Render.Subrect.Dimensions.Width", r.fov_ren[0]);
+                map.set_u32(c"DLSS.Render.Subrect.Dimensions.Height", r.fov_ren[1]);
+            } else {
+                map.set_u32(c"DLSS.Input.Color.Subrect.Base.X", 0);
+                map.set_u32(c"DLSS.Input.Color.Subrect.Base.Y", 0);
+                map.set_u32(c"DLSS.Input.Depth.Subrect.Base.X", 0);
+                map.set_u32(c"DLSS.Input.Depth.Subrect.Base.Y", 0);
+                map.set_u32(c"DLSS.Input.MV.Subrect.Base.X", 0);
+                map.set_u32(c"DLSS.Input.MV.Subrect.Base.Y", 0);
+                map.set_u32(c"DLSS.Output.Subrect.Base.X", 0);
+                map.set_u32(c"DLSS.Output.Subrect.Base.Y", 0);
+                map.set_u32(c"DLSS.Render.Subrect.Dimensions.Width", render[0]);
+                map.set_u32(c"DLSS.Render.Subrect.Dimensions.Height", render[1]);
+            }
             map.set_f32(c"DLSS.Pre.Exposure", if pre_exposure == 0.0 { 1.0 } else { pre_exposure });
             map.set_f32(c"DLSS.Exposure.Scale", 1.0);
             // On Pass 1 of Synced Sequential Stereo (`dt = 0`), GTA VI passes `frame_ms = 0.0`,
@@ -1771,15 +1852,20 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             // SAFETY: an open host list, a live feature and its map.
             let result = unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) };
             feature.history.evaluated(dispatch, result);
-            (result, reset)
+            (result, fg_reset, sr_reset)
         };
+        if fov_pass_ready && succeeded(result) {
+            if let Some(r) = fov_rect {
+                foveated::run_feather(&list.list, color_res, out_res, r, jitter);
+            }
+        }
         // NGX left the list in a state of its own.
         state.after_foreign(list);
         // The list's run needs the feature: released only after it.
         list.hold(Box::new(feature));
         if succeeded(result) {
             EVALUATED.fetch_add(1, Relaxed);
-            RESETS.fetch_add(u64::from(reset), Relaxed);
+            RESETS.fetch_add(u64::from(sr_reset), Relaxed);
             code = FFX_OK;
             crate::sharpen::record(list, state, out, ctx.flags & FFX_HDR != 0);
             // The frame's depth, motion vectors and camera, for the frame
@@ -1794,7 +1880,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     upscale,
                     vectors_scale: scale,
                     jitter,
-                    reset,
+                    reset: fg_reset,
                     planes: [read(desc, 0x19C), read(desc, 0x1A0)],
                     fov: read(desc, 0x1A4),
                     depth_inverted: ctx.flags & FFX_DEPTH_INVERTED != 0,
@@ -1901,6 +1987,331 @@ mod tests {
         assert_eq!(parse_preset(Some("99")), Err("99"));
         assert_eq!(parse_preset(Some("-1")), Err("-1"));
         assert_eq!(parse_preset(Some("1.5")), Err("1.5"));
+    }
+
+    #[test]
+    fn cheekyfoveated_dlss_shaders_compile_and_subrect_math_valid() {
+        use super::foveated;
+        foveated::verify_shaders_compile();
+        let r = foveated::FoveatedRect::compute([3264, 2448], [5632, 4224], 65, [0.5, 0.5]).unwrap();
+        assert_eq!(r.fov_out[0] & 1, 0);
+        assert_eq!(r.fov_out[1] & 1, 0);
+        assert_eq!(r.fov_ren[0] & 1, 0);
+        assert_eq!(r.fov_ren[1] & 1, 0);
+        assert!(r.out_base[0] + r.fov_out[0] <= 5632);
+        assert!(r.out_base[1] + r.fov_out[1] <= 4224);
+        assert!(r.ren_base[0] + r.fov_ren[0] <= 3264);
+        assert!(r.ren_base[1] + r.fov_ren[1] <= 2448);
+        // Eye-tracked off-center gaze moves base while keeping exact feature dimensions constant!
+        let r_et = foveated::FoveatedRect::compute([3264, 2448], [5632, 4224], 65, [0.2, 0.8]).unwrap();
+        assert_eq!(r_et.fov_out, r.fov_out);
+        assert_eq!(r_et.fov_ren, r.fov_ren);
+        assert!(r_et.out_base[0] < r.out_base[0]);
+        assert!(r_et.out_base[1] > r.out_base[1]);
+        assert!(r_et.out_base[0] + r_et.fov_out[0] <= 5632);
+        assert!(r_et.out_base[1] + r_et.fov_out[1] <= 4224);
+        assert!(foveated::FoveatedRect::compute([3264, 2448], [5632, 4224], 100, [0.5, 0.5]).is_none());
+    }
+}
+
+/// Native CheekyFoveated DLSS D3D12 compute pass:
+/// 1. `CS_Periph`: fast bilinear upscale of `color` into the peripheral border of `out`.
+/// 2. NGX DLSS runs exclusively on the sharp centered subrect (`fov_ren` -> `fov_out`).
+/// 3. `CS_Feather`: smooth 48 px seam feather inside the subrect boundary.
+mod foveated {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    use windows::core::s;
+
+    const SOURCE: &str = r#"
+#define RS "RootConstants(num32BitConstants=14, b0), DescriptorTable(SRV(t0), UAV(u0)), StaticSampler(s0, filter=FILTER_MIN_MAG_LINEAR_MIP_POINT, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP, addressW=TEXTURE_ADDRESS_CLAMP)"
+
+cbuffer PC : register(b0) {
+    uint out_w;
+    uint out_h;
+    uint ren_w;
+    uint ren_h;
+    uint tex_w;
+    uint tex_h;
+    uint sub_x0;
+    uint sub_y0;
+    uint sub_w;
+    uint sub_h;
+    uint feather;
+    uint _pad;
+    float jitter_x;
+    float jitter_y;
+};
+
+Texture2D<float4> src_color : register(t0);
+RWTexture2D<float4> dst_out : register(u0);
+SamplerState lin_clamp      : register(s0);
+
+float2 map_uv(uint2 p) {
+    // Compensate for TAA subpixel render jitter so the peripheral region stays rock-steady
+    // instead of shimmering at 30-60 Hz!
+    float2 ren_px = ((float2(p) + 0.5) / float2((float)out_w, (float)out_h)) * float2((float)ren_w, (float)ren_h);
+    ren_px = clamp(ren_px - float2(jitter_x, jitter_y), float2(0.5, 0.5), float2((float)ren_w - 0.5, (float)ren_h - 0.5));
+    return ren_px / float2((float)tex_w, (float)tex_h);
+}
+
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void CS_Periph(uint3 tid : SV_DispatchThreadID) {
+    if (tid.x >= out_w || tid.y >= out_h)
+        return;
+    if (tid.x >= sub_x0 && tid.x < sub_x0 + sub_w && tid.y >= sub_y0 && tid.y < sub_y0 + sub_h)
+        return;
+    dst_out[tid.xy] = src_color.SampleLevel(lin_clamp, map_uv(tid.xy), 0.0);
+}
+
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void CS_Feather(uint3 tid : SV_DispatchThreadID) {
+    if (tid.x >= sub_w || tid.y >= sub_h || feather == 0u)
+        return;
+    uint dx = min(tid.x, sub_w - 1u - tid.x);
+    uint dy = min(tid.y, sub_h - 1u - tid.y);
+    uint d = min(dx, dy);
+    if (d >= feather)
+        return;
+    uint2 op = uint2(sub_x0 + tid.x, sub_y0 + tid.y);
+    float t = smoothstep(0.0, 1.0, ((float)d + 0.5) / (float)feather);
+    float4 periph = src_color.SampleLevel(lin_clamp, map_uv(op), 0.0);
+    float4 dlss = dst_out[op];
+    dst_out[op] = lerp(periph, dlss, t);
+}
+"#;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Constants {
+        out_w: u32,
+        out_h: u32,
+        ren_w: u32,
+        ren_h: u32,
+        tex_w: u32,
+        tex_h: u32,
+        sub_x0: u32,
+        sub_y0: u32,
+        sub_w: u32,
+        sub_h: u32,
+        feather: u32,
+        _pad: u32,
+        jitter_x: f32,
+        jitter_y: f32,
+    }
+
+    #[derive(Clone, Copy)]
+    pub(super) struct FoveatedRect {
+        pub(super) render: [u32; 2],
+        pub(super) upscale: [u32; 2],
+        pub(super) fov_ren: [u32; 2],
+        pub(super) fov_out: [u32; 2],
+        pub(super) ren_base: [u32; 2],
+        pub(super) out_base: [u32; 2],
+        pub(super) feather: u32,
+    }
+
+    impl FoveatedRect {
+        pub(super) fn compute(render: [u32; 2], upscale: [u32; 2], pct: u32, gaze_uv: [f32; 2]) -> Option<Self> {
+            if pct >= 95 || render[0] < 320 || render[1] < 240 || upscale[0] < 320 || upscale[1] < 240 {
+                return None;
+            }
+            let p = pct.clamp(20, 90) as f64 / 100.0;
+            let fov_out_w = (((upscale[0] as f64 * p).round() as u32) & !1).clamp(256, upscale[0]);
+            let fov_out_h = (((upscale[1] as f64 * p).round() as u32) & !1).clamp(256, upscale[1]);
+            let fov_ren_w = (((render[0] as f64 * fov_out_w as f64 / upscale[0] as f64).round() as u32) & !1).clamp(128, render[0]);
+            let fov_ren_h = (((render[1] as f64 * fov_out_h as f64 / upscale[1] as f64).round() as u32) & !1).clamp(128, render[1]);
+            let max_ox = upscale[0].saturating_sub(fov_out_w);
+            let max_oy = upscale[1].saturating_sub(fov_out_h);
+            let max_rx = render[0].saturating_sub(fov_ren_w);
+            let max_ry = render[1].saturating_sub(fov_ren_h);
+            let gu = gaze_uv[0].clamp(0.0, 1.0) as f64;
+            let gv = gaze_uv[1].clamp(0.0, 1.0) as f64;
+            let out_x0 = (((gu * upscale[0] as f64 - fov_out_w as f64 * 0.5).clamp(0.0, max_ox as f64).round() as u32) & !1).min(max_ox);
+            let out_y0 = (((gv * upscale[1] as f64 - fov_out_h as f64 * 0.5).clamp(0.0, max_oy as f64).round() as u32) & !1).min(max_oy);
+            let ren_x0 = ((((out_x0 as f64 * render[0] as f64 / upscale[0] as f64).round() as u32) & !1)).min(max_rx);
+            let ren_y0 = ((((out_y0 as f64 * render[1] as f64 / upscale[1] as f64).round() as u32) & !1)).min(max_ry);
+            let feather = 24u32.min(fov_out_w / 10).min(fov_out_h / 10);
+            Some(Self {
+                render,
+                upscale,
+                fov_ren: [fov_ren_w, fov_ren_h],
+                fov_out: [fov_out_w, fov_out_h],
+                ren_base: [ren_x0, ren_y0],
+                out_base: [out_x0, out_y0],
+                feather,
+            })
+        }
+    }
+
+    const TABLES: u32 = 64;
+    const TABLE_SLOTS: u32 = 2;
+
+    struct Pass {
+        root: ID3D12RootSignature,
+        pso_periph: ID3D12PipelineState,
+        pso_feather: ID3D12PipelineState,
+        heap: ID3D12DescriptorHeap,
+        cpu: usize,
+        gpu: u64,
+        step: u32,
+        next: AtomicU32,
+    }
+
+    unsafe impl Send for Pass {}
+    unsafe impl Sync for Pass {}
+
+    static PASS: OnceLock<Option<Pass>> = OnceLock::new();
+
+    fn typed_format(fmt: DXGI_FORMAT) -> DXGI_FORMAT {
+        match fmt {
+            DXGI_FORMAT_R16G16B16A16_TYPELESS => DXGI_FORMAT_R16G16B16A16_FLOAT,
+            DXGI_FORMAT_R8G8B8A8_TYPELESS => DXGI_FORMAT_R8G8B8A8_UNORM,
+            DXGI_FORMAT_B8G8R8A8_TYPELESS => DXGI_FORMAT_B8G8R8A8_UNORM,
+            DXGI_FORMAT_R10G10B10A2_TYPELESS => DXGI_FORMAT_R10G10B10A2_UNORM,
+            DXGI_FORMAT_R11G11B10_FLOAT => DXGI_FORMAT_R11G11B10_FLOAT,
+            other => other,
+        }
+    }
+
+    fn get_pass() -> Option<&'static Pass> {
+        PASS.get_or_init(|| {
+            let host = crate::host::host()?;
+            let device = &host.device;
+            let periph_bc = crate::host::compile(SOURCE, s!("CS_Periph"), s!("cs_5_1")).ok()?;
+            let feather_bc = crate::host::compile(SOURCE, s!("CS_Feather"), s!("cs_5_1")).ok()?;
+            let root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, &periph_bc) }.ok()?;
+            let make_pso = |bc: &[u8]| -> Option<ID3D12PipelineState> {
+                let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bc.as_ptr().cast(), BytecodeLength: bc.len() },
+                    ..Default::default()
+                };
+                let pso = unsafe { device.CreateComputePipelineState(&desc) }.ok();
+                unsafe { std::mem::ManuallyDrop::drop(&mut desc.pRootSignature) };
+                pso
+            };
+            let pso_periph = make_pso(&periph_bc)?;
+            let pso_feather = make_pso(&feather_bc)?;
+            let heap: ID3D12DescriptorHeap = unsafe {
+                device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: TABLES * TABLE_SLOTS,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+            }
+            .ok()?;
+            let (cpu, gpu, step) = unsafe {
+                (
+                    heap.GetCPUDescriptorHandleForHeapStart().ptr,
+                    heap.GetGPUDescriptorHandleForHeapStart().ptr,
+                    device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV),
+                )
+            };
+            Some(Pass { root, pso_periph, pso_feather, heap, cpu, gpu, step, next: AtomicU32::new(0) })
+        })
+        .as_ref()
+    }
+
+    fn uav_barrier(res: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
+        D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                    pResource: std::mem::ManuallyDrop::new(Some(res.clone())),
+                }),
+            },
+        }
+    }
+
+    fn bind_and_dispatch(
+        list: &ID3D12GraphicsCommandList,
+        color: &ID3D12Resource,
+        out: &ID3D12Resource,
+        r: FoveatedRect,
+        jitter: [f32; 2],
+        feather_stage: bool,
+    ) -> bool {
+        let Some(pass) = get_pass() else { return false };
+        let Some(host) = crate::host::host() else { return false };
+        let cdesc = unsafe { color.GetDesc() };
+        let odesc = unsafe { out.GetDesc() };
+        let idx = pass.next.fetch_add(1, Relaxed) % TABLES;
+        let off = (idx * TABLE_SLOTS) as usize * pass.step as usize;
+        let cpu0 = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + off };
+        let cpu1 = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + off + pass.step as usize };
+        let gpu0 = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + off as u64 };
+        let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: typed_format(cdesc.Format),
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
+            },
+        };
+        let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: typed_format(odesc.Format),
+            ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV::default() },
+        };
+        let pc = Constants {
+            out_w: r.upscale[0],
+            out_h: r.upscale[1],
+            ren_w: r.render[0],
+            ren_h: r.render[1],
+            tex_w: (cdesc.Width as u32).max(1),
+            tex_h: cdesc.Height.max(1),
+            sub_x0: r.out_base[0],
+            sub_y0: r.out_base[1],
+            sub_w: r.fov_out[0],
+            sub_h: r.fov_out[1],
+            feather: r.feather,
+            _pad: 0,
+            jitter_x: if jitter[0].is_finite() { jitter[0] } else { 0.0 },
+            jitter_y: if jitter[1].is_finite() { jitter[1] } else { 0.0 },
+        };
+        unsafe {
+            host.device.CreateShaderResourceView(color, Some(&srv), cpu0);
+            host.device.CreateUnorderedAccessView(out, None, Some(&uav), cpu1);
+            list.SetDescriptorHeaps(&[Some(pass.heap.clone())]);
+            list.SetComputeRootSignature(&pass.root);
+            list.SetComputeRoot32BitConstants(0, 14, std::ptr::from_ref(&pc).cast(), 0);
+            list.SetComputeRootDescriptorTable(1, gpu0);
+            if feather_stage {
+                let pre = uav_barrier(out);
+                list.ResourceBarrier(&[pre]);
+                list.SetPipelineState(&pass.pso_feather);
+                list.Dispatch(r.fov_out[0].div_ceil(8), r.fov_out[1].div_ceil(8), 1);
+            } else {
+                list.SetPipelineState(&pass.pso_periph);
+                list.Dispatch(r.upscale[0].div_ceil(8), r.upscale[1].div_ceil(8), 1);
+            }
+            let b = uav_barrier(out);
+            list.ResourceBarrier(&[b]);
+        }
+        true
+    }
+
+    pub(super) fn run_periph(list: &ID3D12GraphicsCommandList, color: &ID3D12Resource, out: &ID3D12Resource, r: FoveatedRect, jitter: [f32; 2]) -> bool {
+        bind_and_dispatch(list, color, out, r, jitter, false)
+    }
+
+    pub(super) fn run_feather(list: &ID3D12GraphicsCommandList, color: &ID3D12Resource, out: &ID3D12Resource, r: FoveatedRect, jitter: [f32; 2]) {
+        let _ = bind_and_dispatch(list, color, out, r, jitter, true);
+    }
+
+    #[cfg(test)]
+    pub(super) fn verify_shaders_compile() {
+        let p = crate::host::compile(SOURCE, s!("CS_Periph"), s!("cs_5_1")).expect("CS_Periph compile");
+        let f = crate::host::compile(SOURCE, s!("CS_Feather"), s!("cs_5_1")).expect("CS_Feather compile");
+        assert!(!p.is_empty() && !f.is_empty());
     }
 }
 

@@ -18,7 +18,7 @@ if not exist "%PKG_DIR%\larp.exe" (
 set "TARGET=%~1"
 if "%TARGET%"=="" (
     echo Drag and drop your existing LarpCity folder onto this script,
-    echo or paste the full path to your LarpCity folder (containing larp.exe):
+    echo or paste the full path to your LarpCity folder where larp.exe is located:
     echo.
     set /p "TARGET=LarpCity folder path: "
 )
