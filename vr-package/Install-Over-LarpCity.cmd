@@ -80,6 +80,10 @@ echo         "%TARGET%\Launch-VR.cmd" "D:\Path\To\Game"
 echo.
 echo  To play flat (non-VR): run larp.exe normally as before.
 echo  To uninstall VR mod:   run "%TARGET%\Uninstall-VR.cmd".
+echo.
+echo  DLSS & Frame Generation (optional, RTX 40/50 + HAGS enabled):
+echo    Place nvngx_dlss.dll and nvngx_dlssg.dll in "%TARGET%\dlss\"
+echo    (or next to larp.exe, or set LARP_DLSS_PATH).
 echo ============================================================
 echo.
 pause

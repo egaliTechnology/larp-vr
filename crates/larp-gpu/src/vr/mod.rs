@@ -13,6 +13,7 @@
 
 pub mod openxr;
 mod stereo;
+pub(crate) mod vrs;
 
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
@@ -112,6 +113,10 @@ static THROTTLE_DESKTOP_MIRROR: AtomicBool = AtomicBool::new(true); // throttle 
 static LAST_DESKTOP_MIRROR_MS: AtomicU64 = AtomicU64::new(0);
 /// CheekyFoveated DLSS center subrect percentage (`100` = Off / Full, `75` = Quality, `65` = Balanced, `55` = Perf, `45` = Aggressive, `35` = Ultra, `25` = Extreme).
 static FOVEATED_DLSS_PCT: AtomicU32 = AtomicU32::new(100);
+/// CheekyFoveated DLSS-NR (DLSS 5 Neural Rendering, NGX Feature 18): 0 = Off, 1 = Subtle (0.5), 2 = Balanced (1.0), 3 = Strong (1.5).
+static DLSS_NR_MODE: AtomicU32 = AtomicU32::new(0);
+/// D3D12 Hardware Eye-Tracked VRS Tier 2: 0 = Off, 1 = Quality (2x2 outer), 2 = Balanced (4x4 outer), 3 = Performance (tight fovea + 4x4 outer).
+static VRS_MODE: AtomicU32 = AtomicU32::new(1);
 /// Live OpenXR eye-gaze target UV (`0..10000` -> `0.0..1.0`) for dynamic eye-tracked foveation.
 static EYE_GAZE_UV_X10000: [AtomicU32; 2] = [AtomicU32::new(5000), AtomicU32::new(5000)];
 static EYE_GAZE_LIVE: AtomicBool = AtomicBool::new(false);
@@ -474,6 +479,8 @@ pub fn save_settings() {
          hud_scale = {:.2}\n\
          throttle_mirror = {}\n\
          foveated_dlss_pct = {}\n\
+         dlss_nr_mode = {}\n\
+         vrs_mode = {}\n\
          rt_mode = {}\n",
         stereo_mode(),
         ofxr_mode(),
@@ -498,6 +505,8 @@ pub fn save_settings() {
         hud_scale(),
         u8::from(throttle_desktop_mirror()),
         foveated_dlss_pct(),
+        dlss_nr_mode(),
+        vrs_mode(),
         rt_mode(),
     );
     let _ = std::fs::write(&path, body);
@@ -544,6 +553,8 @@ fn load_saved_settings() {
             "hud_scale" => if let Ok(f) = val.parse::<f32>() { set_hud_scale(f); loaded += 1; },
             "throttle_mirror" => { set_throttle_desktop_mirror(b); loaded += 1; }
             "foveated_dlss_pct" => if let Ok(n) = val.parse::<u32>() { set_foveated_dlss_pct(n); loaded += 1; },
+            "dlss_nr_mode" => if let Ok(n) = val.parse::<u32>() { set_dlss_nr_mode(n); loaded += 1; },
+            "vrs_mode" => if let Ok(n) = val.parse::<u32>() { set_vrs_mode(n); loaded += 1; },
             "rt_mode" => if let Ok(n) = val.parse::<u32>() { set_rt_mode(n); loaded += 1; },
             _ => {}
         }
@@ -567,6 +578,18 @@ pub fn foveated_dlss_pct() -> u32 {
 pub fn set_foveated_dlss_pct(pct: u32) {
     let v = if pct >= 95 { 100 } else { pct.clamp(20, 90) };
     FOVEATED_DLSS_PCT.store(v, Ordering::Relaxed);
+}
+pub fn dlss_nr_mode() -> u32 {
+    DLSS_NR_MODE.load(Ordering::Relaxed)
+}
+pub fn set_dlss_nr_mode(m: u32) {
+    DLSS_NR_MODE.store(m.min(3), Ordering::Relaxed);
+}
+pub fn vrs_mode() -> u32 {
+    VRS_MODE.load(Ordering::Relaxed)
+}
+pub fn set_vrs_mode(m: u32) {
+    VRS_MODE.store(m.min(3), Ordering::Relaxed);
 }
 pub fn rt_mode() -> u32 {
     RT_MODE.load(Ordering::Relaxed)

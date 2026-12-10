@@ -242,11 +242,17 @@ fn make_ready() -> Option<Ready> {
         return None;
     };
     tracing::info!(mb = size >> 20, "host ray tracing: on, the triangles' positions are copied into a pool");
-    let dwords = COUNTS_DWORDS;
-    let (counts, data) = host.shared_buffer(crate::hostmem::Pool::RayTracing, u64::from(dwords) * 4)?;
+    let counts_bytes = u64::from(COUNTS_DWORDS) * 4;
+    #[cfg(feature = "diagnostics")]
+    let (counts, counts_data) = {
+        let (counts, data) = host.shared_buffer(crate::hostmem::Pool::RayTracing, counts_bytes)?;
+        // SAFETY: the mapping of a buffer of that many bytes.
+        unsafe { std::ptr::write_bytes(data, 0, counts_bytes as usize) };
+        (counts, data as usize)
+    };
+    #[cfg(not(feature = "diagnostics"))]
+    let counts = host.uav_buffer(crate::hostmem::Pool::RayTracing, counts_bytes)?;
     crate::host::name(&counts, || "host ray tracing counts".into());
-    // SAFETY: the mapping of a buffer of that many bytes.
-    unsafe { std::ptr::write_bytes(data, 0, dwords as usize * 4) };
     let empty = make_empty(host, &device)?;
     // SAFETY: live buffers owned by `Ready` for the process lifetime.
     let empty_gpu = unsafe { empty.GetGPUVirtualAddress() };
@@ -260,7 +266,7 @@ fn make_ready() -> Option<Ready> {
         counts,
         counts_gpu,
         #[cfg(feature = "diagnostics")]
-        counts_data: data as usize,
+        counts_data,
         copies,
     })
 }
@@ -2069,11 +2075,19 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     // the call begins.
     let scratches: Vec<u64> = (0..count).map(|i| read::<u64>(descs as u64 + i * 80 + 0x28).unwrap_or(0)).collect();
     let mut jobs = Vec::new();
+    let vr_rt_off = crate::vr::active() && crate::vr::rt_mode() == 3;
+    let vr_pass1_freeze = crate::vr::active() && crate::vr::stereo_synced() && crate::vr::synced_freeze_active();
     for i in 0..count {
         let d = descs as u64 + i * 80;
         let Some(dest) = read::<u64>(d).filter(|&a| a != 0) else { continue };
         let posts = post_asks(d);
         if let Some(mut job) = job(dest, d + 8) {
+            // Skip redundant BVH GPU builds when VR Ray Tracing is Off (`rt_mode == 3`) OR on
+            // Pass 1 (`dt = 0`, zero world motion) of Synced Sequential Stereo — only when the
+            // title did NOT request post-build compacted-size readbacks (`posts.is_empty()`).
+            if posts.is_empty() && (vr_rt_off || (vr_pass1_freeze && (job.top || (job.flags & 0x20 != 0)))) {
+                continue;
+            }
             job.posts = posts;
             size_job(ready, &mut job);
             // An update writes where its source stands and needs the source's bytes (D3D12: "the

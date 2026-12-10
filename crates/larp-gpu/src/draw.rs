@@ -376,6 +376,8 @@ pub(crate) struct State {
     /// The bound targets as one number, for the zones of the card's time
     /// (`crate::cardzones::mark`): another set, another zone.
     targets_key: u64,
+    /// Whether D3D12 VRS Tier 2 shading-rate image is currently bound on this list.
+    vrs_bound: bool,
     /// What the bound depth view needs of its texture ([`depth_state`]):
     /// `DEPTH_WRITE` or `DEPTH_READ`.
     depth_state: u32,
@@ -2326,6 +2328,7 @@ impl State {
             input_vertex,
             input_index,
             input_copies,
+            vrs_bound,
         } = self;
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
@@ -2340,6 +2343,7 @@ impl State {
         targets.reuse();
         *depth = 0;
         *targets_key = 0;
+        *vrs_bound = false;
         *depth_state = 0;
         *targets_noted = None;
         *topology = 0;
@@ -2739,6 +2743,18 @@ impl State {
                 dsv.as_ref().map(std::ptr::from_ref),
             )
         };
+        if crate::vr::active() {
+            let (tw, th) = self
+                .targets
+                .first()
+                .and_then(|&t| crate::resource::host_resource(t as crate::object::This))
+                .map(|tex| {
+                    let d = unsafe { tex.GetDesc() };
+                    (d.Width as u32, d.Height)
+                })
+                .unwrap_or((0, 0));
+            crate::vr::vrs::apply_for_targets(&list.list, tw, th, !rtvs.is_empty(), &mut self.vrs_bound);
+        }
         self.scratch.rtvs = rtvs;
     }
 
@@ -2874,6 +2890,7 @@ impl State {
     fn set_again(&mut self, list: &HostList) {
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
+        self.vrs_bound = false;
         self.host_heaps = [0; 2];
         self.input_vertex = None;
         self.input_index = None;

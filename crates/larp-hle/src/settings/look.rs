@@ -90,6 +90,8 @@ pub(super) enum VrOpt {
     HudScale,
     ThrottleMirror,
     FoveatedDlss,
+    DlssNr,
+    Vrs,
     RayTracing,
 }
 
@@ -147,6 +149,8 @@ fn vr_values(opt: VrOpt) -> Option<(usize, usize)> {
         VrOpt::HudScale => Some((VR_HUD_SCALE_STEPS.len(), nearest_f32(VR_HUD_SCALE_STEPS, vr::hud_scale()))),
         VrOpt::ThrottleMirror => Some((2, usize::from(vr::throttle_desktop_mirror()))),
         VrOpt::FoveatedDlss => Some((VR_FOVEATED_DLSS_STEPS.len(), nearest_u32(VR_FOVEATED_DLSS_STEPS, vr::foveated_dlss_pct()))),
+        VrOpt::DlssNr => Some((4, (vr::dlss_nr_mode() as usize).min(3))),
+        VrOpt::Vrs => Some((4, (vr::vrs_mode() as usize).min(3))),
         VrOpt::RayTracing => Some((4, (vr::rt_mode() as usize).min(3))),
     }
 }
@@ -182,6 +186,8 @@ fn vr_set(opt: VrOpt, to: usize) {
         VrOpt::HudScale => vr::set_hud_scale(VR_HUD_SCALE_STEPS[to.min(VR_HUD_SCALE_STEPS.len() - 1)]),
         VrOpt::ThrottleMirror => vr::set_throttle_desktop_mirror(to != 0),
         VrOpt::FoveatedDlss => vr::set_foveated_dlss_pct(VR_FOVEATED_DLSS_STEPS[to.min(VR_FOVEATED_DLSS_STEPS.len() - 1)]),
+        VrOpt::DlssNr => vr::set_dlss_nr_mode(to as u32),
+        VrOpt::Vrs => vr::set_vrs_mode(to as u32),
         VrOpt::RayTracing => vr::set_rt_mode(to as u32),
     }
     if opt != VrOpt::Recenter {
@@ -216,6 +222,8 @@ fn vr_default_idx(opt: VrOpt) -> usize {
         VrOpt::HudScale => nearest_f32(VR_HUD_SCALE_STEPS, 0.68),
         VrOpt::ThrottleMirror => 1,
         VrOpt::FoveatedDlss => nearest_u32(VR_FOVEATED_DLSS_STEPS, 100),
+        VrOpt::DlssNr => 0,
+        VrOpt::Vrs => 1,
         VrOpt::RayTracing => 0,
     }
 }
@@ -291,6 +299,18 @@ fn vr_choice_labels(opt: VrOpt) -> Vec<String> {
             "Aggressive (45% Center)".into(),
             "Ultra (35% — Eye-Tracked)".into(),
             "Extreme (25% — Eye-Tracked)".into(),
+        ],
+        VrOpt::DlssNr => vec![
+            "Off".into(),
+            "Subtle (0.5x — Foveated)".into(),
+            "Balanced (1.0x — Foveated)".into(),
+            "Strong (1.5x — Foveated)".into(),
+        ],
+        VrOpt::Vrs => vec![
+            "Off (1x1 Native)".into(),
+            "Quality (Eye-Tracked 2x2)".into(),
+            "Balanced (Eye-Tracked 4x4)".into(),
+            "Performance (Tight 4x4)".into(),
         ],
         VrOpt::RayTracing => vec![
             "Full (Console Default)".into(),
@@ -402,6 +422,14 @@ fn vr_label_and_about(opt: VrOpt) -> (&'static str, &'static str) {
         VrOpt::FoveatedDlss => (
             "Foveated DLSS (Cheeky)",
             "Runs DLSS Super Resolution only on the sharp center subrect and uses fast feathered bilinear upscaling on the periphery (cuts DLSS-SR GPU cost by 45-80%).",
+        ),
+        VrOpt::DlssNr => (
+            "Cheeky DLSS-NR (DLSS 5)",
+            "Experimental foveated DLSS 5 Neural Rendering (NGX Feature 18, requires nvngx_dlssnr.dll in dlss\\ or supported driver): runs strictly on the eye-tracked foveal box.",
+        ),
+        VrOpt::Vrs => (
+            "Eye-Tracked VRS (GPU)",
+            "Hardware D3D12 Variable Rate Shading Tier 2: renders your gaze fovea at 1x1 native resolution and shades the outer periphery at 2x2 or 4x4 (cuts pixel-shader GPU cost by 15-30%).",
         ),
         VrOpt::RayTracing => (
             "Ray Tracing (Live)",
@@ -590,6 +618,27 @@ fn tabs(s: &State) -> Vec<Tab> {
             Item::Vr(VrOpt::Recenter),
             Item::Vr(VrOpt::HeadDeadZone),
         ]);
+        let mut pic_items = vec![
+            Item::Vr(VrOpt::HudScale),
+            Item::Vr(VrOpt::ThrottleMirror),
+            Item::Vr(VrOpt::FoveatedDlss),
+            Item::Vr(VrOpt::DlssNr),
+            Item::Vr(VrOpt::Vrs),
+            Item::Vr(VrOpt::RayTracing),
+        ];
+        if let Some(lod_idx) = find("object_detail_distance") {
+            pic_items.push(Item::Opt(lod_idx));
+        }
+        if let Some(tex_idx) = find("texture_distance_all") {
+            pic_items.push(Item::Opt(tex_idx));
+        }
+        pic_items.extend([
+            Item::Vr(VrOpt::ContentFilter),
+            Item::Vr(VrOpt::NoNudity),
+            Item::Vr(VrOpt::Sharpening),
+            Item::Vr(VrOpt::Gamma),
+            Item::Vr(VrOpt::EdgeFade),
+        ]);
         tabs.insert(
             0,
             Tab {
@@ -606,20 +655,7 @@ fn tabs(s: &State) -> Vec<Tab> {
                             Item::Vr(VrOpt::HoleFill),
                         ],
                     },
-                    Section {
-                        title: "PICTURE & COMFORT",
-                        items: vec![
-                            Item::Vr(VrOpt::HudScale),
-                            Item::Vr(VrOpt::ThrottleMirror),
-                            Item::Vr(VrOpt::FoveatedDlss),
-                            Item::Vr(VrOpt::RayTracing),
-                            Item::Vr(VrOpt::ContentFilter),
-                            Item::Vr(VrOpt::NoNudity),
-                            Item::Vr(VrOpt::Sharpening),
-                            Item::Vr(VrOpt::Gamma),
-                            Item::Vr(VrOpt::EdgeFade),
-                        ],
-                    },
+                    Section { title: "PICTURE & COMFORT", items: pic_items },
                 ],
             },
         );

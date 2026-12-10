@@ -517,18 +517,26 @@ fn menu_poll_state(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> (u32, 
         {
             held |= menu::TOGGLE;
         }
-        // VR recenter chord (VIVR: L1 + R1 + Triangle / LB + RB + Y).
+        // VR recenter & menu chords:
+        // - Standard gamepad: LB + RB + Y (Recenter), LB + RB + X (First/Third Person)
+        // - VR controllers: read directly from `vr::controller_state()` so `vr_controller_pad()`
+        //   can completely suppress LB/RB/X/Y/VIEW from GTA VI (never pulling out a gun!).
         if larp_gpu::vr::active() {
             use std::sync::atomic::{AtomicBool, Ordering};
             static RECENTER_HELD: AtomicBool = AtomicBool::new(false);
             const CHORD_VR_RECENTER: u32 = LEFT_SHOULDER | RIGHT_SHOULDER | Y;
-            let down = (pad.buttons & CHORD_VR_RECENTER) == CHORD_VR_RECENTER;
+            let vr = larp_gpu::vr::controller_state();
+            let vr_both = vr.active && vr.left_grip && vr.right_grip;
+            if vr_both && vr.x {
+                held |= menu::TOGGLE;
+            }
+            let down = (pad.buttons & CHORD_VR_RECENTER) == CHORD_VR_RECENTER || (vr_both && vr.y);
             let was = RECENTER_HELD.swap(down, Ordering::Relaxed);
             if down && !was {
                 larp_gpu::vr::recenter();
-                tracing::info!("vr: recentering headset view (LB + RB + Y)");
+                tracing::info!("vr: recentering headset view (Both Grips + Y / LB + RB + Y)");
             }
-            // First/Third Person toggle chord: LB + RB + X (Left Grip + Right Grip + X / L1 + R1 + Square).
+            // First/Third Person toggle chord on standard gamepad: LB + RB + X.
             const CHORD_VR_FIRST_PERSON: u32 = LEFT_SHOULDER | RIGHT_SHOULDER | X;
             if (pad.buttons & CHORD_VR_FIRST_PERSON) == CHORD_VR_FIRST_PERSON {
                 held |= menu::FIRST_PERSON;
@@ -558,6 +566,79 @@ fn menu_input(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> bool {
         menu::from_pad(pad_pressed && keys.is_empty());
     }
     menu::input_with_state(held, pad_buttons, &raw_vks)
+}
+
+/// Prevents DualSense / Xbox controller VR chords (`L1+R1+Create`, `Create+Options`,
+/// `L1+R1+Triangle`, `L1+R1+Square`) from leaking a stray `L1`/`LB` tap into GTA VI
+/// (which would pull out/holster a weapon) before or after the chord or F10 menu!
+fn filter_vr_chord_pads(pads: &mut [Option<PadState>; PADS], blocked: bool) {
+    if !larp_gpu::vr::active() {
+        return;
+    }
+    struct PadChordGuard {
+        lb_since: Option<Instant>,
+        rb_since: Option<Instant>,
+        lockout_until: Option<Instant>,
+    }
+    static GUARD: Mutex<PadChordGuard> = Mutex::new(PadChordGuard {
+        lb_since: None,
+        rb_since: None,
+        lockout_until: None,
+    });
+    let now = Instant::now();
+    let mut g = GUARD.lock().unwrap_or_else(|e| e.into_inner());
+    let any_chord = blocked
+        || pads.iter().flatten().any(|p| {
+            let b = p.buttons;
+            ((b & (LEFT_SHOULDER | RIGHT_SHOULDER)) == (LEFT_SHOULDER | RIGHT_SHOULDER))
+                || ((b & (VIEW | MENU)) == (VIEW | MENU))
+        });
+    if any_chord {
+        g.lockout_until = Some(now + Duration::from_millis(300));
+        g.lb_since = None;
+        g.rb_since = None;
+        for p in pads.iter_mut().flatten() {
+            p.buttons &= !(LEFT_SHOULDER | RIGHT_SHOULDER | VIEW | MENU | X | Y);
+        }
+        return;
+    }
+    if g.lockout_until.is_some_and(|until| now < until) {
+        g.lb_since = None;
+        g.rb_since = None;
+        for p in pads.iter_mut().flatten() {
+            p.buttons &= !(LEFT_SHOULDER | RIGHT_SHOULDER | VIEW | MENU);
+        }
+        return;
+    }
+    // 90 ms leading debounce on L1/LB & R1/RB so pressing one bumper slightly before
+    // the other for a VR chord never leaks a weapon draw or cover tap to GTA VI.
+    const LEAD: Duration = Duration::from_millis(90);
+    let any_lb = pads.iter().flatten().any(|p| (p.buttons & LEFT_SHOULDER) != 0);
+    let any_rb = pads.iter().flatten().any(|p| (p.buttons & RIGHT_SHOULDER) != 0);
+    let suppress_lb = if any_lb {
+        let t0 = *g.lb_since.get_or_insert(now);
+        now.saturating_duration_since(t0) < LEAD
+    } else {
+        g.lb_since = None;
+        false
+    };
+    let suppress_rb = if any_rb {
+        let t0 = *g.rb_since.get_or_insert(now);
+        now.saturating_duration_since(t0) < LEAD
+    } else {
+        g.rb_since = None;
+        false
+    };
+    if suppress_lb || suppress_rb {
+        for p in pads.iter_mut().flatten() {
+            if suppress_lb {
+                p.buttons &= !LEFT_SHOULDER;
+            }
+            if suppress_rb {
+                p.buttons &= !RIGHT_SHOULDER;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -968,7 +1049,9 @@ impl Hub {
         let keys = perf_key(keys);
         // Neutralise mapped mouse buttons as well as host keys/pads while
         // the settings overlay or pipeline prewarm owns input.
+        let (mut pads, keys) = (pads, keys);
         let blocked = menu_input(&pads, &keys) || larp_gpu::pipeline::holding_input();
+        filter_vr_chord_pads(&mut pads, blocked);
         let events = self.state().poll(&self.devices, pads, keys, blocked);
         stats::polled();
         self.deliver(events);
@@ -1827,10 +1910,62 @@ mod host {
         if vr.y {
             buttons |= Y;
         }
-        if vr.left_grip {
+        // Track grip chord grace windows so squeezing one grip slightly before the other OR
+        // releasing one grip slightly before the other after `Both Grips + X / Y / Stick` NEVER
+        // leaks a stray `LB` (pull out weapon) or `RB` (cover) tap to GTA VI!
+        use std::sync::Mutex;
+        use std::time::{Duration, Instant};
+        struct GripGuard {
+            left_since: Option<Instant>,
+            right_since: Option<Instant>,
+            chord_released_at: Option<Instant>,
+        }
+        static GRIP_GUARD: Mutex<GripGuard> = Mutex::new(GripGuard {
+            left_since: None,
+            right_since: None,
+            chord_released_at: None,
+        });
+        let now = Instant::now();
+        let both_grips = vr.left_grip && vr.right_grip;
+        let (allow_lb, allow_rb) = {
+            let mut gg = GRIP_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+            if both_grips {
+                gg.chord_released_at = Some(now);
+                gg.left_since = None;
+                gg.right_since = None;
+                (false, false)
+            } else {
+                let post_chord_lock = gg
+                    .chord_released_at
+                    .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(300));
+                if post_chord_lock {
+                    gg.left_since = None;
+                    gg.right_since = None;
+                    (false, false)
+                } else {
+                    const CHORD_LEAD: Duration = Duration::from_millis(110);
+                    let lb = if vr.left_grip {
+                        let t0 = *gg.left_since.get_or_insert(now);
+                        now.saturating_duration_since(t0) >= CHORD_LEAD
+                    } else {
+                        gg.left_since = None;
+                        false
+                    };
+                    let rb = if vr.right_grip {
+                        let t0 = *gg.right_since.get_or_insert(now);
+                        now.saturating_duration_since(t0) >= CHORD_LEAD
+                    } else {
+                        gg.right_since = None;
+                        false
+                    };
+                    (lb, rb)
+                }
+            }
+        };
+        if allow_lb {
             buttons |= LEFT_SHOULDER;
         }
-        if vr.right_grip {
+        if allow_rb {
             buttons |= RIGHT_SHOULDER;
         }
         if vr.left_stick_click {
@@ -1842,13 +1977,10 @@ mod host {
         if vr.menu {
             buttons |= MENU;
         }
-        // Chord: Left Grip + Right Grip + X -> VIEW (also triggers LB + RB + VIEW to toggle F10 VR menu!).
-        if vr.left_grip && vr.right_grip && vr.x {
-            buttons |= VIEW;
-        }
         // Chord: Left Grip + Right Grip + Left Stick (or Right Stick) -> pure D-Pad Up/Down/Left/Right
-        // (Phone, Character Switch, Radio, Prompts). Suppresses LB (Weapon Wheel) and RB (Cover) while
-        // both grips are held so GTA VI receives clean D-Pad input without opening the weapon wheel!
+        // (Phone, Character Switch, Radio, Prompts). While both grips are held, suppress LB, RB, X, Y,
+        // and VIEW from GTA VI so Both Grips + X (F10 menu), Both Grips + Y (Recenter), and D-Pad
+        // never pull out a weapon, take cover, jump, or exit a vehicle!
         let stick_dz = |x: f32, y: f32| -> (f32, f32) {
             let r = (x * x + y * y).sqrt();
             if r <= 0.08 {
@@ -1861,12 +1993,8 @@ mod host {
         let trig_dz = |v: f32| if v <= 0.05 { 0.0 } else { ((v - 0.05) / 0.95).min(1.0) };
         let (mut left_x, mut left_y) = stick_dz(vr.left_x, vr.left_y);
         let (mut right_x, mut right_y) = stick_dz(vr.right_x, vr.right_y);
-        if vr.left_grip && vr.right_grip {
-            // Keep LB+RB only for the F10 menu chord (`Both Grips + X`) and Recenter (`Both Grips + Y`);
-            // otherwise suppress LB/RB so holding both grips acts as a clean D-Pad shift modifier!
-            if !vr.x && !vr.y {
-                buttons &= !(LEFT_SHOULDER | RIGHT_SHOULDER);
-            }
+        if both_grips {
+            buttons &= !(LEFT_SHOULDER | RIGHT_SHOULDER | X | Y | VIEW);
             let (dx, dy) = if (left_x * left_x + left_y * left_y) >= (right_x * right_x + right_y * right_y) {
                 (left_x, left_y)
             } else {

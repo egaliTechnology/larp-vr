@@ -57,6 +57,7 @@ Both the **untouched original `larp` release (`1c2a608`)** and **LarpCity** (our
    Use `--mb 1024` for 8–10 GB VRAM cards. Run `.\bin\larp.exe nv-profile` from the same folder to check the setting.
 4. **Laptops / CPUs with Integrated Graphics:** Go to **Windows Settings > System > Display > Graphics**, add `Larp\bin\larp.exe`, and set it to **High Performance** (your dedicated GPU).
 5. **Launch via `series-s.cmd`** (recommended for 8–12 GB VRAM) or **`series-x.cmd`** (16 GB+ VRAM). **Wait for the shader compilation counter at the top of the window to reach 100%** — keyboard, mouse, and controller input are intentionally held until compilation finishes!
+6. **DLSS & Frame Generation (Optional):** NVIDIA's proprietary DLSS DLLs are not bundled in `larp-vr` zips. To use DLSS Super Resolution and DLSS Frame Generation, place **`nvngx_dlss.dll`** and **`nvngx_dlssg.dll`** (from any modern DLSS 3/4 game you own or TechPowerUp's DLSS DLL archive) into a **`dlss\`** folder next to `larp.exe` (e.g. `<LarpCity>\dlss\`), directly next to `larp.exe`, or a folder pointed to by `LARP_DLSS_PATH`. DLSS Frame Generation requires an RTX 40/50-series GPU with Windows **Hardware-Accelerated GPU Scheduling (HAGS)** enabled (RTX 20/30 and AMD GPUs can use FSR / MVFG FrameGen in `F10` instead).
 
 ---
 
