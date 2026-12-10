@@ -13,15 +13,18 @@
 
 pub mod firstperson;
 mod host;
+pub mod modesty;
 pub mod modules;
 pub mod mouselook;
 pub mod native_actions;
 pub mod population;
+pub mod profanity;
 mod registry;
 pub mod rainrange;
 pub mod runtime;
 pub mod settings;
 pub mod vehicle;
+pub mod vrcam;
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};

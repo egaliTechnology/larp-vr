@@ -254,6 +254,9 @@ pub fn ask_generator(which: Option<u32>) {
 /// For the settings menu: how frame generation stands against what was
 /// asked for, and which generator generates; empty while none is asked for.
 pub fn status() -> String {
+    if crate::vr::active() && !crate::vr::ofxr_allow_dlssfg() && ASKED.load(Relaxed) != 0 {
+        return "off (disabled by VR Frame Gen / OFXR mode)".into();
+    }
     if crate::xefg::presents() {
         return match crate::xefg::status() {
             Some((version, shown)) => {
@@ -307,6 +310,9 @@ fn asked() -> u32 {
 /// The generator asked for, and the count asked for within what it offers.
 fn wanted() -> (Generator, u32) {
     let generator = chosen();
+    if crate::vr::active() && !crate::vr::ofxr_allow_dlssfg() {
+        return (generator, 0);
+    }
     match OFFERED[generator.index()].get() {
         Some(Ok(most)) if can(generator) => (generator, asked().min(most_now(generator, *most))),
         _ => (generator, 0),
@@ -361,6 +367,10 @@ static CAMERA_SOURCE: OnceLock<fn() -> Option<Camera>> = OnceLock::new();
 /// upscaler dispatch. Without one no frame is generated.
 pub fn set_camera_source(source: fn() -> Option<Camera>) {
     let _ = CAMERA_SOURCE.set(source);
+}
+
+pub(crate) fn current_camera() -> Option<Camera> {
+    CAMERA_SOURCE.get().and_then(|read| read())
 }
 
 /// Asks each generator whether it is there, and keeps the answers for
@@ -600,19 +610,52 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
 /// `title_list`: the frame's depth and motion vectors are copied where the
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
-    if generated_each() == 0 && !crate::xefg::presents() {
+    let fg_active = generated_each() != 0 || crate::xefg::presents() || dlss_wanted();
+    let vr_active = crate::vr::active();
+    if !fg_active && !vr_active {
         return;
     }
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
     let (Some(depth), Some(vectors)) = (crate::resource::host_resource(d.depth), crate::resource::host_resource(d.vectors)) else {
-        pending_input(title_list, None);
+        if fg_active {
+            pending_input(title_list, None);
+        }
         return;
     };
+    const COPY_SOURCE: u32 = 0x800;
+    let vr_needs_depth = vr_active && crate::vr::needs_depth_copy();
+    if vr_needs_depth {
+        crate::list::uses(list, d.depth, COPY_SOURCE);
+        if let Some(vr_depth) = crate::host::host().and_then(|host| crate::vr::record_depth_copy(&host.device, &list.list, depth)) {
+            list.hold(Box::new(vr_depth.clone()));
+            let cam = current_camera();
+            let near = d.planes[0].min(d.planes[1]);
+            let far = d.planes[0].max(d.planes[1]);
+            let game_pitch_rad = cam.and_then(|c| {
+                let fwd_up = c.matrix[1][2];
+                let p = fwd_up.clamp(-1.0, 1.0).asin();
+                p.is_finite().then_some(p)
+            });
+            crate::vr::update_depth(crate::vr::DepthSnapshot {
+                depth: Some(vr_depth),
+                render: d.render,
+                near,
+                far,
+                fov_rad: d.fov,
+                depth_inverted: d.depth_inverted,
+                game_pitch_rad,
+                cam_mtx: cam.map(|c| c.matrix),
+                seq: 0,
+            });
+        }
+    }
+    if !fg_active {
+        return;
+    }
     let Some(copies) = input_copies(depth, vectors) else {
         pending_input(title_list, None);
         return;
     };
-    const COPY_SOURCE: u32 = 0x800;
     crate::list::uses(list, d.depth, COPY_SOURCE);
     crate::list::uses(list, d.vectors, COPY_SOURCE);
     // SAFETY: an open host list; the title's two textures in the layouts
@@ -1014,6 +1057,15 @@ impl Presenting {
             Shown::Kept => &pictures.kept,
             Shown::Generated(i) => &pictures.generated[i],
         };
+        let fg_frac = match shown {
+            Shown::Kept => 1.0_f32,
+            Shown::Generated(i) => (i as f32 + 1.0) / (pictures.generated.len() as f32 + 1.0),
+        };
+        if crate::vr::active() && !crate::overlay::menu_shown() && crate::vr::should_skip_desktop_present() {
+            let ui = pictures.over.first().map(|(r, _)| (r, PICTURE_REST));
+            crate::vr::submit_frame_eye(host, source, PICTURE_REST, ui, DXGI_FORMAT(pictures.made_for.2), 0, fg_frac, None, None);
+            return;
+        }
         // SAFETY: our swap chain.
         let back = unsafe {
             let index = self.swap_chain.GetCurrentBackBufferIndex();
@@ -1063,6 +1115,14 @@ impl Presenting {
             self.retire(Box::new(panel));
         }
         if ran {
+            if crate::vr::active() {
+                if !crate::overlay::menu_shown() {
+                    let ui = pictures.over.first().map(|(r, _)| (r, PICTURE_REST));
+                    crate::vr::submit_frame_eye(host, source, PICTURE_REST, ui, DXGI_FORMAT(pictures.made_for.2), 0, fg_frac, None, None);
+                } else {
+                    crate::vr::submit_frame_eye(host, &back, D3D12_RESOURCE_STATE_PRESENT, None, format, 0, fg_frac, None, None);
+                }
+            }
             self.present();
         }
     }

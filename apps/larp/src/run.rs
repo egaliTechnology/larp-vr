@@ -266,6 +266,12 @@ pub fn run(
     larp_hle::mouselook::install_for(&hash, image.base());
     larp_hle::vehicle::install_for(&hash, image.base());
     larp_hle::native_actions::install_for(&hash, image.base());
+    // True in-engine VR camera hook (`grcViewport::SetCameraMtx`, opt-in with `LARP_VR=1`).
+    // SAFETY: image mapped at `base`, no title thread runs yet.
+    unsafe { larp_hle::vrcam::install(image.base()) };
+    // In-engine No-Nudity / CERO modesty filter hooks (opt-in via F10 -> VR or LARP_NO_NUDITY=1).
+    // SAFETY: image mapped at `base`, no title thread runs yet.
+    unsafe { larp_hle::modesty::install(image.base()) };
     crate::hooks::render_phases(&hash, image.base());
     crate::hooks::render_phases_create(&hash, image.base());
     crate::hooks::reflex(&hash, image.base());

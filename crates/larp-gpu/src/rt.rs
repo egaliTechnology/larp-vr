@@ -2240,11 +2240,22 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     let scratches: Vec<u64> = (0..count).map(|i| read::<u64>(descs as u64 + i * 80 + 0x28).unwrap_or(0)).collect();
     let ordered_scratches = ordered_scratch_addresses(&scratches);
     let mut jobs = Vec::new();
+    let vr_rt_off = crate::vr::active() && crate::vr::rt_mode() == 3;
+    let vr_pass1_freeze = crate::vr::pass1_reuse_safe_active();
+    static LAST_PASS0_TLAS_DEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     for i in 0..count {
         let d = descs as u64 + i * 80;
         let Some(dest) = read::<u64>(d).filter(|&a| a != 0) else { continue };
         let posts = post_asks(d);
         if let Some(mut job) = job(dest, d + 8) {
+            if job.top && !vr_pass1_freeze {
+                LAST_PASS0_TLAS_DEST.store(dest, std::sync::atomic::Ordering::Relaxed);
+            }
+            let pass1_same_tlas = job.top && dest == LAST_PASS0_TLAS_DEST.load(std::sync::atomic::Ordering::Relaxed);
+            let pass1_blas_refit = !job.top && (job.flags & 0x20 != 0);
+            if posts.is_empty() && (vr_rt_off || (vr_pass1_freeze && (pass1_same_tlas || pass1_blas_refit))) {
+                continue;
+            }
             job.posts = posts;
             size_job(ready, &mut job);
             // An update writes where its source stands and needs the source's bytes (D3D12: "the

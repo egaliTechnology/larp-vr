@@ -452,6 +452,26 @@ fn menu_input(pad: PadState, mut keys: Vec<KeyState>) -> (PadState, Vec<KeyState
         .iter()
         .filter(|(vk, _)| keys.iter().any(|k| k.virtual_key == *vk))
         .fold(0, |all, (_, action)| all | action);
+    if larp_gpu::vr::active() {
+        static RECENTER_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        const CHORD_VR_RECENTER: u32 = LEFT_SHOULDER | RIGHT_SHOULDER | Y;
+        const CHORD_VR_MENU: u32 = LEFT_SHOULDER | RIGHT_SHOULDER | VIEW;
+        const CHORD_VR_FIRST_PERSON: u32 = LEFT_SHOULDER | RIGHT_SHOULDER | X;
+        let vr = larp_gpu::vr::controller_state();
+        let vr_both = vr.active && vr.left_grip && vr.right_grip;
+        if (vr_both && vr.x) || (pad.buttons & CHORD_VR_MENU) == CHORD_VR_MENU {
+            held |= menu::TOGGLE;
+        }
+        let down = (pad.buttons & CHORD_VR_RECENTER) == CHORD_VR_RECENTER || (vr_both && vr.y);
+        let was = RECENTER_HELD.swap(down, Ordering::Relaxed);
+        if down && !was {
+            larp_gpu::vr::recenter();
+            tracing::info!("vr: recentering headset view (Both Grips + Y / LB + RB + Y)");
+        }
+        if (pad.buttons & CHORD_VR_FIRST_PERSON) == CHORD_VR_FIRST_PERSON {
+            held |= menu::FIRST_PERSON;
+        }
+    }
     held |= BUTTONS.iter().filter(|(bit, _)| pad.buttons & bit != 0).fold(0, |all, (_, action)| all | action);
     // The left stick as a d-pad.
     for (on, action) in [(pad.left_y > 0.5, menu::UP), (pad.left_y < -0.5, menu::DOWN), (pad.left_x < -0.5, menu::LEFT), (pad.left_x > 0.5, menu::RIGHT)] {
@@ -464,7 +484,64 @@ fn menu_input(pad: PadState, mut keys: Vec<KeyState>) -> (PadState, Vec<KeyState
     let taken = menu::input_with_keys(held, anything, &raw_vks);
     keys.retain(|key| key.virtual_key != 0x76);
     mnk::MENU_OPEN.store(taken, Ordering::Relaxed);
-    if taken { (PadState::default(), Vec::new()) } else { (pad, keys) }
+    if taken {
+        (PadState::default(), Vec::new())
+    } else {
+        (filter_vr_chord_pad(pad), keys)
+    }
+}
+
+/// Prevents DualSense / Xbox controller VR chords (`L1+R1+Create/View`, `L1+R1+Y/X`) from leaking
+/// a stray `LB` (pull out weapon) tap into GTA VI.
+fn filter_vr_chord_pad(mut pad: PadState) -> PadState {
+    if !larp_gpu::vr::active() {
+        return pad;
+    }
+    struct PadChordGuard {
+        lb_since: Option<Instant>,
+        rb_since: Option<Instant>,
+        lockout_until: Option<Instant>,
+    }
+    static GUARD: Mutex<PadChordGuard> = Mutex::new(PadChordGuard {
+        lb_since: None,
+        rb_since: None,
+        lockout_until: None,
+    });
+    let now = Instant::now();
+    let mut g = GUARD.lock().unwrap_or_else(|e| e.into_inner());
+    let b = pad.buttons;
+    let both = (b & (LEFT_SHOULDER | RIGHT_SHOULDER)) == (LEFT_SHOULDER | RIGHT_SHOULDER);
+    if both {
+        g.lockout_until = Some(now + Duration::from_millis(320));
+        g.lb_since = None;
+        g.rb_since = None;
+        pad.buttons &= !(LEFT_SHOULDER | RIGHT_SHOULDER | VIEW | X | Y);
+        return pad;
+    }
+    if g.lockout_until.is_some_and(|until| now < until) {
+        g.lb_since = None;
+        g.rb_since = None;
+        pad.buttons &= !(LEFT_SHOULDER | RIGHT_SHOULDER);
+        return pad;
+    }
+    const LEAD: Duration = Duration::from_millis(90);
+    if b & LEFT_SHOULDER != 0 {
+        let t0 = *g.lb_since.get_or_insert(now);
+        if now.saturating_duration_since(t0) < LEAD {
+            pad.buttons &= !LEFT_SHOULDER;
+        }
+    } else {
+        g.lb_since = None;
+    }
+    if b & RIGHT_SHOULDER != 0 {
+        let t0 = *g.rb_since.get_or_insert(now);
+        if now.saturating_duration_since(t0) < LEAD {
+            pad.buttons &= !RIGHT_SHOULDER;
+        }
+    } else {
+        g.rb_since = None;
+    }
+    pad
 }
 
 /// While the layer makes the title's pipelines the title gets a pad at
@@ -888,7 +965,14 @@ impl State {
         if !pad.pressed() && (!keys.is_empty() || typed.pressed()) {
             note_input(LastInput::KeyboardMouse);
         }
-        self.update(devices, PAD, Some(Value::Pad(with_keys(pad, &typed))), now, &mut events);
+        let combined = with_keys(pad, &typed);
+        if larp_gpu::vr::active() {
+            let rs_active = combined.right_x.abs() > 0.12 || combined.right_y.abs() > 0.12;
+            let aiming = combined.left_trigger > 0.15 || combined.right_trigger > 0.15;
+            larp_gpu::vr::set_gamepad_right_stick_active(rs_active);
+            larp_gpu::vr::set_gamepad_aiming(aiming);
+        }
+        self.update(devices, PAD, Some(Value::Pad(combined)), now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
     }
@@ -1625,8 +1709,140 @@ mod host {
         packets: Packets,
     }
 
+    /// Converts OpenXR VR controller sticks, triggers, grips, and buttons into a `PadState`.
+    fn vr_controller_pad() -> Option<PadState> {
+        if !larp_gpu::vr::active() {
+            return None;
+        }
+        let vr = larp_gpu::vr::controller_state();
+        if !vr.active {
+            return None;
+        }
+        let mut buttons = 0u32;
+        if vr.a {
+            buttons |= A;
+        }
+        if vr.b || larp_gpu::vr::punch_active() {
+            buttons |= B;
+        }
+        if vr.x {
+            buttons |= X;
+        }
+        if vr.y {
+            buttons |= Y;
+        }
+        use std::sync::Mutex;
+        use std::time::{Duration, Instant};
+        struct GripGuard {
+            left_since: Option<Instant>,
+            right_since: Option<Instant>,
+            chord_released_at: Option<Instant>,
+        }
+        static GRIP_GUARD: Mutex<GripGuard> = Mutex::new(GripGuard {
+            left_since: None,
+            right_since: None,
+            chord_released_at: None,
+        });
+        let now = Instant::now();
+        let both_grips = vr.left_grip && vr.right_grip;
+        let (allow_lb, allow_rb) = {
+            let mut gg = GRIP_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+            if both_grips {
+                gg.chord_released_at = Some(now);
+                gg.left_since = None;
+                gg.right_since = None;
+                (false, false)
+            } else {
+                let post_chord_lock = gg
+                    .chord_released_at
+                    .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(300));
+                if post_chord_lock {
+                    gg.left_since = None;
+                    gg.right_since = None;
+                    (false, false)
+                } else {
+                    const CHORD_LEAD: Duration = Duration::from_millis(110);
+                    let lb = if vr.left_grip {
+                        let t0 = *gg.left_since.get_or_insert(now);
+                        now.saturating_duration_since(t0) >= CHORD_LEAD
+                    } else {
+                        gg.left_since = None;
+                        false
+                    };
+                    let rb = if vr.right_grip {
+                        let t0 = *gg.right_since.get_or_insert(now);
+                        now.saturating_duration_since(t0) >= CHORD_LEAD
+                    } else {
+                        gg.right_since = None;
+                        false
+                    };
+                    (lb, rb)
+                }
+            }
+        };
+        if allow_lb {
+            buttons |= LEFT_SHOULDER;
+        }
+        if allow_rb {
+            buttons |= RIGHT_SHOULDER;
+        }
+        if vr.left_stick_click {
+            buttons |= LEFT_STICK;
+        }
+        if vr.right_stick_click {
+            buttons |= RIGHT_STICK;
+        }
+        if vr.menu {
+            buttons |= MENU;
+        }
+        let stick_dz = |x: f32, y: f32| -> (f32, f32) {
+            let r = (x * x + y * y).sqrt();
+            if r <= 0.08 {
+                (0.0, 0.0)
+            } else {
+                let s = ((r - 0.08) / 0.92).min(1.0) / r;
+                (x * s, y * s)
+            }
+        };
+        let trig_dz = |v: f32| if v <= 0.05 { 0.0 } else { ((v - 0.05) / 0.95).min(1.0) };
+        let (mut left_x, mut left_y) = stick_dz(vr.left_x, vr.left_y);
+        let (mut right_x, mut right_y) = stick_dz(vr.right_x, vr.right_y);
+        if both_grips {
+            buttons &= !(LEFT_SHOULDER | RIGHT_SHOULDER | X | Y | VIEW);
+            let (dx, dy) = if (left_x * left_x + left_y * left_y) >= (right_x * right_x + right_y * right_y) {
+                (left_x, left_y)
+            } else {
+                (right_x, right_y)
+            };
+            if dy > 0.45 {
+                buttons |= UP;
+            } else if dy < -0.45 {
+                buttons |= DOWN;
+            }
+            if dx < -0.45 {
+                buttons |= LEFT;
+            } else if dx > 0.45 {
+                buttons |= RIGHT;
+            }
+            left_x = 0.0;
+            left_y = 0.0;
+            right_x = 0.0;
+            right_y = 0.0;
+        }
+        Some(PadState {
+            buttons,
+            left_trigger: trig_dz(vr.left_trigger),
+            right_trigger: trig_dz(vr.right_trigger),
+            left_x,
+            left_y,
+            right_x,
+            right_y,
+        })
+    }
+
     impl Source for Host {
         fn pad(&mut self, slot: usize) -> Option<PadState> {
+            let vr_pad = if slot == 0 { vr_controller_pad() } else { None };
             // The slots are asked about once here, so that the first poll
             // sees the pads there are, then by a thread of their own.
             static EMPTY: std::sync::Once = std::sync::Once::new();
@@ -1641,7 +1857,7 @@ mod host {
                 });
             });
             if !CONNECTED[slot].load(Ordering::Relaxed) {
-                return None;
+                return vr_pad;
             }
             let mut state = XINPUT_STATE::default();
             let asked = Instant::now();
@@ -1651,12 +1867,15 @@ mod host {
             if failed {
                 CONNECTED[slot].store(false, Ordering::Relaxed);
                 self.packets.gone(slot);
-                return None;
+                return vr_pad;
             }
             let down = u32::from(state.Gamepad.wButtons)
                 | (u32::from(state.Gamepad.bLeftTrigger >= TRIGGER_DOWN) << 16)
                 | (u32::from(state.Gamepad.bRightTrigger >= TRIGGER_DOWN) << 17);
-            let pad = convert(&state.Gamepad);
+            let pad = match vr_pad {
+                Some(vp) => with_keys(convert(&state.Gamepad), &vp),
+                None => convert(&state.Gamepad),
+            };
             self.packets.read(slot, state.dwPacketNumber, down, &pad);
             Some(pad)
         }

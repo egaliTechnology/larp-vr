@@ -401,6 +401,10 @@ pub(crate) struct State {
     /// A foreign pass (`after_foreign`, `twin_out` plane pass) may have left
     /// non-null targets bound on the host list; cleared by `flush_replay`.
     dirty_targets: bool,
+    /// Whether D3D12 VRS Tier 2 shading-rate image is currently bound on this list.
+    vrs_bound: bool,
+    /// Scratch scissors mapped into the VR HUD viewport.
+    hud_scissors: Vec<RECT>,
     /// What the title set that goes straight onto the host list, kept for
     /// the host list that continues this one after a cut ([`State::replay`]):
     /// the render target and depth handles, viewports, scissors, blend
@@ -2722,6 +2726,8 @@ impl State {
             host_topology,
             pending_replay,
             dirty_targets,
+            vrs_bound,
+            hud_scissors,
             target_handles,
             depth_handle,
             targets_set,
@@ -2796,6 +2802,8 @@ impl State {
         *host_topology = None;
         *pending_replay = true;
         *dirty_targets = false;
+        *vrs_bound = false;
+        hud_scissors.reuse();
         target_handles.reuse();
         *depth_handle = 0;
         *targets_set = false;
@@ -3301,6 +3309,18 @@ impl State {
                 dsv.as_ref().map(std::ptr::from_ref),
             )
         };
+        if crate::vr::active() {
+            let (tw, th) = self
+                .targets
+                .first()
+                .and_then(|&t| crate::resource::host_resource(t as crate::object::This))
+                .map(|tex| {
+                    let d = unsafe { tex.GetDesc() };
+                    (d.Width as u32, d.Height)
+                })
+                .unwrap_or((0, 0));
+            crate::vr::vrs::apply_for_targets(&list.list, tw, th, !rtvs.is_empty(), &mut self.vrs_bound);
+        }
         self.scratch.rtvs = rtvs;
     }
 
@@ -3422,6 +3442,7 @@ impl State {
         self.host_topology = None;
         self.pending_replay = true;
         self.dirty_targets |= dirty_targets;
+        self.vrs_bound = false;
     }
 
     /// Replays deferred graphics fixed-function state onto `list` just before
@@ -7401,11 +7422,18 @@ impl State {
             let recorded =
                 self.record_before(list, false, || format!("draw {count}x{instances} from {from} instance {first_instance}"));
             list.note_gpu_work();
+            let vr_hud = self.vr_hud_viewport(false);
+            if let Some(vp) = vr_hud {
+                self.apply_vr_hud_viewport(list, vp);
+            }
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
+            if vr_hud.is_some() {
+                self.restore_vr_hud_viewport(list);
+            }
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
             #[cfg(feature = "diagnostics")]
@@ -7572,6 +7600,10 @@ impl State {
                 format!("indexed {indices}x{instances} from {first} base {base} instance {first_instance}")
             });
             list.note_gpu_work();
+            let vr_hud = self.vr_hud_viewport(true);
+            if let Some(vp) = vr_hud {
+                self.apply_vr_hud_viewport(list, vp);
+            }
             // SAFETY: an open list with everything set.
             unsafe {
                 if expand_rects {
@@ -7586,6 +7618,9 @@ impl State {
                         .DrawIndexedInstanced(indices, instances, first, base, first_instance)
                 }
             };
+            if vr_hud.is_some() {
+                self.restore_vr_hud_viewport(list);
+            }
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
             #[cfg(feature = "diagnostics")]
@@ -7599,6 +7634,64 @@ impl State {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
+        }
+    }
+
+    fn vr_hud_viewport(&self, indexed: bool) -> Option<D3D12_VIEWPORT> {
+        if !crate::vr::active() || !crate::vr::head_tracking_live() {
+            return None;
+        }
+        let s = crate::vr::hud_scale();
+        if s >= 0.995 {
+            return None;
+        }
+        if !indexed && self.depth == 0 {
+            return None;
+        }
+        let &[target] = self.targets.as_slice() else { return None };
+        let [viewport] = self.viewports.as_slice() else { return None };
+        if (viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height) != (0.0, 0.0, 3840.0, 2160.0) {
+            return None;
+        }
+        let resource = crate::resource::host_copy_made(target as This)?;
+        // SAFETY: the shared host copy remains live for this query.
+        let desc = unsafe { resource.texture.GetDesc() };
+        if (desc.Width, desc.Height, desc.Format.0) != (3840, 2160, 28) {
+            return None;
+        }
+        let w = 3840.0 * s;
+        let h = 2160.0 * s;
+        Some(D3D12_VIEWPORT {
+            TopLeftX: (3840.0 - w) * 0.5,
+            TopLeftY: (2160.0 - h) * 0.5,
+            Width: w,
+            Height: h,
+            ..*viewport
+        })
+    }
+
+    fn apply_vr_hud_viewport(&mut self, list: &HostList, vp: D3D12_VIEWPORT) {
+        viewports(list, &[vp]);
+        if !self.scissors.is_empty() {
+            let sx = vp.Width / 3840.0;
+            let sy = vp.Height / 2160.0;
+            self.hud_scissors.clear();
+            for r in &self.scissors {
+                self.hud_scissors.push(RECT {
+                    left: (vp.TopLeftX + r.left as f32 * sx).floor() as i32,
+                    top: (vp.TopLeftY + r.top as f32 * sy).floor() as i32,
+                    right: (vp.TopLeftX + r.right as f32 * sx).ceil() as i32,
+                    bottom: (vp.TopLeftY + r.bottom as f32 * sy).ceil() as i32,
+                });
+            }
+            scissors(list, &self.hud_scissors);
+        }
+    }
+
+    fn restore_vr_hud_viewport(&self, list: &HostList) {
+        viewports(list, &self.viewports);
+        if !self.scissors.is_empty() {
+            scissors(list, &self.scissors);
         }
     }
 }

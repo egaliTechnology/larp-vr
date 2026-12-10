@@ -724,7 +724,64 @@ fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
 }
 
 pub(crate) fn is_skipped(this: This) -> bool {
-    !this.is_null() && skipped_shader(&pipeline(this).shaders).is_some()
+    if this.is_null() {
+        return false;
+    }
+    let shaders = &pipeline(this).shaders;
+    if skipped_shader(shaders).is_some() {
+        return true;
+    }
+    if crate::vr::active() {
+        // Live VR Ray Tracing toggle (`F10 -> VR -> Ray Tracing`):
+        //   0 = Full, 1 = No RT Reflections, 2 = GI Only, 3 = Off (all RT + FinalGather).
+        let rt = crate::vr::rt_mode();
+        if rt != 0 {
+            const RT_REFL: [&str; 3] = [
+                "6d7fe7745ab9c6d8", // RaytraceVBuffer_RayBinning_ShaderBinning_Mixed_WithFar
+                "3592426e3e9142d8", // Primary_GatherVBuffer_WithFar
+                "36f04a4ed0ad1d9b", // GatherAlphaVBuffer_WithFar
+            ];
+            const RT_SHADOWS: [&str; 7] = [
+                "0873f80dd84a3c5c", // RaytraceShadows_Mixed
+                "17829ac71aab4e8d", // RTDistantShadowTraceTemporalUpsample4X32_Tiled
+                "32ed072b9f845048", // LaserLightShadowRaytracing
+                "559d9f0184e15fe3", // TraceShadowRays_Checkerboard
+                "a1b20bc47e3c9597", // RTDistantShadowTrace32_Tiled
+                "afeea48bbb9913ad", // RTDistantShadowTraceLeakPlugTemporalUpsample4X32_Tiled
+                "e8c962358d862e3f", // RTDistantShadowTraceLeakPlug32_Tiled
+            ];
+            const RT_GI: [&str; 5] = [
+                "f22a76fcb967ee59", // ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning_WithFar
+                "b58eb3ca6ee46427", // IrradianceCache_GatherVBuffer_WithFar
+                "f607780aa8e502d0", // IrradianceCache_ShadowTrace_WithFar
+                "2dc364df5d3278b8", // FinalGather_0_1_1_0
+                "940c2635dc1312f4", // FinalGather_1_1_1_0
+            ];
+            if shaders.iter().any(|s| {
+                let h = s.hash.as_str();
+                RT_REFL.contains(&h)
+                    || (rt >= 2 && RT_SHADOWS.contains(&h))
+                    || (rt >= 3 && RT_GI.contains(&h))
+            }) {
+                return true;
+            }
+        }
+        // Safe Pass-1 Stereo Reuse (`dt = 0` Right eye in Synced Sequential Stereo).
+        if crate::vr::pass1_reuse_safe_active() {
+            const PASS1_WORLD_SHADERS: [&str; 6] = [
+                "b58eb3ca6ee46427", // IrradianceCache_GatherVBuffer_WithFar
+                "a74a0746279f960d", // IrradianceCache_GatherVBuffer
+                "f607780aa8e502d0", // IrradianceCache_ShadowTrace_WithFar
+                "5f13c9550dc4ab39", // IrradianceCache_ShadowTrace
+                "e07a678d3f79d4cd", // CS_IrradianceCache_RegisterAllocationRequests
+                "5b2ce592c3a5dd09", // CS_DensityShadowMapMips
+            ];
+            if shaders.iter().any(|s| PASS1_WORLD_SHADERS.contains(&s.hash.as_str())) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped

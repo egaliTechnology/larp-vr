@@ -229,15 +229,18 @@ pub fn set_keyboard_driving(on: bool) {
 /// Installs vehicle seat + auto-center support when MnK (`bindings.ini`) is on
 /// and the image is build 1.0.2.1 (`blake3_hex`). Call before the title runs.
 pub fn install_for(blake3_hex: &str, base: usize) {
-    let Some(cfg) = crate::modules::gameinput::mnk::vehicle_settings() else {
-        return;
-    };
     if !blake3_hex.to_ascii_lowercase().starts_with(BUILD_1_0_2_1) {
         tracing::warn!(
             "vehicle controls: not for this build, keyboard driving and auto-center stay off"
         );
         return;
     }
+    let Some(cfg) = crate::modules::gameinput::mnk::vehicle_settings() else {
+        if larp_gpu::vr::active() {
+            BASE.store(base, Ordering::Release);
+        }
+        return;
+    };
     // Always record `BASE` and install the auto-center hook when `bindings.ini` is
     // active so `KeyboardDriving` and `VehicleAutoCenter` toggle 100% live in F10.
     BASE.store(base, Ordering::Release);

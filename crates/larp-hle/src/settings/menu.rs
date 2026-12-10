@@ -46,7 +46,114 @@ const EFFECT_ROWS: usize = 2;
 
 const PAGES: [Page; 2] = [Page::Picture, Page::Untested];
 const CONTROLS_PAGE: usize = 2;
-const PAGE_COUNT: usize = 3;
+const VR_PAGE: usize = 3;
+const PAGE_COUNT: usize = 4;
+
+const VR_FOV_DLSS_STEPS: &[u32] = &[100, 75, 65, 55, 45, 35, 25];
+const VR_IPD_STEPS: &[f32] = &[0.0, 55.0, 58.0, 60.0, 63.0, 65.0, 68.0, 70.0, 72.0, 75.0];
+const VR_SCALE_STEPS: &[f32] = &[0.50, 0.75, 0.85, 1.00, 1.15, 1.25, 1.50];
+const VR_HUD_STEPS: &[f32] = &[0.55, 0.62, 0.68, 0.75, 0.85, 1.00];
+
+#[derive(Clone, Copy, Debug)]
+enum VrRow {
+    StereoMode,
+    OfxrMode,
+    FoveatedDlss,
+    DlssNr,
+    Vrs,
+    RayTracing,
+    StereoPass1Reuse,
+    Ipd,
+    WorldScale,
+    HudScale,
+    NoNudity,
+    Recenter,
+}
+
+const VR_ROWS: &[VrRow] = &[
+    VrRow::StereoMode,
+    VrRow::OfxrMode,
+    VrRow::FoveatedDlss,
+    VrRow::DlssNr,
+    VrRow::Vrs,
+    VrRow::RayTracing,
+    VrRow::StereoPass1Reuse,
+    VrRow::Ipd,
+    VrRow::WorldScale,
+    VrRow::HudScale,
+    VrRow::NoNudity,
+    VrRow::Recenter,
+];
+
+fn vr_choices(r: VrRow) -> Vec<String> {
+    match r {
+        VrRow::StereoMode => vec!["Synced Sequential".into(), "AER True Stereo".into(), "Depth 3D".into(), "Mono 2D".into()],
+        VrRow::OfxrMode => vec!["DLSS-FG OFA".into(), "DLSS-FG MVs".into(), "DLSS-FG Depth3D Only".into(), "Depth ASW".into(), "ATW Only".into()],
+        VrRow::FoveatedDlss => VR_FOV_DLSS_STEPS.iter().map(|&p| if p >= 100 { "Off (100%)".into() } else { format!("{p}% center") }).collect(),
+        VrRow::DlssNr => vec!["Off".into(), "Subtle (0.5)".into(), "Balanced (1.0)".into(), "Strong (1.5)".into()],
+        VrRow::Vrs => vec!["Off".into(), "Quality (2x2)".into(), "Balanced (2x2/4x4)".into(), "Performance (4x4)".into()],
+        VrRow::RayTracing => vec!["Full".into(), "No RT Reflections".into(), "GI Only".into(), "Off (Max FPS)".into()],
+        VrRow::StereoPass1Reuse => vec!["Off".into(), "On (Safe)".into()],
+        VrRow::Ipd => VR_IPD_STEPS.iter().map(|&v| if v == 0.0 { "Headset Auto".into() } else { format!("{v:.0} mm") }).collect(),
+        VrRow::WorldScale => VR_SCALE_STEPS.iter().map(|&v| format!("{v:.2}x")).collect(),
+        VrRow::HudScale => VR_HUD_STEPS.iter().map(|&v| format!("{:.0}%", v * 100.0)).collect(),
+        VrRow::NoNudity => vec!["Off".into(), "On (CERO Modesty)".into()],
+        VrRow::Recenter => vec!["Press Enter".into()],
+    }
+}
+
+fn vr_current_idx(r: VrRow) -> usize {
+    use larp_gpu::vr;
+    match r {
+        VrRow::StereoMode => vr::stereo_mode() as usize,
+        VrRow::OfxrMode => vr::ofxr_mode() as usize,
+        VrRow::FoveatedDlss => VR_FOV_DLSS_STEPS.iter().position(|&v| v == vr::foveated_dlss_pct()).unwrap_or(0),
+        VrRow::DlssNr => vr::dlss_nr_mode() as usize,
+        VrRow::Vrs => vr::vrs_mode() as usize,
+        VrRow::RayTracing => vr::rt_mode() as usize,
+        VrRow::StereoPass1Reuse => usize::from(vr::pass1_reuse_mode() != 0),
+        VrRow::Ipd => nearest_idx(VR_IPD_STEPS, vr::ipd_mm()),
+        VrRow::WorldScale => nearest_idx(VR_SCALE_STEPS, vr::world_scale()),
+        VrRow::HudScale => nearest_idx(VR_HUD_STEPS, vr::hud_scale()),
+        VrRow::NoNudity => usize::from(crate::modesty::enabled()),
+        VrRow::Recenter => 0,
+    }
+}
+
+fn vr_apply(r: VrRow, idx: usize) {
+    use larp_gpu::vr;
+    match r {
+        VrRow::StereoMode => vr::set_stereo_mode(idx as u32),
+        VrRow::OfxrMode => vr::set_ofxr_mode(idx as u32),
+        VrRow::FoveatedDlss => vr::set_foveated_dlss_pct(VR_FOV_DLSS_STEPS[idx.min(VR_FOV_DLSS_STEPS.len() - 1)]),
+        VrRow::DlssNr => vr::set_dlss_nr_mode(idx as u32),
+        VrRow::Vrs => vr::set_vrs_mode(idx as u32),
+        VrRow::RayTracing => vr::set_rt_mode(idx as u32),
+        VrRow::StereoPass1Reuse => vr::set_pass1_reuse_mode(u32::from(idx != 0)),
+        VrRow::Ipd => vr::set_ipd_mm(VR_IPD_STEPS[idx.min(VR_IPD_STEPS.len() - 1)]),
+        VrRow::WorldScale => vr::set_world_scale(VR_SCALE_STEPS[idx.min(VR_SCALE_STEPS.len() - 1)]),
+        VrRow::HudScale => vr::set_hud_scale(VR_HUD_STEPS[idx.min(VR_HUD_STEPS.len() - 1)]),
+        VrRow::NoNudity => crate::modesty::set_enabled(idx != 0),
+        VrRow::Recenter => vr::recenter(),
+    }
+}
+
+fn vr_row_meta(r: VrRow) -> (&'static str, &'static str) {
+    match r {
+        VrRow::StereoMode => ("VR Stereo Mode", "Synced Sequential (zero ghosting), AER True Stereo, Depth 3D, or Mono 2D."),
+        VrRow::OfxrMode => ("VR Frame Gen / OFXR", "Controls how frame generation and OpenXR reprojection interact in VR."),
+        VrRow::FoveatedDlss => ("CheekyFoveated DLSS", "Runs NGX DLSS/DLAA only on the center fovea subrect for large GPU savings."),
+        VrRow::DlssNr => ("Cheeky DLSS-NR", "Optional NGX Neural Rendering sharpening/denoising pass inside the fovea."),
+        VrRow::Vrs => ("VR Variable Rate Shading", "D3D12 Tier 2 radial foveated shading rate (2x2 / 4x4 in periphery)."),
+        VrRow::RayTracing => ("VR Ray Tracing", "Live RT shader toggle (Off disables RT + FinalGather for ~14% more FPS)."),
+        VrRow::StereoPass1Reuse => ("Pass-1 Stereo Reuse", "Skips redundant Pass-1 TLAS + world-space GI/shadow updates in Synced Stereo."),
+        VrRow::Ipd => ("IPD Override", "0 = use headset OpenXR IPD, or override in millimeters."),
+        VrRow::WorldScale => ("World Scale", "Scales stereo IPD separation (1.00x = real-world scale)."),
+        VrRow::HudScale => ("VR HUD Scale", "Pulls GTA VI's HUD and F9 overlay inward into the headset sweet spot."),
+        VrRow::NoNudity => ("No Nudity (CERO)", "Enables GTA VI's built-in CERO modesty filter while keeping English."),
+        VrRow::Recenter => ("Recenter VR View", "Resets forward seated/standing orientation (also Both Grips + Y)."),
+    }
+}
 
 const AIM_SENS_STEPS: &[f32] = &[
     0.0004, 0.0006, 0.0008, 0.0010, 0.0012, 0.0015, 0.0018, 0.0022, 0.0026, 0.0030, 0.0040, 0.0050,
@@ -521,10 +628,61 @@ fn act_on_controls(s: &mut State, act: u32) {
     }
 }
 
+fn act_on_vr(s: &mut State, act: u32) {
+    let at = s.menu.cursor[VR_PAGE].min(VR_ROWS.len().saturating_sub(1));
+    let row = VR_ROWS[at];
+    s.menu.note = None;
+    if let Some(e) = s.menu.edit {
+        let n = vr_choices(row).len().max(1);
+        if act & (UP | LEFT) != 0 {
+            s.menu.edit = Some((e + n - 1) % n);
+        } else if act & (DOWN | RIGHT) != 0 {
+            s.menu.edit = Some((e + 1) % n);
+        } else if act & CONFIRM != 0 {
+            s.menu.edit = None;
+            vr_apply(row, e);
+        } else if act & BACK != 0 {
+            s.menu.edit = None;
+        }
+        return;
+    }
+    if act & UP != 0 {
+        s.menu.cursor[VR_PAGE] = (at + VR_ROWS.len() - 1) % VR_ROWS.len();
+    } else if act & DOWN != 0 {
+        s.menu.cursor[VR_PAGE] = (at + 1) % VR_ROWS.len();
+    } else if act & (LEFT | PREV_PAGE) != 0 {
+        s.menu.page = (s.menu.page + PAGE_COUNT - 1) % PAGE_COUNT;
+    } else if act & (RIGHT | NEXT_PAGE) != 0 {
+        s.menu.page = (s.menu.page + 1) % PAGE_COUNT;
+    } else if act & CONFIRM != 0 {
+        if matches!(row, VrRow::Recenter) {
+            larp_gpu::vr::recenter();
+            s.menu.note = Some("VR view recentered.".to_owned());
+        } else {
+            s.menu.edit = Some(vr_current_idx(row));
+        }
+    } else if act & BACK != 0 {
+        close(s);
+        return;
+    }
+    let page = s.menu.page;
+    let at = s.menu.cursor[page];
+    let top = &mut s.menu.top[page];
+    if at < *top {
+        *top = at;
+    } else if at >= *top + VISIBLE {
+        *top = at + 1 - VISIBLE;
+    }
+}
+
 fn act_on(s: &mut State, act: u32) {
     let page = s.menu.page;
     if page == CONTROLS_PAGE {
         act_on_controls(s, act);
+        return;
+    }
+    if page == VR_PAGE {
+        act_on_vr(s, act);
         return;
     }
     let list = on_page(s, page);
@@ -655,8 +813,8 @@ fn when_text(when: When) -> (&'static str, Tone) {
 
 fn title_bar(page: usize) -> Row {
     let mut title = vec![span(1, "Settings", Tone::Heading)];
-    let mut column = 42;
-    for (i, name) in ["Picture", "Untested", "Controls"].iter().enumerate() {
+    let mut column = 36;
+    for (i, name) in ["Picture", "Untested", "Controls", "VR"].iter().enumerate() {
         let tone = if i == page { Tone::Value } else { Tone::Dim };
         let text = if i == page {
             format!("[{name}]")
@@ -841,11 +999,68 @@ fn show_controls(s: &State) {
     overlay::show(Panel { columns: COLUMNS, rows });
 }
 
+fn show_vr(s: &State) {
+    let at = s.menu.cursor[VR_PAGE].min(VR_ROWS.len().saturating_sub(1));
+    let top = s.menu.top[VR_PAGE];
+    let mut rows = Vec::new();
+    rows.push(title_bar(VR_PAGE));
+    rows.push(row(
+        Band::Plain,
+        vec![
+            span(1, "Live PCVR settings (auto-saved to vr_settings.ini).", Tone::Dim),
+            span(WHEN_AT + 6, format!("{}/{}", at + 1, VR_ROWS.len()), Tone::Dim),
+        ],
+    ));
+    rows.push(rule());
+    for slot in 0..VISIBLE {
+        let Some(&item) = VR_ROWS.get(top + slot) else {
+            rows.push(row(Band::Plain, Vec::new()));
+            continue;
+        };
+        let selected = top + slot == at;
+        let (label, _) = vr_row_meta(item);
+        let choices = vr_choices(item);
+        let cur = vr_current_idx(item).min(choices.len().saturating_sub(1));
+        let label_tone = if selected { Tone::Heading } else { Tone::Text };
+        let mut spans = vec![span(LABEL_AT, label, label_tone)];
+        if let Some(e) = s.menu.edit.filter(|_| selected) {
+            let txt = choices.get(e).map(String::as_str).unwrap_or("");
+            spans.push(span(VALUE_AT, format!("< {txt} >"), Tone::Value));
+        } else {
+            let txt = choices.get(cur).map(String::as_str).unwrap_or("");
+            spans.push(span(VALUE_AT, txt.to_owned(), Tone::Value));
+        }
+        spans.push(span(WHEN_AT, "now", Tone::Now));
+        rows.push(row(if selected { Band::Selected } else { Band::Plain }, spans));
+    }
+    rows.push(rule());
+    let about_text = VR_ROWS.get(at).map_or("", |&item| vr_row_meta(item).1);
+    let mut about = wrap(about_text, (COLUMNS - 2) as usize);
+    about.resize(ABOUT_ROWS, String::new());
+    for line in about.into_iter().take(ABOUT_ROWS) {
+        rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
+    }
+    let note = s.menu.note.as_deref().unwrap_or("Applies immediately and saves to vr_settings.ini.");
+    rows.push(row(Band::Plain, vec![span(1, note, Tone::Now)]));
+    rows.push(rule());
+    let hints = if s.menu.edit.is_some() {
+        "Left/Right choose   A/Enter set   B/Esc cancel"
+    } else {
+        "Up/Down move  Left/Right tab  A/Enter edit  B/Esc close  F10 hide"
+    };
+    rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
+    overlay::show(Panel { columns: COLUMNS, rows });
+}
+
 /// The panel for the menu as it stands, shown from the next present.
 fn show(s: &State) {
     let page = s.menu.page;
     if page == CONTROLS_PAGE {
         show_controls(s);
+        return;
+    }
+    if page == VR_PAGE {
+        show_vr(s);
         return;
     }
     let list = on_page(s, page);

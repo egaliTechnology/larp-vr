@@ -173,6 +173,18 @@ pub(crate) fn shown() -> bool {
     SHOWN.load(Ordering::Acquire)
 }
 
+/// Whether the interactive center settings menu (`F10`, `Place::Middle`) is open.
+/// In VR, only `menu_shown()` switches to the floating menu screen; the performance overlay
+/// (`Place::Corner`) and pipeline progress (`Place::Top`) stay in full head-tracked 3D VR!
+pub(crate) fn menu_shown() -> bool {
+    SLOTS[Place::Middle as usize].shown.load(Ordering::Acquire)
+}
+
+/// Whether a non-menu HUD overlay (Performance Overlay or Pipeline Progress) is shown.
+pub(crate) fn hud_only_shown() -> bool {
+    shown() && !menu_shown()
+}
+
 /// A cell of the grid before scaling: the smoothed glyph (10 x 18) and a
 /// pixel of space on either side and below it.
 const CELL_W: u32 = 12;
@@ -743,6 +755,7 @@ fn picture(place: Place, drawn: u64, look_of: impl FnOnce(&Panel) -> Option<Look
 }
 
 pub(crate) use copy::record;
+pub(crate) use copy::record_vr_hud;
 use copy::{CornerOutput, Prepared, prepare_corner};
 
 /// The copy of the drawn panel into the back buffer (D3D12).
@@ -856,7 +869,28 @@ mod copy {
         let buffers: Vec<ID3D12Resource> = PLACES
             .iter()
             .filter(|&&place| SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire))
-            .filter_map(|&place| record_one(host, list, back, format, texel, width, height, place))
+            .filter_map(|&place| record_one(host, list, back, format, texel, width, height, place, false))
+            .collect();
+        (!buffers.is_empty()).then_some(buffers)
+    }
+
+    /// Records ONLY the non-menu HUD overlays (`Place::Corner` performance overlay & `Place::Top`
+    /// pipeline banner) directly into a VR frame copy texture (`back`, in `COPY_DEST` state),
+    /// inset inward by `vr::hud_scale()` so the FPS/GPU/CPU overlay sits comfortably inside the
+    /// VR headset's FOV sweet spot while keeping full head-tracked 3D VR active!
+    pub(crate) fn record_vr_hud(
+        host: &crate::host::Host,
+        list: &ID3D12GraphicsCommandList,
+        back: &ID3D12Resource,
+        format: DXGI_FORMAT,
+        width: u32,
+        height: u32,
+    ) -> Option<Vec<ID3D12Resource>> {
+        let texel = texel(format)?;
+        let buffers: Vec<ID3D12Resource> = [Place::Corner, Place::Top]
+            .iter()
+            .filter(|&&place| SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire))
+            .filter_map(|&place| record_one(host, list, back, format, texel, width, height, place, true))
             .collect();
         (!buffers.is_empty()).then_some(buffers)
     }
@@ -872,10 +906,11 @@ mod copy {
         width: u32,
         height: u32,
         place: Place,
+        vr_inset: bool,
     ) -> Option<ID3D12Resource> {
         if place == Place::Corner && perf::off_present() {
             let ready = perf::drawn((width, height, format))?;
-            return record_prepared(list, back, width, height, place, &ready);
+            return record_prepared(list, back, width, height, place, &ready, vr_inset);
         }
         let mut drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
         let output = (width, height, format.0);
@@ -895,7 +930,7 @@ mod copy {
             d.panel = Some(prepare(host, &picture, format, texel, inset)?);
             d.number = number;
         }
-        record_prepared(list, back, width, height, place, d.panel.as_ref()?)
+        record_prepared(list, back, width, height, place, d.panel.as_ref()?, vr_inset)
     }
 
     fn record_prepared(
@@ -905,6 +940,7 @@ mod copy {
         height: u32,
         place: Place,
         panel: &Prepared,
+        vr_inset: bool,
     ) -> Option<ID3D12Resource> {
         let Prepared { buffer, footprint, inset } = panel;
         let inset = *inset;
@@ -912,10 +948,14 @@ mod copy {
         if f.Width + inset > width || f.Height + inset > height {
             return None;
         }
-        let (x, y) = match place {
-            Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
-            Place::Corner => (inset, inset),
-            Place::Top => ((width - f.Width) / 2, inset),
+        let (x, y) = if vr_inset {
+            vr_place(place, (f.Width, f.Height), (width, height), inset)
+        } else {
+            match place {
+                Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
+                Place::Corner => (inset, inset),
+                Place::Top => ((width - f.Width) / 2, inset),
+            }
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
@@ -934,6 +974,21 @@ mod copy {
         // the list has run.
         unsafe { list.CopyTextureRegion(&to, x, y, 0, &from, None) };
         Some(buffer.clone())
+    }
+
+    /// Positions a HUD panel (`Corner` performance overlay or `Top` banner) inside the VR FOV
+    /// sweet spot using `vr::hud_scale()` so it is easily readable inside the headset.
+    fn vr_place(place: Place, panel: (u32, u32), output: (u32, u32), inset: u32) -> (u32, u32) {
+        let s = crate::vr::hud_scale().clamp(0.50, 1.0);
+        let pad_x = ((output.0 as f32) * (1.0 - s) * 0.5).round() as u32;
+        let pad_y = ((output.1 as f32) * (1.0 - s) * 0.5).round() as u32;
+        let max_x = output.0.saturating_sub(panel.0);
+        let max_y = output.1.saturating_sub(panel.1);
+        match place {
+            Place::Corner => ((inset + pad_x).min(max_x), (inset + pad_y).min(max_y)),
+            Place::Top => ((output.0.saturating_sub(panel.0)) / 2, (inset + pad_y).min(max_y)),
+            Place::Middle => ((output.0.saturating_sub(panel.0)) / 2, (output.1.saturating_sub(panel.1)) / 2),
+        }
     }
 }
 

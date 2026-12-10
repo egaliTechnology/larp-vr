@@ -964,6 +964,27 @@ pub(crate) fn report() {
         last_stage.len(),
         draws.join("; ")
     );
+    if crate::vr::active() {
+        let top20: Vec<String> = all
+            .iter()
+            .take(20)
+            .map(|(ms, n, _, name)| format!("{name}={ms:.2}ms({n:.0}x)"))
+            .collect();
+        let top12_px: Vec<String> = last_stage
+            .iter()
+            .take(12)
+            .map(|(name, ms)| format!("{name}={ms:.2}ms"))
+            .collect();
+        crate::vr::log_msg(&format!(
+            "vr: CARD_TIMES ({frames:.0}f): gfx={:.2}ms ({}k), comp={:.2}ms ({}k) | TOP: {} | PIXEL: {}",
+            queues[0].0,
+            queues[0].1,
+            queues[1].0,
+            queues[1].1,
+            top20.join(", "),
+            top12_px.join(", "),
+        ));
+    }
     crate::framewaits::report(frames);
     crate::tablefill::report(frames);
     crate::descriptor::stage::ways::report(frames);

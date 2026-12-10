@@ -14502,7 +14502,21 @@ impl Host {
             if let Some((buffer, footprint)) = capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
             }
-            {
+            if crate::vr::active() {
+                if !crate::overlay::menu_shown() {
+                    let (mut pre, mut post) = crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_SOURCE);
+                    let ui = over.first().map(|plane| {
+                        let (upre, upost) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_COPY_SOURCE);
+                        pre.extend(upre);
+                        post.extend(upost);
+                        &plane.0.texture
+                    });
+                    crate::vr::submit_frame_bracketed(self, texture, ui, &pre, &post, format);
+                } else {
+                    crate::vr::submit_frame(self, &back, D3D12_RESOURCE_STATE_PRESENT, None, format, 0);
+                }
+            }
+            if overlay_shown || streamline || xefg || !crate::vr::should_skip_desktop_present() {
                 let _zone = larp_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
                 if xefg {

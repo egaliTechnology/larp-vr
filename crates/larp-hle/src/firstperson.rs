@@ -14,16 +14,22 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 const FIRST_PERSON: u32 = 2;
 
 static ON: AtomicBool = AtomicBool::new(false);
+static EXPLICIT: AtomicBool = AtomicBool::new(false);
 /// The mode is ours, and what the title's was.
 static HELD: AtomicBool = AtomicBool::new(false);
 static SAVED: AtomicU32 = AtomicU32::new(0);
 
 /// The option's value (`crate::settings`).
 pub fn set(on: bool) {
+    EXPLICIT.store(true, Ordering::Release);
     ON.store(on, Ordering::Release);
+    larp_gpu::vr::set_third_person_active(!on);
 }
 
 pub fn on() -> bool {
+    if !EXPLICIT.load(Ordering::Acquire) && larp_gpu::vr::active() {
+        return true;
+    }
     ON.load(Ordering::Acquire)
 }
 
