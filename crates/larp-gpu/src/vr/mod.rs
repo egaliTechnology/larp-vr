@@ -593,7 +593,7 @@ fn load_saved_settings() {
             "dlss_nr_mode" => if let Ok(n) = val.parse::<u32>() { set_dlss_nr_mode(n); loaded += 1; },
             "vrs_mode" => if let Ok(n) = val.parse::<u32>() { set_vrs_mode(n); loaded += 1; },
             "rt_mode" => if let Ok(n) = val.parse::<u32>() { set_rt_mode(n); loaded += 1; },
-            "pass1_reuse_mode" => if let Ok(n) = val.parse::<u32>() { set_pass1_reuse_mode(n); loaded += 1; },
+            "pass1_reuse_mode" => { /* always kept at high-performance mode (1) */ }
             "perf_overlay" => if let Ok(n) = val.parse::<u32>() {
                 crate::overlay::perf::set_size(crate::overlay::perf::Size::of(n));
                 loaded += 1;
