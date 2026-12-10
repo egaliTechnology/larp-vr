@@ -1124,6 +1124,8 @@ impl Presenting {
         if crate::vr::active() && !crate::overlay::menu_shown() && crate::vr::should_skip_desktop_present() {
             let ui = pictures.over.first().map(|(r, _)| (r, PICTURE_REST));
             crate::vr::submit_frame_eye(host, source, PICTURE_REST, ui, DXGI_FORMAT(pictures.made_for.2), 0, fg_frac, eye_opt, exact_q);
+            crate::overlay::perf::presented();
+            PRESENTED.fetch_add(1, Relaxed);
             return;
         }
         // SAFETY: our swap chain.

@@ -189,7 +189,7 @@ fn vr_choices(r: VrRow) -> Vec<String> {
         ],
         VrRow::StereoPass1Reuse => vec!["Off (Full 2-Pass)".into(), "On (Reuse BVH + World GI)".into()],
         VrRow::TimeOfDay => vec!["Auto".into(), "Morning (7:00)".into(), "Afternoon (14:00)".into(), "Evening (18:30)".into(), "Night (22:30)".into()],
-        VrRow::PerfOverlay => vec!["Off".into(), "Simple (Compact In-VR)".into(), "Full (Graphs + VRAM)".into()],
+        VrRow::PerfOverlay => vec!["Off".into(), "Small (Compact In-VR Pill)".into(), "Medium (Full Stats)".into()],
         VrRow::HfovClamp => VR_HFOV_CLAMP_STEPS.iter().map(|&d| if d == 0 { "Auto (1:1 Aspect)".into() } else { format!("{d} deg") }).collect(),
         VrRow::VfovClamp => VR_VFOV_CLAMP_STEPS.iter().map(|&d| match d { 0 => "Game Default".into(), 95 => "95 deg (Full VR)".into(), v => format!("{v} deg") }).collect(),
         VrRow::SixDof => vec!["Off (3DoF)".into(), "On (In-Engine 6DoF)".into()],
@@ -266,8 +266,8 @@ fn vr_apply(r: VrRow, idx: usize) {
         VrRow::PerfOverlay => {
             use larp_gpu::overlay::perf::{Size, set_size};
             set_size(match idx {
-                1 => Size::Simple,
-                2 => Size::Full,
+                1 => Size::Small,
+                2 => Size::Medium,
                 _ => Size::Off,
             });
         }
