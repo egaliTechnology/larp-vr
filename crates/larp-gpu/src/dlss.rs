@@ -363,9 +363,8 @@ const DLSS_MV_LOW_RES: i32 = 1 << 1;
 const DLSS_MV_JITTERED: i32 = 1 << 2;
 const DLSS_DEPTH_INVERTED: i32 = 1 << 3;
 const DLSS_AUTO_EXPOSURE: i32 = 1 << 6;
-/// `NVSDK_NGX_DLSS_Hint_Render_Preset_K`: the transformer model's default
-/// for DLAA, Quality and Balanced.
-const PRESET_K: u32 = 11;
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_M`: the preset requested by default.
+const PRESET_M: u32 = 13;
 
 /// `NVSDK_NGX_SUCCEED`.
 pub(crate) fn succeeded(result: u32) -> bool {
@@ -685,11 +684,11 @@ fn preset() -> u32 {
                 Ok(n) => n,
                 Err(_) => match v.to_ascii_uppercase().as_bytes() {
                     [c @ b'A'..=b'O'] => u32::from(c - b'A') + 1,
-                    _ => PRESET_K,
+                    _ => PRESET_M,
                 },
             }
         }
-        Err(_) => PRESET_K,
+        Err(_) => PRESET_M,
     }
 }
 
@@ -1804,7 +1803,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     map.set_u32(c"DLSS.Output.Subrect.Base.X", 0);
                     map.set_u32(c"DLSS.Output.Subrect.Base.Y", 0);
                 }
-                map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", reactive.unwrap_or(std::ptr::null_mut()));
+                // When CheekyFoveated subrects are active, omit the un-offset reactive mask
+                // (matching pre-rebase behavior so NGX doesn't read top-left reactive pixels into the fovea).
+                let sr_reactive = if fov_rect.is_some() { std::ptr::null_mut() } else { reactive.unwrap_or(std::ptr::null_mut()) };
+                map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", sr_reactive);
                 // SAFETY: an open host list, a live feature and its map.
                 let result = unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) };
                 feature.evaluated(eye_dispatch, result);
@@ -2223,6 +2225,14 @@ void CS_Feather(uint3 tid : SV_DispatchThreadID) {
                 list.SetPipelineState(&pass.pso_feather);
                 list.Dispatch(r.fov_out[0].div_ceil(8), r.fov_out[1].div_ceil(8), 1);
             } else {
+                static LOGGED_PERIPH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !LOGGED_PERIPH.swap(true, Relaxed) {
+                    crate::vr::log_msg(&format!(
+                        "vr: Cheeky CS_Periph active (color_fmt={}, out_fmt={}, ren={}x{}, out={}x{}, sub=[{},{} {}x{}])",
+                        cdesc.Format.0, odesc.Format.0, r.render[0], r.render[1], r.upscale[0], r.upscale[1],
+                        r.out_base[0], r.out_base[1], r.fov_out[0], r.fov_out[1]
+                    ));
+                }
                 list.SetPipelineState(&pass.pso_periph);
                 list.Dispatch(r.upscale[0].div_ceil(8), r.upscale[1].div_ceil(8), 1);
             }
@@ -2240,8 +2250,8 @@ void CS_Feather(uint3 tid : SV_DispatchThreadID) {
         let _ = bind_and_dispatch(list, color, out, r, jitter, true);
     }
 
-    #[cfg(test)]
-    pub(super) fn verify_shaders_compile() {
+    #[test]
+    fn verify_shaders_compile() {
         let p = crate::host::compile(SOURCE, s!("CS_Periph"), s!("cs_5_1")).expect("CS_Periph compile");
         let f = crate::host::compile(SOURCE, s!("CS_Feather"), s!("cs_5_1")).expect("CS_Feather compile");
         assert!(!p.is_empty() && !f.is_empty());
