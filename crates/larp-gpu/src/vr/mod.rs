@@ -338,6 +338,8 @@ static VR_CONTROLLER: Mutex<VrControllerState> = Mutex::new(VrControllerState {
     right_grip: false,
     a: false,
     b: false,
+    a_touch: false,
+    b_touch: false,
     x: false,
     y: false,
     left_stick_click: false,

@@ -732,6 +732,8 @@ pub struct VrControllerState {
     pub right_grip: bool,
     pub a: bool,
     pub b: bool,
+    pub a_touch: bool,
+    pub b_touch: bool,
     pub x: bool,
     pub y: bool,
     pub left_stick_click: bool,
@@ -762,6 +764,8 @@ struct ControllerActions {
     right_grip: XrAction,
     btn_a: XrAction,
     btn_b: XrAction,
+    btn_a_touch: XrAction,
+    btn_b_touch: XrAction,
     btn_x: XrAction,
     btn_y: XrAction,
     btn_menu: XrAction,
@@ -1552,6 +1556,8 @@ impl OpenXrSession {
         let right_grip = get_f(a.right_grip) > 0.5;
         let a_btn = get_b(a.btn_a);
         let b_btn = get_b(a.btn_b);
+        let a_touch = get_b(a.btn_a_touch);
+        let b_touch = get_b(a.btn_b_touch);
         let x_btn = get_b(a.btn_x);
         let y_btn = get_b(a.btn_y);
         let left_stick_click = get_b(a.left_stick_click);
@@ -1603,6 +1609,8 @@ impl OpenXrSession {
             right_grip,
             a: a_btn,
             b: b_btn,
+            a_touch,
+            b_touch,
             x: x_btn,
             y: y_btn,
             left_stick_click,
@@ -1713,6 +1721,8 @@ fn init_controller_actions(
             right_grip: make_action(b"right_grip", b"Right Grip (RB)", XR_ACTION_TYPE_FLOAT_INPUT)?,
             btn_a: make_action(b"btn_a", b"A Button", XR_ACTION_TYPE_BOOLEAN_INPUT)?,
             btn_b: make_action(b"btn_b", b"B Button", XR_ACTION_TYPE_BOOLEAN_INPUT)?,
+            btn_a_touch: make_action(b"btn_a_touch", b"A Button Touch", XR_ACTION_TYPE_BOOLEAN_INPUT)?,
+            btn_b_touch: make_action(b"btn_b_touch", b"B Button Touch", XR_ACTION_TYPE_BOOLEAN_INPUT)?,
             btn_x: make_action(b"btn_x", b"X Button", XR_ACTION_TYPE_BOOLEAN_INPUT)?,
             btn_y: make_action(b"btn_y", b"Y Button", XR_ACTION_TYPE_BOOLEAN_INPUT)?,
             btn_menu: make_action(b"btn_menu", b"Menu Button", XR_ACTION_TYPE_BOOLEAN_INPUT)?,
@@ -1755,6 +1765,8 @@ fn init_controller_actions(
             (a.right_grip, "/user/hand/right/input/squeeze/value"),
             (a.btn_a, "/user/hand/right/input/a/click"),
             (a.btn_b, "/user/hand/right/input/b/click"),
+            (a.btn_a_touch, "/user/hand/right/input/a/touch"),
+            (a.btn_b_touch, "/user/hand/right/input/b/touch"),
             (a.btn_x, "/user/hand/left/input/x/click"),
             (a.btn_y, "/user/hand/left/input/y/click"),
             (a.btn_menu, "/user/hand/left/input/menu/click"),
@@ -1775,6 +1787,8 @@ fn init_controller_actions(
             (a.right_grip, "/user/hand/right/input/squeeze/value"),
             (a.btn_a, "/user/hand/right/input/a/click"),
             (a.btn_b, "/user/hand/right/input/b/click"),
+            (a.btn_a_touch, "/user/hand/right/input/a/touch"),
+            (a.btn_b_touch, "/user/hand/right/input/b/touch"),
             (a.btn_x, "/user/hand/left/input/a/click"),
             (a.btn_y, "/user/hand/left/input/b/click"),
             (a.right_thumbrest, "/user/hand/right/input/trackpad/touch"),
