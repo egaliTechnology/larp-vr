@@ -66,6 +66,7 @@ enum VrRow {
     Ipd,
     WorldScale,
     HudScale,
+    TimeOfDay,
     NoNudity,
     Recenter,
 }
@@ -78,6 +79,7 @@ const VR_ROWS: &[VrRow] = &[
     VrRow::Vrs,
     VrRow::RayTracing,
     VrRow::StereoPass1Reuse,
+    VrRow::TimeOfDay,
     VrRow::Ipd,
     VrRow::WorldScale,
     VrRow::HudScale,
@@ -97,6 +99,7 @@ fn vr_choices(r: VrRow) -> Vec<String> {
         VrRow::Ipd => VR_IPD_STEPS.iter().map(|&v| if v == 0.0 { "Headset Auto".into() } else { format!("{v:.0} mm") }).collect(),
         VrRow::WorldScale => VR_SCALE_STEPS.iter().map(|&v| format!("{v:.2}x")).collect(),
         VrRow::HudScale => VR_HUD_STEPS.iter().map(|&v| format!("{:.0}%", v * 100.0)).collect(),
+        VrRow::TimeOfDay => vec!["Auto".into(), "Morning (7:00)".into(), "Afternoon (14:00)".into(), "Evening (18:30)".into(), "Night (22:30)".into()],
         VrRow::NoNudity => vec!["Off".into(), "On (CERO Modesty)".into()],
         VrRow::Recenter => vec!["Press Enter".into()],
     }
@@ -115,6 +118,7 @@ fn vr_current_idx(r: VrRow) -> usize {
         VrRow::Ipd => nearest_idx(VR_IPD_STEPS, vr::ipd_mm()),
         VrRow::WorldScale => nearest_idx(VR_SCALE_STEPS, vr::world_scale()),
         VrRow::HudScale => nearest_idx(VR_HUD_STEPS, vr::hud_scale()),
+        VrRow::TimeOfDay => vr::time_of_day_mode() as usize,
         VrRow::NoNudity => usize::from(crate::modesty::enabled()),
         VrRow::Recenter => 0,
     }
@@ -133,6 +137,7 @@ fn vr_apply(r: VrRow, idx: usize) {
         VrRow::Ipd => vr::set_ipd_mm(VR_IPD_STEPS[idx.min(VR_IPD_STEPS.len() - 1)]),
         VrRow::WorldScale => vr::set_world_scale(VR_SCALE_STEPS[idx.min(VR_SCALE_STEPS.len() - 1)]),
         VrRow::HudScale => vr::set_hud_scale(VR_HUD_STEPS[idx.min(VR_HUD_STEPS.len() - 1)]),
+        VrRow::TimeOfDay => vr::set_time_of_day_mode(idx as u32),
         VrRow::NoNudity => crate::modesty::set_enabled(idx != 0),
         VrRow::Recenter => vr::recenter(),
     }
@@ -150,6 +155,7 @@ fn vr_row_meta(r: VrRow) -> (&'static str, &'static str) {
         VrRow::Ipd => ("IPD Override", "0 = use headset OpenXR IPD, or override in millimeters."),
         VrRow::WorldScale => ("World Scale", "Scales stereo IPD separation (1.00x = real-world scale)."),
         VrRow::HudScale => ("VR HUD Scale", "Pulls GTA VI's HUD and F9 overlay inward into the headset sweet spot."),
+        VrRow::TimeOfDay => ("Time of Day", "Instantly jumps GTA VI's world clock to Morning, Afternoon, Evening (sunset), or Night."),
         VrRow::NoNudity => ("No Nudity (CERO)", "Enables GTA VI's built-in CERO modesty filter while keeping English."),
         VrRow::Recenter => ("Recenter VR View", "Resets forward seated/standing orientation (also Both Grips + Y)."),
     }

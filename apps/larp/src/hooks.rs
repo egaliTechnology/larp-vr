@@ -1077,6 +1077,17 @@ extern "system" fn ingame_ticking(state: usize) -> usize {
         && larp_gpu::vr::head_tracking_live();
 
     if base != 0 {
+        if let Some((hour, min, sec)) = larp_gpu::vr::take_time_of_day_request() {
+            const SET_CLOCK_TIME_RVA: usize = 0x03CD_E5E0;
+            let fn_ptr = (base + SET_CLOCK_TIME_RVA) as *const u8;
+            // Verify exact 1.0.2.1 prologue (`push rsi; push rdi; push rbx; sub rsp, 0x20`) before calling.
+            let prologue = unsafe { [fn_ptr.read(), fn_ptr.add(1).read(), fn_ptr.add(2).read(), fn_ptr.add(3).read()] };
+            if prologue == [0x56, 0x57, 0x53, 0x48] {
+                let set_clock: extern "system" fn(i32, i32, i32, u8) = unsafe { std::mem::transmute(fn_ptr) };
+                set_clock(hour, min, sec, 0);
+                larp_gpu::vr::log_msg(&format!("vr: Time of Day set to {hour:02}:{min:02}:{sec:02}"));
+            }
+        }
         let spt_ptr = (base + TIMER_SEC_PER_TICK_RVA) as *mut f32;
         if synced_live {
             let mut base_bits = SAVED_BASE_SPT.load(Ordering::Acquire);

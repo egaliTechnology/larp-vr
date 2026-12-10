@@ -126,6 +126,33 @@ static RT_MODE: AtomicU32 = AtomicU32::new(0);
 /// Hybrid Pass-1 Stereo Reuse in Synced Sequential (`dt = 0`):
 /// 0 = Off, 1 = On (skip Pass-1 BVH + world-space Irradiance Cache + Density Shadow Mips).
 static PASS1_REUSE_MODE: AtomicU32 = AtomicU32::new(1);
+/// Live Time of Day selection in F10 -> VR: 0 = Auto, 1 = Morning (7:00), 2 = Afternoon (14:00), 3 = Evening (18:30), 4 = Night (22:30).
+static TIME_OF_DAY_MODE: AtomicU32 = AtomicU32::new(0);
+/// Pending one-shot clock apply (0 = none, 1..=4 = preset to apply on next simulation tick).
+static TIME_OF_DAY_PENDING: AtomicU32 = AtomicU32::new(0);
+
+pub fn time_of_day_mode() -> u32 {
+    TIME_OF_DAY_MODE.load(Ordering::Relaxed)
+}
+
+pub fn set_time_of_day_mode(mode: u32) {
+    let m = mode.min(4);
+    TIME_OF_DAY_MODE.store(m, Ordering::Relaxed);
+    if m > 0 {
+        TIME_OF_DAY_PENDING.store(m, Ordering::Release);
+    }
+}
+
+/// Consumes a pending Time of Day request from F10 -> VR and returns `(hour, minute, second)`.
+pub fn take_time_of_day_request() -> Option<(i32, i32, i32)> {
+    match TIME_OF_DAY_PENDING.swap(0, Ordering::AcqRel) {
+        1 => Some((7, 0, 0)),   // Morning
+        2 => Some((14, 0, 0)),  // Afternoon
+        3 => Some((18, 30, 0)), // Evening (sunset)
+        4 => Some((22, 30, 0)), // Night
+        _ => None,
+    }
+}
 static RECENTER_REQ: AtomicBool = AtomicBool::new(false);
 static RECENTER_VK: AtomicI32 = AtomicI32::new(0x77);     // VK_F8
 
