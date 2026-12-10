@@ -387,12 +387,86 @@ fn backbuffer_budget_for(w: u32, h: u32) -> Option<u32> {
     u32::try_from((ui_plane + 2 * surface(w, h)).next_multiple_of(0x20_0000)).ok()
 }
 
+/// Patches GTA VI's SDR display mode table (`+0x615C100`) and `SETTINGS_COPY` (`+0x1D70B98`
+/// -> `+0x55FF285` cave) so custom >4K VR resolutions (e.g. `6144x4608`, `5120x3840`, `4096x3072`)
+/// are accepted by the title's mode picker without clamping back to 4K and tripping `+0x247AF2D`.
+unsafe fn patch_custom_vr_output_mode(base: usize, w: u32, h: u32) {
+    const MODE_RVA: usize = 0x0615_c100;
+    const STOCK_MODE_HASH: &str = "abfb5438d8153b6a0b8d08f33f4f0066e5383925b55aacc5f669131f3f51d4cf";
+    const SETTINGS_COPY: u32 = 0x01d7_0b98;
+    const STOCK_SETTINGS_COPY: &str = "9d8829e6720f7624fd7004b8905ccfd6e1d9c6610ec186100f8350e091344038";
+    const SETTINGS_COPY_LEN: usize = 11;
+    const SETTINGS_CAVE: u32 = 0x055f_f285;
+    const SETTINGS_CAVE_LEN: usize = 59;
+
+    let mode = base + MODE_RVA;
+    let copy = base + SETTINGS_COPY as usize;
+    let cave = base + SETTINGS_CAVE as usize;
+    // SAFETY: mapped retail 1.0.2.1 image; every byte sequence is verified before patching.
+    unsafe {
+        let stock_mode = (mode as *const [u8; 16]).read_unaligned();
+        if blake3::hash(&stock_mode).to_hex().as_str() != STOCK_MODE_HASH {
+            tracing::warn!("hook: custom VR output {w}x{h}: unexpected SDR mode bytes; skipping mode/cave patch");
+            return;
+        }
+        let stock_copy = (copy as *const [u8; SETTINGS_COPY_LEN]).read_unaligned();
+        if blake3::hash(&stock_copy).to_hex().as_str() != STOCK_SETTINGS_COPY {
+            tracing::warn!("hook: custom VR output {w}x{h}: unexpected SETTINGS_COPY bytes; skipping mode/cave patch");
+            return;
+        }
+        if (cave as *const [u8; SETTINGS_CAVE_LEN]).read_unaligned() != [0xcc; SETTINGS_CAVE_LEN] {
+            tracing::warn!("hook: custom VR output {w}x{h}: unexpected SETTINGS_CAVE padding; skipping mode/cave patch");
+            return;
+        }
+        let pair = |pw: u32, ph: u32| (u64::from(ph) << 32 | u64::from(pw)).to_le_bytes();
+        let mut code = Vec::with_capacity(SETTINGS_CAVE_LEN);
+        code.extend_from_slice(&[0xc5, 0xfe, 0x7f, 0x86, 0x38, 0x06, 0, 0]); // vmovdqu [rsi+0x638], ymm0
+        code.extend_from_slice(&[0xc6, 0x86, 0x38, 0x06, 0, 0, 0x01]);       // mov byte [rsi+0x638], 1
+        code.extend_from_slice(&[0x48, 0xb8]);                                // mov rax, legacy 3840x2160
+        code.extend_from_slice(&pair(3840, 2160));
+        code.extend_from_slice(&[0x48, 0x89, 0x86, 0x3c, 0x06, 0, 0]);       // mov [rsi+0x63c], rax
+        code.extend_from_slice(&[0x48, 0xb8]);                                // mov rax, output w x h
+        code.extend_from_slice(&pair(w, h));
+        code.extend_from_slice(&[0x48, 0x89, 0x86, 0x54, 0x06, 0, 0]);       // mov [rsi+0x654], rax
+        code.extend_from_slice(&[0xc5, 0xf8, 0x77]);                         // vzeroupper
+        let back = i64::from(SETTINGS_COPY) + SETTINGS_COPY_LEN as i64 - (i64::from(SETTINGS_CAVE) + code.len() as i64 + 5);
+        code.push(0xe9);
+        code.extend_from_slice(&(back as i32).to_le_bytes());
+
+        let mut jump = [0x90u8; SETTINGS_COPY_LEN];
+        jump[0] = 0xe9;
+        let to = i64::from(SETTINGS_CAVE) - (i64::from(SETTINGS_COPY) + 5);
+        jump[1..5].copy_from_slice(&(to as i32).to_le_bytes());
+
+        let mut new_mode = stock_mode;
+        new_mode[..4].copy_from_slice(&w.to_le_bytes());
+        new_mode[4..8].copy_from_slice(&h.to_le_bytes());
+
+        if let Err(e) = larp_loader::patch(cave, &[0xcc; SETTINGS_CAVE_LEN][..code.len()], &code)
+            .and_then(|()| larp_loader::patch(copy, &stock_copy, &jump))
+            .and_then(|()| larp_loader::patch(mode, &stock_mode, &new_mode))
+        {
+            tracing::warn!("hook: custom VR output {w}x{h} mode/cave patch failed: {e}");
+        } else {
+            // Also relax the `+0x247AF2B` slack check (`jbe +1` -> `jmp +1`) so slight host-vs-console
+            // backbuffer alignment differences at >4K VR resolutions never trip `+0x247AF2D`.
+            let check = base + 0x0247_af2b;
+            let _ = larp_loader::patch(check, &[0x76, 0x01], &[0xeb, 0x01]);
+            tracing::info!("hook: custom VR output {w}x{h}: patched SDR mode + SETTINGS_COPY cave (legacy UI 3840x2160)");
+        }
+    }
+}
+
 /// The back-buffer block's budget patched for a `w` x `h` output, once a run.
 fn patch_backbuffer_budget(sites: &[(usize, u8, u32); 2], base: usize, w: u32, h: u32) {
     static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let Some(size) = backbuffer_budget_for(w, h) else { return };
     if DONE.swap(true, Ordering::AcqRel) {
         return;
+    }
+    if w > 3840 || h > 2160 {
+        // SAFETY: called once before device init on the mapped image.
+        unsafe { patch_custom_vr_output_mode(base, w, h) };
     }
     let mut patched = 0;
     for &(rva, opcode, stock) in sites {

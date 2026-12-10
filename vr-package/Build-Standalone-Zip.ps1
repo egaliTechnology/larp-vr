@@ -1,0 +1,40 @@
+param(
+    [string]$Version = "v0.6.0",
+    [string]$OutDir = "dist"
+)
+$ErrorActionPreference = 'Stop'
+$repo = Split-Path -Parent $PSScriptRoot
+$stage = Join-Path $repo "$OutDir\larp-vr-$Version-standalone"
+$zipPath = Join-Path $repo "$OutDir\larp-vr-$Version-standalone-win64.zip"
+
+if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
+if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
+New-Item -ItemType Directory -Path $stage -Force | Out-Null
+
+# Core executable & launcher
+Copy-Item (Join-Path $repo "target\release\larp.exe") $stage -Force
+Copy-Item (Join-Path $repo "vr-package\Launch-VR.cmd") $stage -Force
+Copy-Item (Join-Path $repo "VR-README.md") $stage -Force
+
+# Bundled DXIL replacement shaders (required)
+$shadersSrc = Join-Path $repo "target\shader-replace"
+if (-not (Test-Path $shadersSrc)) { throw "Missing $shadersSrc - run cargo build --release --bin larp first" }
+Copy-Item $shadersSrc (Join-Path $stage "shader-replace") -Recurse -Force
+
+# Bundled DirectX 12 Agility SDK (D3D12Core.dll)
+$d3dSrc = Join-Path $repo "target\release\D3D12"
+if (Test-Path $d3dSrc) {
+    Copy-Item $d3dSrc (Join-Path $stage "D3D12") -Recurse -Force
+}
+
+# Bundled AMD FidelityFX (FSR + FSR-FG) & NVIDIA NGX (DLSS + DLSS-FG) runtimes if present
+foreach ($sub in @("fsr", "dlss")) {
+    $src = Join-Path $repo "target\release\$sub"
+    if (Test-Path $src) {
+        Copy-Item $src (Join-Path $stage $sub) -Recurse -Force
+    }
+}
+
+Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -CompressionLevel Optimal
+$sizeMb = [math]::Round((Get-Item $zipPath).Length / 1MB, 1)
+Write-Output "Created standalone release zip: $zipPath ($sizeMb MB)"

@@ -320,8 +320,9 @@ fn wanted() -> (Generator, u32) {
 }
 
 /// Whether DLSS Frame Generation through Streamline is currently requested.
+/// In PCVR (`vr::active()`), DLSS-FG runs directly through NGX into OpenXR rather than Streamline's desktop swap-chain hook.
 pub(crate) fn dlss_wanted() -> bool {
-    !crate::xefg::on() && {
+    !crate::vr::active() && !crate::xefg::on() && {
         let (generator, count) = wanted();
         generator == Generator::Dlss && count != 0
     }
@@ -416,11 +417,29 @@ pub fn prepare() -> Vec<String> {
 /// there: Streamline with its frame generation, which it loads only on a
 /// card and driver that support it.
 fn available_dlss() -> Result<u32, String> {
-    if !crate::streamline::active() {
-        return Err(crate::streamline::status().unwrap_or_else(|| "Streamline is not set up".to_owned()));
-    }
     if CAMERA_SOURCE.get().is_none() {
         return Err(NO_CAMERA_HOOK.to_owned());
+    }
+    if crate::vr::active() {
+        let ngx = crate::dlss::ngx().ok_or_else(|| "NGX is not ready (DLSS's line says why)".to_owned())?;
+        let _held = crate::dlss::lock();
+        let mut caps = std::ptr::null_mut();
+        // SAFETY: NGX capability probe under `crate::dlss::lock()`.
+        let result = unsafe { (ngx.get_capability)(&mut caps) };
+        if !crate::dlss::succeeded(result) || caps.is_null() {
+            return Err(format!("NGX gave no capability parameters ({result:#x})"));
+        }
+        let map = crate::dlss::Map { params: caps, layout: ngx.layout };
+        let avail = map.get_i32(c"FrameGeneration.Available");
+        let most = map.get_u32(c"DLSSG.MultiFrameCountMax").unwrap_or(1).clamp(1, MOST_GENERATED);
+        unsafe { (ngx.destroy)(caps) };
+        if avail != Some(1) {
+            return Err(format!("NGX DLSS-G not available (FrameGeneration.Available={avail:?}; place nvngx_dlssg.dll beside larp.exe)"));
+        }
+        return Ok(most);
+    }
+    if !crate::streamline::active() {
+        return Err(crate::streamline::status().unwrap_or_else(|| "Streamline is not set up".to_owned()));
     }
     // One until Streamline says more ([`DLSS_MOST`]).
     Ok(crate::streamline::dlssg_state(None).map_or(1, |(_, _, most)| most.clamp(1, MOST_GENERATED)))
@@ -905,6 +924,26 @@ struct Made {
     flags: u32,
 }
 
+const NGX_FEATURE_FRAME_GENERATION: i32 = 11;
+
+struct NgxDlssFeature {
+    handle: usize,
+    params: usize,
+    made_for: Made,
+}
+
+impl Drop for NgxDlssFeature {
+    fn drop(&mut self) {
+        let Some(ngx) = crate::dlss::ngx() else { return };
+        let _held = crate::dlss::lock();
+        // SAFETY: handle and params allocated by NGX and retired after GPU completion.
+        unsafe {
+            let _ = (ngx.release)(self.handle as *mut std::ffi::c_void);
+            (ngx.destroy)(self.params as *mut crate::dlss::Params);
+        }
+    }
+}
+
 /// FSR's context, AMD's runtime's, and what it was made for.
 struct Feature {
     context: crate::fsrfg::Context,
@@ -930,6 +969,13 @@ struct Presenting {
     lists: Vec<OwnList>,
     pictures: Option<Arc<Pictures>>,
     feature: Option<Arc<Feature>>,
+    /// Direct NGX DLSS-G per-eye feature slots for VR (so Left and Right eyes keep independent history).
+    vr_ngx_features: [Option<Arc<NgxDlssFeature>>; 2],
+    vr_eye_earlier: [Option<View>; 2],
+    vr_eye_pose: [Option<[f32; 4]>; 2],
+    vr_cur_poses: Option<([f32; 4], [f32; 4])>,
+    vr_cur_eye: Option<usize>,
+    vr_eye_toggle: u32,
     /// What a feature that could not be made was asked for: not asked again.
     refused: Option<Made>,
     /// Things lists of ours name, each until our fence passes its value.
@@ -970,6 +1016,12 @@ impl Presenting {
             lists: Vec::new(),
             pictures: None,
             feature: None,
+            vr_ngx_features: [None, None],
+            vr_eye_earlier: [None, None],
+            vr_eye_pose: [None, None],
+            vr_cur_poses: None,
+            vr_cur_eye: None,
+            vr_eye_toggle: 0,
             refused: None,
             retiring: Vec::new(),
             waiting: VecDeque::new(),
@@ -1061,9 +1113,17 @@ impl Presenting {
             Shown::Kept => 1.0_f32,
             Shown::Generated(i) => (i as f32 + 1.0) / (pictures.generated.len() as f32 + 1.0),
         };
+        let exact_q = self.vr_cur_poses.map(|(qp, qc)| {
+            if matches!(shown, Shown::Kept) {
+                qc
+            } else {
+                crate::vr::nlerp_pose(qp, qc, fg_frac)
+            }
+        });
+        let eye_opt = self.vr_cur_eye;
         if crate::vr::active() && !crate::overlay::menu_shown() && crate::vr::should_skip_desktop_present() {
             let ui = pictures.over.first().map(|(r, _)| (r, PICTURE_REST));
-            crate::vr::submit_frame_eye(host, source, PICTURE_REST, ui, DXGI_FORMAT(pictures.made_for.2), 0, fg_frac, None, None);
+            crate::vr::submit_frame_eye(host, source, PICTURE_REST, ui, DXGI_FORMAT(pictures.made_for.2), 0, fg_frac, eye_opt, exact_q);
             return;
         }
         // SAFETY: our swap chain.
@@ -1118,9 +1178,9 @@ impl Presenting {
             if crate::vr::active() {
                 if !crate::overlay::menu_shown() {
                     let ui = pictures.over.first().map(|(r, _)| (r, PICTURE_REST));
-                    crate::vr::submit_frame_eye(host, source, PICTURE_REST, ui, DXGI_FORMAT(pictures.made_for.2), 0, fg_frac, None, None);
+                    crate::vr::submit_frame_eye(host, source, PICTURE_REST, ui, DXGI_FORMAT(pictures.made_for.2), 0, fg_frac, eye_opt, exact_q);
                 } else {
-                    crate::vr::submit_frame_eye(host, &back, D3D12_RESOURCE_STATE_PRESENT, None, format, 0, fg_frac, None, None);
+                    crate::vr::submit_frame_eye(host, &back, D3D12_RESOURCE_STATE_PRESENT, None, format, 0, fg_frac, eye_opt, exact_q);
                 }
             }
             self.present();
@@ -1242,6 +1302,146 @@ fn make_feature(made: Made) -> Option<Feature> {
     Some(Feature { context, made_for: made })
 }
 
+/// Makes a direct NGX DLSS-G feature on `list` for PCVR frame generation.
+fn make_ngx_dlss_feature(list: &ID3D12GraphicsCommandList, made: Made) -> Option<NgxDlssFeature> {
+    let ngx = crate::dlss::ngx()?;
+    let _held = crate::dlss::lock();
+    let mut params = std::ptr::null_mut();
+    // SAFETY: NGX parameter allocation under `crate::dlss::lock()`.
+    let alloc = unsafe { (ngx.allocate)(&mut params) };
+    if !crate::dlss::succeeded(alloc) || params.is_null() {
+        return None;
+    }
+    let map = crate::dlss::Map { params, layout: ngx.layout };
+    map.set_u32(c"CreationNodeMask", 1);
+    map.set_u32(c"VisibilityNodeMask", 1);
+    map.set_u32(c"Width", made.picture.0);
+    map.set_u32(c"Height", made.picture.1);
+    map.set_u32(c"DLSSG.BackbufferFormat", made.picture.2 as u32);
+    map.set_u32(c"DLSSG.InternalWidth", made.render[0]);
+    map.set_u32(c"DLSSG.InternalHeight", made.render[1]);
+    map.set_u32(c"DLSSG.DynamicResolution", 0);
+    let mut handle = std::ptr::null_mut();
+    // SAFETY: open D3D12 command list and live NGX parameter map.
+    let res = unsafe { (ngx.create)(list.as_raw(), NGX_FEATURE_FRAME_GENERATION, params, &mut handle) };
+    if !crate::dlss::succeeded(res) || handle.is_null() {
+        unsafe { (ngx.destroy)(params) };
+        tracing::warn!(result = format_args!("{res:#x}"), "vr: NGX DLSS-G feature creation failed");
+        return None;
+    }
+    FEATURES.fetch_add(1, Relaxed);
+    tracing::info!(
+        picture = format_args!("{}x{} format {}", made.picture.0, made.picture.1, made.picture.2),
+        render = format_args!("{}x{}", made.render[0], made.render[1]),
+        "vr: NGX DLSS-G feature made for OpenXR"
+    );
+    Some(NgxDlssFeature { handle: handle as usize, params: params as usize, made_for: made })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_ngx_dlss(
+    list: &ID3D12GraphicsCommandList,
+    feature: &NgxDlssFeature,
+    pictures: &Pictures,
+    inputs: &Inputs,
+    view: &View,
+    earlier: Option<&View>,
+    count: u32,
+    index: u32,
+    reset: bool,
+) -> Result<(), String> {
+    let Some(ngx) = crate::dlss::ngx() else {
+        return Err("NGX not ready".to_owned());
+    };
+    let to_f32 = |m: &M4| -> [[f32; 4]; 4] { m.map(|r| r.map(|v| v as f32)) };
+    let to_clip = to_f32(&view.to_clip);
+    let from_clip = to_f32(&view.from_clip);
+    let identity: [[f32; 4]; 4] = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let (clip_to_earlier, earlier_to_clip) = match earlier {
+        Some(prev) => (to_f32(&view.clip_to_clip_of(prev)), to_f32(&prev.clip_to_clip_of(view))),
+        None => (identity, identity),
+    };
+    let [right, up, forward, at] = view.axes();
+    let width = inputs.render[0].max(1) as f32;
+    let height = inputs.render[1].max(1) as f32;
+    let vr_ofa = crate::vr::ofxr_use_optical_flow();
+    let _held = crate::dlss::lock();
+    let map = crate::dlss::Map { params: feature.params as *mut crate::dlss::Params, layout: ngx.layout };
+    map.set_resource(c"DLSSG.Backbuffer", pictures.kept.as_raw());
+    map.set_resource(c"DLSSG.MVecs", inputs.copies.vectors.as_raw());
+    map.set_resource(c"DLSSG.Depth", inputs.copies.depth.as_raw());
+    map.set_resource(c"DLSSG.HUDLess", std::ptr::null_mut());
+    map.set_resource(c"DLSSG.UI", std::ptr::null_mut());
+    map.set_resource(c"DLSSG.UIAlpha", std::ptr::null_mut());
+    map.set_resource(c"DLSSG.BidirectionalDistortionField", std::ptr::null_mut());
+    map.set_resource(c"DLSSG.OutputInterpolated", pictures.generated[index as usize - 1].as_raw());
+    map.set_resource(c"DLSSG.OutputReal", std::ptr::null_mut());
+    map.set_resource(c"DLSSG.OutputDisableInterpolation", std::ptr::null_mut());
+    map.set_u32(c"DLSSG.MultiFrameCount", count);
+    map.set_u32(c"DLSSG.MultiFrameIndex", index);
+    map.set_pointer(c"DLSSG.CameraViewToClip", to_clip.as_ptr().cast());
+    map.set_pointer(c"DLSSG.ClipToCameraView", from_clip.as_ptr().cast());
+    map.set_pointer(c"DLSSG.ClipToLensClip", identity.as_ptr().cast());
+    map.set_pointer(c"DLSSG.ClipToPrevClip", clip_to_earlier.as_ptr().cast());
+    map.set_pointer(c"DLSSG.PrevClipToClip", earlier_to_clip.as_ptr().cast());
+    map.set_f32(c"DLSSG.JitterOffsetX", 2.0 * inputs.jitter[0] / width);
+    map.set_f32(c"DLSSG.JitterOffsetY", -2.0 * inputs.jitter[1] / height);
+    if vr_ofa {
+        map.set_f32(c"DLSSG.MvecScaleX", 0.0);
+        map.set_f32(c"DLSSG.MvecScaleY", 0.0);
+    } else {
+        let scale = |s: f32| if s == 0.0 { 1.0 } else { s };
+        map.set_f32(c"DLSSG.MvecScaleX", scale(inputs.vectors_scale[0]));
+        map.set_f32(c"DLSSG.MvecScaleY", scale(inputs.vectors_scale[1]));
+    }
+    map.set_f32(c"DLSSG.CameraPinholeOffsetX", 0.0);
+    map.set_f32(c"DLSSG.CameraPinholeOffsetY", 0.0);
+    for (names, vec) in [
+        ([c"DLSSG.CameraPosX", c"DLSSG.CameraPosY", c"DLSSG.CameraPosZ"], at),
+        ([c"DLSSG.CameraUpX", c"DLSSG.CameraUpY", c"DLSSG.CameraUpZ"], up),
+        ([c"DLSSG.CameraRightX", c"DLSSG.CameraRightY", c"DLSSG.CameraRightZ"], right),
+        ([c"DLSSG.CameraFwdX", c"DLSSG.CameraFwdY", c"DLSSG.CameraFwdZ"], forward),
+    ] {
+        for (name, v) in names.into_iter().zip(vec) {
+            map.set_f32(name, v);
+        }
+    }
+    map.set_f32(c"DLSSG.CameraNear", view.near);
+    map.set_f32(c"DLSSG.CameraFar", view.far);
+    map.set_f32(c"DLSSG.CameraFOV", view.fov);
+    map.set_f32(c"DLSSG.CameraAspectRatio", view.aspect);
+    map.set_u32(c"DLSSG.ColorBuffersHDR", u32::from(pictures.made_for.2 == 10));
+    map.set_u32(c"DLSSG.DepthInverted", u32::from(inputs.depth_inverted));
+    map.set_u32(c"DLSSG.CameraMotionIncluded", u32::from(!vr_ofa));
+    map.set_u32(c"DLSSG.Reset", u32::from(reset && index == 1));
+    map.set_u32(c"DLSSG.NotRenderingGameFrames", 0);
+    map.set_u32(c"DLSSG.OrthoProjection", 0);
+    map.set_u32(c"DLSSG.MvecDilated", 0);
+    map.set_u32(c"DLSSG.MvecJittered", u32::from(inputs.vectors_jittered));
+    map.set_u32(c"DLSSG.MenuDetectionEnabled", 0);
+    for (base, dims, size) in [
+        ([c"DLSSG.MVecsSubrectBaseX", c"DLSSG.MVecsSubrectBaseY"], [c"DLSSG.MVecsSubrectWidth", c"DLSSG.MVecsSubrectHeight"], inputs.vectors_size),
+        ([c"DLSSG.DepthSubrectBaseX", c"DLSSG.DepthSubrectBaseY"], [c"DLSSG.DepthSubrectWidth", c"DLSSG.DepthSubrectHeight"], inputs.render),
+    ] {
+        map.set_u32(base[0], 0);
+        map.set_u32(base[1], 0);
+        map.set_u32(dims[0], size[0]);
+        map.set_u32(dims[1], size[1]);
+    }
+    // SAFETY: open host list, live NGX DLSS-G feature and parameter map.
+    let res = unsafe { (ngx.evaluate)(list.as_raw(), feature.handle as *const std::ffi::c_void, map.params, std::ptr::null()) };
+    if crate::dlss::succeeded(res) {
+        Ok(())
+    } else {
+        Err(format!("NGX DLSS-G evaluate failed ({res:#x})"))
+    }
+}
+
 /// A plane the title lays over its picture (a title texture's host copy)
 /// and the format it is read in.
 pub(crate) type Over<'a> = (&'a crate::resource::HostTexture, DXGI_FORMAT);
@@ -1355,9 +1555,10 @@ pub(crate) fn present(
         return false;
     }
     let target = wanted();
-    // DLSS: Streamline generates, presents and paces on host.rs's own Present
+    // DLSS on flat desktop: Streamline generates, presents and paces on host.rs's own Present
     // (`streamline_before_present` / `streamline_after_present`).
-    if target.0 == Generator::Dlss {
+    // In PCVR (`vr::active()`), DLSS-FG runs directly through NGX below so generated frames go straight into OpenXR!
+    if target.0 == Generator::Dlss && !crate::vr::active() {
         {
             // The layer's own generation (FSR's) goes off first.
             let mut presenting = held(&PRESENTING);
@@ -1458,17 +1659,57 @@ pub(crate) fn present(
         give_up(generator, format_args!("no textures for the generated frames"));
         return aside(p, failed);
     };
-    let reset = p.anew || inputs.reset || p.earlier.is_none();
-    let mut feature = p.feature.clone().filter(|f| f.made_for == wanted);
+    let vr_true = crate::vr::active() && crate::vr::stereo_true();
+    let eye = if vr_true {
+        let e = p.vr_eye_toggle as usize & 1;
+        p.vr_eye_toggle = p.vr_eye_toggle.wrapping_add(1);
+        e
+    } else {
+        0
+    };
+    p.vr_cur_eye = vr_true.then_some(eye);
+    if crate::vr::active() {
+        let qc = crate::vr::lookup_near_pose(view.near);
+        let qp = p.vr_eye_pose[eye].or(qc);
+        p.vr_cur_poses = match (qp, qc) {
+            (Some(a), Some(b)) => Some((a, b)),
+            _ => None,
+        };
+        if qc.is_some() {
+            p.vr_eye_pose[eye] = qc;
+        }
+    } else {
+        p.vr_cur_poses = None;
+    }
+    let earlier_view = if generator == Generator::Dlss {
+        p.vr_eye_earlier[eye].clone()
+    } else {
+        p.earlier.clone()
+    };
+    let reset = p.anew || inputs.reset || earlier_view.is_none();
+    let mut feature = if generator == Generator::Fsr {
+        p.feature.clone().filter(|f| f.made_for == wanted)
+    } else {
+        None
+    };
+    let mut ngx_feature = if generator == Generator::Dlss {
+        p.vr_ngx_features[eye].clone().filter(|f| f.made_for == wanted)
+    } else {
+        None
+    };
     let mut made = None;
+    let mut made_ngx = None;
     // Why the generation failed, if it did.
     let mut failure: Option<String> = None;
     let swap_chain = p.swap_chain.as_raw();
     let frame_ms = p.step.as_secs_f32() * 1000.0;
     let ran = p.run(host, |list| {
-        if feature.is_none() {
+        if generator == Generator::Fsr && feature.is_none() {
             made = Some(make_feature(wanted).map(Arc::new));
             feature = made.clone().flatten();
+        } else if generator == Generator::Dlss && ngx_feature.is_none() {
+            made_ngx = Some(make_ngx_dlss_feature(list, wanted).map(Arc::new));
+            ngx_feature = made_ngx.clone().flatten();
         }
         // SAFETY: an open list of ours; the title's textures, read where
         // the layouts they have hold a copy's read or bracketed to where
@@ -1495,35 +1736,55 @@ pub(crate) fn present(
                 D3D12_RESOURCE_STATE_COPY_DEST,
                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
             )]);
-            if let Some(feature) = &feature {
+            let has_active_feature = feature.is_some() || ngx_feature.is_some();
+            if has_active_feature {
                 let to_write: Vec<_> = pictures
                     .generated
                     .iter()
                     .map(|g| transition(g, PICTURE_REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
                     .collect();
                 list.ResourceBarrier(&to_write);
-                let [right, up, forward, position] = view.axes();
-                let frame = crate::fsrfg::Frame {
-                    swap_chain,
-                    depth: &inputs.copies.depth,
-                    vectors: &inputs.copies.vectors,
-                    picture: &pictures.kept,
-                    output: &pictures.generated[0],
-                    size,
-                    format,
-                    render: inputs.render,
-                    jitter: inputs.jitter,
-                    vectors_scale: inputs.vectors_scale,
-                    planes: inputs.planes,
-                    fov: inputs.fov,
-                    frame_ms,
-                    reset,
-                    position,
-                    up,
-                    right,
-                    forward,
-                };
-                failure = feature.context.generate(list, &frame).err();
+                if let Some(feature) = &feature {
+                    let [right, up, forward, position] = view.axes();
+                    let frame = crate::fsrfg::Frame {
+                        swap_chain,
+                        depth: &inputs.copies.depth,
+                        vectors: &inputs.copies.vectors,
+                        picture: &pictures.kept,
+                        output: &pictures.generated[0],
+                        size,
+                        format,
+                        render: inputs.render,
+                        jitter: inputs.jitter,
+                        vectors_scale: inputs.vectors_scale,
+                        planes: inputs.planes,
+                        fov: inputs.fov,
+                        frame_ms,
+                        reset,
+                        position,
+                        up,
+                        right,
+                        forward,
+                    };
+                    failure = feature.context.generate(list, &frame).err();
+                } else if let Some(nf) = &ngx_feature {
+                    for k in 1..=each {
+                        if let Err(err) = evaluate_ngx_dlss(
+                            list,
+                            nf,
+                            &pictures,
+                            &inputs,
+                            &view,
+                            earlier_view.as_ref(),
+                            each,
+                            k,
+                            reset,
+                        ) {
+                            failure = Some(err);
+                            break;
+                        }
+                    }
+                }
                 let to_show: Vec<_> = pictures
                     .generated
                     .iter()
@@ -1535,10 +1796,19 @@ pub(crate) fn present(
         }
     });
     // What the list names, until it has run.
-    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone())));
+    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), ngx_feature.clone())));
     match made {
         Some(Some(new)) => {
             if let Some(old) = p.feature.replace(new) {
+                p.retire(Box::new(old));
+            }
+        }
+        Some(None) => p.refused = Some(wanted),
+        None => {}
+    }
+    match made_ngx {
+        Some(Some(new)) => {
+            if let Some(old) = p.vr_ngx_features[eye].replace(new) {
                 p.retire(Box::new(old));
             }
         }
@@ -1550,7 +1820,7 @@ pub(crate) fn present(
         give_up(generator, format_args!("a list of ours did not run"));
         return aside(p, failed);
     }
-    if feature.is_none() || failure.is_some() {
+    if (feature.is_none() && ngx_feature.is_none()) || failure.is_some() {
         failed.fetch_add(1, Relaxed);
         if let Some(why) = failure {
             static SAID: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
@@ -1568,12 +1838,17 @@ pub(crate) fn present(
         // The title's picture is in ours: shown from there, once.
         p.anew = true;
         p.earlier = None;
+        p.vr_eye_earlier[eye] = None;
         p.show(host, Shown::Kept);
         return true;
     }
     p.failures = 0;
     p.anew = false;
-    p.earlier = Some(view);
+    if generator == Generator::Dlss {
+        p.vr_eye_earlier[eye] = Some(view);
+    } else {
+        p.earlier = Some(view);
+    }
     RESETS.fetch_add(u64::from(reset), Relaxed);
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
     // The first generated frame now; the others and the title's own at

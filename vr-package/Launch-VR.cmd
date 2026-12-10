@@ -21,10 +21,14 @@ if "%GAME_DIR%"=="" (
         set "GAME_DIR=%LARP_DIR%\Game"
     ) else if exist "%LARP_DIR%\game_scarlett_master.exe" (
         set "GAME_DIR=%LARP_DIR%"
-    ) else (
-        echo Drag and drop your GTA VI "Game" folder onto Launch-VR.cmd, or enter its path below.
-        set /p "GAME_DIR=Path to folder containing game_scarlett_master.exe: "
+    ) else if exist "%LARP_DIR%\game_path.txt" (
+        set /p "GAME_DIR="<"%LARP_DIR%\game_path.txt"
     )
+)
+if "%GAME_DIR%"=="" (
+    echo Drag and drop your GTA VI "Game" dump folder onto Launch-VR.cmd, or enter its path below.
+    echo (Your path will be saved to game_path.txt for future 1-click launches.)
+    set /p "GAME_DIR=Path to folder containing game_scarlett_master.exe: "
 )
 :: Strip surrounding quotes and trailing backslash if pasted
 set "GAME_DIR=%GAME_DIR:"=%"
@@ -40,13 +44,27 @@ if not exist "%GAME_DIR%\game_scarlett_master.exe" (
 if not exist "%GAME_DIR%\game_scarlett_master.exe" (
     echo ERROR: Could not find game_scarlett_master.exe in "%GAME_DIR%".
     echo Usage: Launch-VR.cmd "D:\Path\To\Game"
+    if exist "%LARP_DIR%\game_path.txt" del "%LARP_DIR%\game_path.txt"
     pause
     exit /b 1
 )
 
-:: Replacement shaders (if present in LarpCity folder)
+:: Remember the dump folder for future 1-click launches
+>"%LARP_DIR%\game_path.txt" echo %GAME_DIR%
+
+:: Bundled replacement shaders & upscaler runtimes (no separate LarpCity/VODKA install needed)
 if not defined LARP_SHADER_REPLACE (
-    if exist "%LARP_DIR%\shaders\replace" set "LARP_SHADER_REPLACE=%LARP_DIR%\shaders\replace"
+    if exist "%LARP_DIR%\shader-replace" (
+        set "LARP_SHADER_REPLACE=%LARP_DIR%\shader-replace"
+    ) else if exist "%LARP_DIR%\shaders\replace" (
+        set "LARP_SHADER_REPLACE=%LARP_DIR%\shaders\replace"
+    )
+)
+if not defined LARP_DLSS_PATH (
+    if exist "%LARP_DIR%\dlss" set "LARP_DLSS_PATH=%LARP_DIR%\dlss"
+)
+if not defined LARP_FSR_PATH (
+    if exist "%LARP_DIR%\fsr" set "LARP_FSR_PATH=%LARP_DIR%\fsr"
 )
 
 :: Prevent GTA's 30s hang watchdog from killing first-time shader compilation

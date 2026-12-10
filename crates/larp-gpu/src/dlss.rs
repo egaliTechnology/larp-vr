@@ -497,7 +497,7 @@ impl Map {
         unsafe { f(self.params, name.as_ptr().cast(), value) };
     }
 
-    fn set_pointer(&self, name: &std::ffi::CStr, value: *const c_void) {
+    pub(crate) fn set_pointer(&self, name: &std::ffi::CStr, value: *const c_void) {
         // SAFETY: this is the void-pointer setter, with a live map and a terminated name.
         let f: unsafe extern "C" fn(*mut Params, *const u8, *const c_void) =
             unsafe { std::mem::transmute(self.slot(self.layout.set_pointer)) };
@@ -527,6 +527,7 @@ impl Map {
 
 /// The core's functions and what init gave.
 pub(crate) struct Ngx {
+    pub(crate) get_capability: GetParams,
     pub(crate) allocate: GetParams,
     pub(crate) destroy: DestroyParams,
     pub(crate) create: CreateFeature,
@@ -544,6 +545,10 @@ unsafe impl Send for Ngx {}
 unsafe impl Sync for Ngx {}
 
 static NGX: OnceLock<Ngx> = OnceLock::new();
+
+pub(crate) fn ngx() -> Option<&'static Ngx> {
+    NGX.get()
+}
 
 pub fn rr_available() -> bool {
     NGX.get().is_some_and(|ngx| ngx.rr_available)
@@ -745,7 +750,13 @@ pub fn prepare() -> Result<String, String> {
         )
     };
     // The model's folder, searched after the program's own.
-    let model = std::env::var("LARP_DLSS_PATH").ok().filter(|p| !p.trim().is_empty());
+    let model = std::env::var("LARP_DLSS_PATH")
+        .ok()
+        .filter(|p| !p.trim().is_empty())
+        .or_else(|| {
+            let dir = std::env::current_exe().ok()?.parent()?.join("dlss");
+            dir.is_dir().then(|| dir.to_string_lossy().into_owned())
+        });
     // Kept for the run: NGX may look in the folder after init returns.
     let paths: &'static [*const u16] = Box::leak(
         model.as_deref().map(|p| Box::leak(wide(p).into_boxed_slice()).as_ptr()).into_iter().collect(),
@@ -807,6 +818,7 @@ pub fn prepare() -> Result<String, String> {
     let preset = preset();
     let negate_jitter = std::env::var("LARP_DLSS_JITTER").as_deref() == Ok("negate");
     let _ = NGX.set(Ngx {
+        get_capability,
         allocate,
         destroy,
         create,

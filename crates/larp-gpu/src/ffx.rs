@@ -329,7 +329,11 @@ fn load() -> Result<String, String> {
     let folder = std::env::var("LARP_FSR_PATH")
         .ok()
         .filter(|p| !p.trim().is_empty())
-        .ok_or("LARP_FSR_PATH unset (the folder of amd_fidelityfx_loader_dx12.dll)")?;
+        .or_else(|| {
+            let dir = std::env::current_exe().ok()?.parent()?.join("fsr");
+            dir.is_dir().then(|| dir.to_string_lossy().into_owned())
+        })
+        .ok_or("LARP_FSR_PATH unset (and no fsr\\ folder beside larp.exe)")?;
     let path = format!(r"{}\amd_fidelityfx_loader_dx12.dll", folder.trim_end_matches(['\\', '/']));
     let w = wide(&path);
     // SAFETY: a terminated path. The altered search finds the effect

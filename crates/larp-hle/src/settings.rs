@@ -457,7 +457,11 @@ pub fn output_size() -> Option<(u32, u32)> {
     let guard = state();
     let s = guard.as_ref()?;
     let o = s.opts.iter().find(|o| matches!(o.def.target, Target::OutputSize { .. }))?;
-    o.env.as_ref().map(|(_, v)| size_of(*v))
+    o.env
+        .as_ref()
+        .map(|(_, v)| *v)
+        .or_else(|| o.wanted.map(|i| o.def.choices[i].value))
+        .map(size_of)
 }
 
 /// Whether this run keeps one of the title's screen effects (the variable's value, else the
