@@ -202,21 +202,40 @@ fn create_image(device: &ID3D12Device, tw: u32, th: u32) -> Option<VrsImage> {
     })
 }
 
+/// Returns `true` only for standard 3/4-channel color formats (HDR/SDR scene color).
+/// Strictly excludes integer Visibility Buffers (`R32_UINT` / `R32G32_UINT` — whose triangle/meshlet
+/// IDs break under 2x2 VRS and cause shifting texture triangles!), motion vectors (`R16G16_FLOAT`),
+/// and depth/stencil/material-ID formats.
+#[inline]
+fn is_vrs_safe_color_format(dxgi_fmt: i32) -> bool {
+    matches!(
+        dxgi_fmt,
+        10  // DXGI_FORMAT_R16G16B16A16_FLOAT
+        | 24 // DXGI_FORMAT_R10G10B10A2_UNORM
+        | 26 // DXGI_FORMAT_R11G11B10_FLOAT
+        | 28 // DXGI_FORMAT_R8G8B8A8_UNORM
+        | 29 // DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+    )
+}
+
 /// Applies (or clears) D3D12 VRS Tier 2 eye-tracked foveated shading rate on `list` right after
-/// `OMSetRenderTargets`. Only engages on full-resolution scene color targets (`w >= 1280`,
-/// `h >= 720`, excluding the `3840×2160` HUD pass) so shadow maps and UI stay 100% `1×1` native.
+/// `OMSetRenderTargets`. Only engages on full-resolution scene color targets with a VRS-safe
+/// color format (`R11G11B10_FLOAT`, `R16G16B16A16_FLOAT`, `R8G8B8A8_UNORM*`, `R10G10B10A2_UNORM`),
+/// leaving Visibility Buffers (`R32_UINT` / `R32G32_UINT`), shadow maps, and HUD untouched at `1×1`.
 pub(crate) fn apply_for_targets(
     list: &ID3D12GraphicsCommandList,
     target_w: u32,
     target_h: u32,
+    target_fmt: i32,
     has_color: bool,
     was_bound: &mut bool,
 ) {
     let mode = if super::active() { super::vrs_mode() } else { 0 };
-    // Only apply VRS on rectangular full-res scene color targets (skip square cubemap/shadow
-    // atlases like 2048x2048 and skip the 3840x2160 HUD pass!).
+    // Only apply VRS on rectangular scene color targets with safe color formats (never integer
+    // Visibility Buffers, motion vectors, square cubemap/shadow atlases, or 3840x2160 HUD!).
     let want_vrs = mode > 0
         && has_color
+        && is_vrs_safe_color_format(target_fmt)
         && target_w >= 1280
         && target_h >= 720
         && target_w != target_h

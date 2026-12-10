@@ -755,9 +755,12 @@ pub(crate) fn is_skipped(this: This) -> bool {
             return true;
         }
         // Live VR Ray Tracing toggle (`F10 -> VR -> Ray Tracing`):
-        //   0 = Full, 1 = No RT Reflections, 2 = GI Only, 3 = Off (all RT + FinalGather).
+        //   0 = Full, 1 = No RT Reflections, 2 = GI Only,
+        //   3 = Off (handled cleanly in `rt.rs` by skipping BVH/TLAS builds and binding an
+        //       empty 0-triangle TLAS so every RT shader still writes clean miss/fallback
+        //       outputs without leaving aliased VRAM textures overlaid on screen!).
         let rt = crate::vr::rt_mode();
-        if rt != 0 {
+        if rt == 1 || rt == 2 {
             const RT_REFL: [&str; 3] = [
                 "6d7fe7745ab9c6d8", // RaytraceVBuffer_RayBinning_ShaderBinning_Mixed_WithFar
                 "3592426e3e9142d8", // Primary_GatherVBuffer_WithFar
@@ -772,19 +775,9 @@ pub(crate) fn is_skipped(this: This) -> bool {
                 "afeea48bbb9913ad", // RTDistantShadowTraceLeakPlugTemporalUpsample4X32_Tiled
                 "e8c962358d862e3f", // RTDistantShadowTraceLeakPlug32_Tiled
             ];
-            // Skip only the BVH-tracing GI shaders — NEVER skip FinalGather (`2dc364df5d3278b8` /
-            // `940c2635dc1312f4`), because skipping FinalGather leaves the GI output buffer unwritten
-            // and causes stale/frozen textures to remain on screen!
-            const RT_GI: [&str; 3] = [
-                "f22a76fcb967ee59", // ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning_WithFar
-                "b58eb3ca6ee46427", // IrradianceCache_GatherVBuffer_WithFar
-                "f607780aa8e502d0", // IrradianceCache_ShadowTrace_WithFar
-            ];
             if shaders.iter().any(|s| {
                 let h = s.hash.as_str();
-                RT_REFL.contains(&h)
-                    || (rt >= 2 && RT_SHADOWS.contains(&h))
-                    || (rt >= 3 && RT_GI.contains(&h))
+                RT_REFL.contains(&h) || (rt >= 2 && RT_SHADOWS.contains(&h))
             }) {
                 return true;
             }

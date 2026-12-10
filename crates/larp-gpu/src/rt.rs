@@ -1890,14 +1890,18 @@ static H: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
     let mut s = heap_slots();
     let s = s.get_or_insert_with(Slots::default);
-    let shown = s.built.get(&title).cloned().or_else(|| {
-        made().map(|r| Shown {
-            resource: r.empty.clone(),
-            gpu: r.empty_gpu,
-            span: None,
-            holds: None,
-        })
-    });
+    let vr_rt_off = crate::vr::active() && crate::vr::rt_mode() == 3;
+    let shown = (!vr_rt_off)
+        .then(|| s.built.get(&title).cloned())
+        .flatten()
+        .or_else(|| {
+            made().map(|r| Shown {
+                resource: r.empty.clone(),
+                gpu: r.empty_gpu,
+                span: None,
+                holds: None,
+            })
+        });
     let Some(shown) = shown else {
         H[H_UNREADY].fetch_add(1, Ordering::Relaxed);
         s.by_handle.insert(handle, (title, None));

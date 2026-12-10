@@ -3310,16 +3310,16 @@ impl State {
             )
         };
         if crate::vr::active() {
-            let (tw, th) = self
+            let (tw, th, tfmt) = self
                 .targets
                 .first()
                 .and_then(|&t| crate::resource::host_resource(t as crate::object::This))
                 .map(|tex| {
                     let d = unsafe { tex.GetDesc() };
-                    (d.Width as u32, d.Height)
+                    (d.Width as u32, d.Height, d.Format.0)
                 })
-                .unwrap_or((0, 0));
-            crate::vr::vrs::apply_for_targets(&list.list, tw, th, !rtvs.is_empty(), &mut self.vrs_bound);
+                .unwrap_or((0, 0, 0));
+            crate::vr::vrs::apply_for_targets(&list.list, tw, th, tfmt, !rtvs.is_empty(), &mut self.vrs_bound);
         }
         self.scratch.rtvs = rtvs;
     }
