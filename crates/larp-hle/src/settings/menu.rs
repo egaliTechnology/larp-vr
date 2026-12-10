@@ -294,7 +294,11 @@ fn vr_apply(r: VrRow, idx: usize) {
             vr::set_content_filter(on);
             crate::profanity::set_enabled(on);
         }
-        VrRow::NoNudity => crate::modesty::set_enabled(idx != 0),
+        VrRow::NoNudity => {
+            let on = idx != 0;
+            vr::set_no_nudity(on);
+            crate::modesty::set_enabled(on);
+        }
     }
     if !matches!(r, VrRow::Recenter) {
         vr::save_settings();

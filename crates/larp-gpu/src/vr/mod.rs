@@ -515,7 +515,8 @@ pub fn save_settings() {
          dlss_nr_mode = {}\n\
          vrs_mode = {}\n\
          rt_mode = {}\n\
-         pass1_reuse_mode = {}\n",
+         pass1_reuse_mode = {}\n\
+         perf_overlay = {}\n",
         stereo_mode(),
         ofxr_mode(),
         u8::from(aer_swap_eyes()),
@@ -543,6 +544,7 @@ pub fn save_settings() {
         vrs_mode(),
         rt_mode(),
         pass1_reuse_mode(),
+        crate::overlay::perf::size() as u32,
     );
     let _ = std::fs::write(&path, body);
 }
@@ -592,6 +594,10 @@ fn load_saved_settings() {
             "vrs_mode" => if let Ok(n) = val.parse::<u32>() { set_vrs_mode(n); loaded += 1; },
             "rt_mode" => if let Ok(n) = val.parse::<u32>() { set_rt_mode(n); loaded += 1; },
             "pass1_reuse_mode" => if let Ok(n) = val.parse::<u32>() { set_pass1_reuse_mode(n); loaded += 1; },
+            "perf_overlay" => if let Ok(n) = val.parse::<u32>() {
+                crate::overlay::perf::set_size(crate::overlay::perf::Size::of(n));
+                loaded += 1;
+            },
             _ => {}
         }
     }

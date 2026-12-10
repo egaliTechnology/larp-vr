@@ -772,12 +772,13 @@ pub(crate) fn is_skipped(this: This) -> bool {
                 "afeea48bbb9913ad", // RTDistantShadowTraceLeakPlugTemporalUpsample4X32_Tiled
                 "e8c962358d862e3f", // RTDistantShadowTraceLeakPlug32_Tiled
             ];
-            const RT_GI: [&str; 5] = [
+            // Skip only the BVH-tracing GI shaders — NEVER skip FinalGather (`2dc364df5d3278b8` /
+            // `940c2635dc1312f4`), because skipping FinalGather leaves the GI output buffer unwritten
+            // and causes stale/frozen textures to remain on screen!
+            const RT_GI: [&str; 3] = [
                 "f22a76fcb967ee59", // ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning_WithFar
                 "b58eb3ca6ee46427", // IrradianceCache_GatherVBuffer_WithFar
                 "f607780aa8e502d0", // IrradianceCache_ShadowTrace_WithFar
-                "2dc364df5d3278b8", // FinalGather_0_1_1_0
-                "940c2635dc1312f4", // FinalGather_1_1_1_0
             ];
             if shaders.iter().any(|s| {
                 let h = s.hash.as_str();

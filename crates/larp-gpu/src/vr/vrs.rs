@@ -97,9 +97,9 @@ fn transition(
 #[inline]
 pub(crate) fn mode_radii(mode: u32) -> (f32, f32, u8) {
     match mode {
-        1 => (0.48, 0.78, RATE_2X2), // Quality: large 1x1 fovea, 2x2 periphery (near-native!)
-        2 => (0.38, 0.65, RATE_4X4), // Balanced: medium 1x1 fovea, 2x2 mid, 4x4 outer
-        _ => (0.28, 0.52, RATE_4X4), // Performance: tight eye-tracked 1x1 fovea, aggressive 4x4 outer
+        1 => (0.55, 0.85, RATE_2X2), // Quality: wide 1x1 fovea, clean 2x2 outer (no 4x4 blockiness)
+        2 => (0.40, 0.72, RATE_2X2), // Balanced: medium 1x1 fovea, clean 2x2 periphery
+        _ => (0.32, 0.72, RATE_4X4), // Performance: tight 1x1 fovea, 2x2 mid, 4x4 extreme edges only
     }
 }
 
@@ -332,12 +332,11 @@ mod tests {
     fn vrs_fill_rates_centers_1x1_fovea_and_coarsens_periphery() {
         let (tw, th, pitch) = (204u32, 153u32, 256u32);
         let mut buf = vec![0xFFu8; (pitch * th) as usize];
-        fill_rates(&mut buf, tw, th, pitch, [0.5, 0.5], 2);
-        // Center tile must be full 1x1 rate.
+        // Performance mode uses 4x4 on far corners.
+        fill_rates(&mut buf, tw, th, pitch, [0.5, 0.5], 3);
         assert_eq!(buf[(76 * pitch + 102) as usize], RATE_1X1);
-        // Far corner must be 4x4 in Balanced mode.
         assert_eq!(buf[0], RATE_4X4);
-        // Quality mode caps periphery at 2x2.
+        // Quality & Balanced cap periphery at 2x2 (no 4x4 blockiness).
         fill_rates(&mut buf, tw, th, pitch, [0.5, 0.5], 1);
         assert_eq!(buf[(76 * pitch + 102) as usize], RATE_1X1);
         assert_eq!(buf[0], RATE_2X2);
