@@ -1812,24 +1812,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 feature.evaluated(eye_dispatch, result);
                 (result, sr_reset)
             };
-            if succeeded(result) && crate::vr::active() {
-                let nr_mode = crate::vr::dlss_nr_mode();
-                if nr_mode > 0 {
-                    if let Some(ores) = dlss_out_res {
-                        neural_rendering::try_evaluate(
-                            ngx,
-                            list,
-                            ores,
-                            depth,
-                            vectors,
-                            upscale,
-                            fov_rect,
-                            nr_mode,
-                            sr_reset,
-                        );
-                    }
-                }
-            }
+            // Note: DLSS-NR (DLSS 5 Neural Rendering) runs post-tonemap in `host.rs::present`
+            // via `evaluate_dlss_nr()` on the display-referred sRGB HUDless frame (not here on
+            // pre-tonemap linear HDR, which caused double-tonemapped / wrong colors).
             if fov_pass_ready && succeeded(result) {
                 if let (Some(r), Some(cres), Some(ores)) = (fov_rect, color_res.as_ref(), dlss_out_res) {
                     foveated::run_feather(&list.list, cres, ores, r, jitter);
@@ -2258,24 +2243,58 @@ void CS_Feather(uint3 tid : SV_DispatchThreadID) {
     }
 }
 
+/// Runs post-tonemap, HUDless **DLSS-NR (DLSS 5 Neural Rendering — NGX Feature 18)** on `shown`
+/// (display-referred sRGB/SDR scene buffer before UI compositing and before DLSS-FG / VR submit).
+/// Returns `true` if GPU work was recorded onto `list`.
+pub(crate) fn evaluate_dlss_nr(
+    list: &crate::host::HostList,
+    shown: &crate::resource::HostTexture,
+    size: [u32; 2],
+) -> bool {
+    if !crate::vr::active() {
+        return false;
+    }
+    let nr_mode = crate::vr::dlss_nr_mode();
+    if nr_mode == 0 {
+        return false;
+    }
+    let Some(ngx) = NGX.get() else {
+        return false;
+    };
+    let Some(inputs) = crate::dlssfg::peek_nr_inputs() else {
+        return false;
+    };
+    let fov_pct = crate::vr::foveated_dlss_pct();
+    let (gaze_uv, _) = crate::vr::eye_gaze_uv();
+    let fov_rect = foveated::FoveatedRect::compute(inputs.render, size, fov_pct, gaze_uv);
+    neural_rendering::try_evaluate(ngx, list, shown, &inputs, size, fov_rect, nr_mode)
+}
+
 /// Experimental Foveated **DLSS-NR (DLSS 5 Neural Rendering — NGX Feature 18)** pass.
 ///
-/// Runs NVIDIA's `nvngx_dlssnr.dll` (NGX Feature ID `18`) strictly on the eye-tracked foveal
-/// subrect when CheekyFoveated DLSS is active (or full output if Cheeky is Off), dramatically
-/// cutting neural rendering GPU cost in VR. Gracefully no-ops if `nvngx_dlssnr.dll` is not
-/// installed in `dlss\` or the NVIDIA driver.
+/// Runs NVIDIA's `nvngx_dlssnr.dll` (NGX Feature ID `18`) on the post-tonemap, display-referred
+/// HUDless scene buffer (`shown.texture`), strictly on the eye-tracked foveal subrect when
+/// CheekyFoveated DLSS is active (or full output if Cheeky is Off). Gracefully no-ops if
+/// `nvngx_dlssnr.dll` is not installed in `dlss\` or the NVIDIA driver.
 mod neural_rendering {
     use super::{Map, Ngx, Params, lock, succeeded};
     use crate::host::HostList;
     use std::ffi::c_void;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     use std::sync::{Arc, Mutex};
     use windows::Win32::Graphics::Direct3D12::{
-        D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_BARRIER,
-        D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_BARRIER_FLAG_NONE,
-        D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-        D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE,
-        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-        D3D12_RESOURCE_STATES, D3D12_RESOURCE_TRANSITION_BARRIER, ID3D12Resource,
+        D3D12_BOX, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT,
+        D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+        D3D12_RESOURCE_BARRIER_FLAG_NONE, D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST,
+        D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATES,
+        D3D12_RESOURCE_TRANSITION_BARRIER, D3D12_TEXTURE_COPY_LOCATION,
+        D3D12_TEXTURE_COPY_LOCATION_0, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, ID3D12Resource,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
+        DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
     };
     use windows::core::Interface;
 
@@ -2285,6 +2304,7 @@ mod neural_rendering {
         handle: usize,
         params: usize,
         size: [u32; 2],
+        last_subrect_base: AtomicU64,
     }
 
     impl Drop for NrFeature {
@@ -2303,14 +2323,15 @@ mod neural_rendering {
     struct State {
         feature: Option<Arc<NrFeature>>,
         refused: Option<[u32; 2]>,
-        scratch: Option<(ID3D12Resource, [u32; 2], i32)>,
+        /// `(nr_in, nr_out, full_dims, uav_fmt_raw)`
+        buffers: Option<(ID3D12Resource, ID3D12Resource, [u32; 2], i32)>,
         logged_unavailable: bool,
     }
 
     static STATE: Mutex<State> = Mutex::new(State {
         feature: None,
         refused: None,
-        scratch: None,
+        buffers: None,
         logged_unavailable: false,
     });
 
@@ -2329,21 +2350,42 @@ mod neural_rendering {
         }
     }
 
+    fn subresource_loc(res: &ID3D12Resource) -> D3D12_TEXTURE_COPY_LOCATION {
+        D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::ManuallyDrop::new(Some(res.clone())),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        }
+    }
+
+    fn uav_compatible_format(fmt: DXGI_FORMAT) -> DXGI_FORMAT {
+        if fmt == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB {
+            DXGI_FORMAT_R8G8B8A8_UNORM
+        } else if fmt == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB {
+            DXGI_FORMAT_B8G8R8A8_UNORM
+        } else {
+            fmt
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn try_evaluate(
         ngx: &Ngx,
         list: &HostList,
-        out_res: &ID3D12Resource,
-        depth: *mut c_void,
-        vectors: *mut c_void,
-        upscale: [u32; 2],
+        shown: &crate::resource::HostTexture,
+        inputs: &crate::dlssfg::NrInputs,
+        size: [u32; 2],
         fov_rect: Option<super::foveated::FoveatedRect>,
         nr_mode: u32,
-        reset: bool,
-    ) {
-        let (sub_base, sub_size) = match fov_rect {
-            Some(r) => (r.out_base, r.fov_out),
-            None => ([0, 0], upscale),
+    ) -> bool {
+        let (sub_base, sub_size, depth_base, depth_size) = match fov_rect {
+            Some(r) => (r.out_base, r.fov_out, r.ren_base, r.fov_ren),
+            None => ([0, 0], size, [0, 0], inputs.render),
+        };
+        let (mv_base, mv_size) = if inputs.vectors_size == size {
+            (sub_base, sub_size)
+        } else {
+            (depth_base, depth_size)
         };
         let intensity = match nr_mode {
             1 => 0.5f32,
@@ -2351,11 +2393,12 @@ mod neural_rendering {
             _ => 1.5f32,
         };
         let raw = list.list.as_raw();
-        let odesc = unsafe { out_res.GetDesc() };
+        let odesc = unsafe { shown.texture.GetDesc() };
         let full_dims = [odesc.Width as u32, odesc.Height];
-        let fmt_raw = odesc.Format.0;
+        let uav_fmt = uav_compatible_format(odesc.Format);
+        let fmt_raw = uav_fmt.0;
 
-        let (feature, scratch) = {
+        let (feature, nr_in, nr_out) = {
             let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
             let feat = if st.feature.as_ref().is_some_and(|f| f.size == sub_size) {
                 st.feature.clone()
@@ -2390,6 +2433,7 @@ mod neural_rendering {
                                 handle: handle as usize,
                                 params: params as usize,
                                 size: sub_size,
+                                last_subrect_base: AtomicU64::new(u64::MAX),
                             }))
                         } else {
                             unsafe { (ngx.destroy)(params) };
@@ -2402,8 +2446,8 @@ mod neural_rendering {
                         st.refused = None;
                         st.feature = Some(f.clone());
                         crate::vr::log_msg(&format!(
-                            "vr: Cheeky DLSS-NR (Feature 18) active ({}x{}, intensity={intensity:.1})",
-                            sub_size[0], sub_size[1]
+                            "vr: Post-tonemap DLSS-NR (Feature 18) active ({}x{}, fmt={}, intensity={intensity:.1})",
+                            sub_size[0], sub_size[1], fmt_raw
                         ));
                         Some(f)
                     }
@@ -2413,68 +2457,137 @@ mod neural_rendering {
                         if !st.logged_unavailable {
                             st.logged_unavailable = true;
                             crate::vr::log_msg(&format!(
-                                "vr: Cheeky DLSS-NR (Feature 18) unavailable (code={code:#x}; drop nvngx_dlssnr.dll into dlss\\ or update NVIDIA driver)"
+                                "vr: Post-tonemap DLSS-NR (Feature 18) unavailable (code={code:#x}; drop nvngx_dlssnr.dll into dlss\\ or update NVIDIA driver)"
                             ));
                         }
                         None
                     }
                 }
             };
-            let Some(feat) = feat else { return };
-            let need_new = st.scratch.as_ref().is_none_or(|(_, d, f)| *d != full_dims || *f != fmt_raw);
+            let Some(feat) = feat else { return false };
+            let need_new = st.buffers.as_ref().is_none_or(|(_, _, d, f)| *d != full_dims || *f != fmt_raw);
             if need_new {
                 if let Some(host) = crate::host::host() {
                     let mut desc = odesc;
-                    desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+                    desc.Format = uav_fmt;
+                    desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
                     let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-                    let mut tex: Option<ID3D12Resource> = None;
-                    let ok = unsafe {
+                    let mut tex_in: Option<ID3D12Resource> = None;
+                    let mut tex_out: Option<ID3D12Resource> = None;
+                    let ok_in = unsafe {
                         host.device.CreateCommittedResource(
                             &heap,
                             D3D12_HEAP_FLAG_NONE,
                             &desc,
                             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                             None,
-                            &mut tex,
+                            &mut tex_in,
                         )
                     };
-                    st.scratch = if ok.is_ok() { tex.map(|t| (t, full_dims, fmt_raw)) } else { None };
+                    let ok_out = unsafe {
+                        host.device.CreateCommittedResource(
+                            &heap,
+                            D3D12_HEAP_FLAG_NONE,
+                            &desc,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            None,
+                            &mut tex_out,
+                        )
+                    };
+                    st.buffers = match (ok_in, ok_out, tex_in, tex_out) {
+                        (Ok(()), Ok(()), Some(i), Some(o)) => Some((i, o, full_dims, fmt_raw)),
+                        _ => None,
+                    };
                 }
             }
-            let Some((tex, _, _)) = st.scratch.as_ref() else { return };
-            (feat, tex.clone())
+            let Some((tin, tout, _, _)) = st.buffers.as_ref() else { return false };
+            (feat, tin.clone(), tout.clone())
         };
 
-        unsafe {
+        let packed_base = (u64::from(sub_base[0]) << 32) | u64::from(sub_base[1]);
+        let prev_base = feature.last_subrect_base.swap(packed_base, Relaxed);
+        let subrect_moved = prev_base != u64::MAX && prev_base != packed_base;
+        let nr_reset = inputs.reset || subrect_moved;
+
+        let (to_src, from_src) = crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_SOURCE);
+        let (to_dst, from_dst) = crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_DEST);
+
+        let eval_ok = unsafe {
+            crate::barriers::record_textures(&list.list, &to_src);
             list.list.ResourceBarrier(&[
-                transition(out_res, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
-                transition(&scratch, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
+                transition(&nr_in, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
             ]);
-            list.list.CopyResource(&scratch, out_res);
+            list.list.CopyResource(&nr_in, &shown.texture);
             list.list.ResourceBarrier(&[
-                transition(out_res, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-                transition(&scratch, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                transition(&nr_in, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
             ]);
-            let _held = lock();
-            let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
-            map.set_resource(c"DLSSNR.Color", scratch.as_raw());
-            map.set_resource(c"DLSSNR.Output", out_res.as_raw());
-            map.set_resource(c"DLSSNR.Depth", depth);
-            map.set_resource(c"DLSSNR.MVec", vectors);
-            map.set_u32(c"DLSSNR.Enabled", 1);
-            map.set_f32(c"DLSSNR.Intensity", intensity);
-            map.set_u32(c"DLSSNR.Reset", u32::from(reset));
-            map.set_u32(c"DLSSNR.ColorSubrectBaseX", sub_base[0]);
-            map.set_u32(c"DLSSNR.ColorSubrectBaseY", sub_base[1]);
-            map.set_u32(c"DLSSNR.ColorSubrectWidth", sub_size[0]);
-            map.set_u32(c"DLSSNR.ColorSubrectHeight", sub_size[1]);
-            map.set_u32(c"DLSSNR.OutputSubrectBaseX", sub_base[0]);
-            map.set_u32(c"DLSSNR.OutputSubrectBaseY", sub_base[1]);
-            map.set_u32(c"DLSSNR.OutputSubrectWidth", sub_size[0]);
-            map.set_u32(c"DLSSNR.OutputSubrectHeight", sub_size[1]);
-            let _ = (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null());
-        }
-        list.hold(Box::new((feature, scratch)));
+            crate::barriers::record_textures(&list.list, &from_src);
+
+            let res = {
+                let _held = lock();
+                let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
+                map.set_resource(c"DLSSNR.Color", nr_in.as_raw());
+                map.set_resource(c"DLSSNR.Output", nr_out.as_raw());
+                map.set_resource(c"DLSSNR.Depth", inputs.depth.as_raw());
+                map.set_resource(c"DLSSNR.MVec", inputs.vectors.as_raw());
+                map.set_u32(c"DLSSNR.DepthInverted", u32::from(inputs.depth_inverted));
+                map.set_f32(c"DLSSNR.MVecScaleX", inputs.vectors_scale[0]);
+                map.set_f32(c"DLSSNR.MVecScaleY", inputs.vectors_scale[1]);
+                map.set_u32(c"DLSSNR.Enabled", 1);
+                map.set_f32(c"DLSSNR.Intensity", intensity);
+                map.set_u32(c"DLSSNR.Reset", u32::from(nr_reset));
+                map.set_u32(c"DLSSNR.ColorSubrectBaseX", sub_base[0]);
+                map.set_u32(c"DLSSNR.ColorSubrectBaseY", sub_base[1]);
+                map.set_u32(c"DLSSNR.ColorSubrectWidth", sub_size[0]);
+                map.set_u32(c"DLSSNR.ColorSubrectHeight", sub_size[1]);
+                map.set_u32(c"DLSSNR.OutputSubrectBaseX", sub_base[0]);
+                map.set_u32(c"DLSSNR.OutputSubrectBaseY", sub_base[1]);
+                map.set_u32(c"DLSSNR.OutputSubrectWidth", sub_size[0]);
+                map.set_u32(c"DLSSNR.OutputSubrectHeight", sub_size[1]);
+                map.set_u32(c"DLSSNR.DepthSubrectBaseX", depth_base[0]);
+                map.set_u32(c"DLSSNR.DepthSubrectBaseY", depth_base[1]);
+                map.set_u32(c"DLSSNR.DepthSubrectWidth", depth_size[0]);
+                map.set_u32(c"DLSSNR.DepthSubrectHeight", depth_size[1]);
+                map.set_u32(c"DLSSNR.MVecSubrectBaseX", mv_base[0]);
+                map.set_u32(c"DLSSNR.MVecSubrectBaseY", mv_base[1]);
+                map.set_u32(c"DLSSNR.MVecSubrectWidth", mv_size[0]);
+                map.set_u32(c"DLSSNR.MVecSubrectHeight", mv_size[1]);
+                (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null())
+            };
+
+            if succeeded(res) {
+                crate::barriers::record_textures(&list.list, &to_dst);
+                list.list.ResourceBarrier(&[
+                    transition(&nr_out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                ]);
+                if sub_base == [0, 0] && sub_size == full_dims {
+                    list.list.CopyResource(&shown.texture, &nr_out);
+                } else {
+                    let dst_loc = subresource_loc(&shown.texture);
+                    let src_loc = subresource_loc(&nr_out);
+                    let src_box = D3D12_BOX {
+                        left: sub_base[0],
+                        top: sub_base[1],
+                        front: 0,
+                        right: (sub_base[0] + sub_size[0]).min(full_dims[0]),
+                        bottom: (sub_base[1] + sub_size[1]).min(full_dims[1]),
+                        back: 1,
+                    };
+                    list.list.CopyTextureRegion(&dst_loc, sub_base[0], sub_base[1], 0, &src_loc, Some(&src_box));
+                }
+                list.list.ResourceBarrier(&[
+                    transition(&nr_out, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                ]);
+                crate::barriers::record_textures(&list.list, &from_dst);
+                true
+            } else {
+                false
+            }
+        };
+
+        list.hold(Box::new((feature, nr_in, nr_out, inputs.depth.clone(), inputs.vectors.clone())));
+        let _ = eval_ok;
+        true
     }
 }
 

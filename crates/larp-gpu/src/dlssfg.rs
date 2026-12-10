@@ -629,8 +629,11 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
 /// `title_list`: the frame's depth and motion vectors are copied where the
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
-    let fg_active = generated_each() != 0 || crate::xefg::presents() || dlss_wanted();
     let vr_active = crate::vr::active();
+    let fg_active = generated_each() != 0
+        || crate::xefg::presents()
+        || dlss_wanted()
+        || (vr_active && crate::vr::dlss_nr_mode() > 0);
     if !fg_active && !vr_active {
         return;
     }
@@ -748,6 +751,33 @@ pub(crate) fn submitted(lists: &[This]) {
         }
     }
     PENDING_ANY.store(!pending.is_empty(), Relaxed);
+}
+
+/// Snapshot of the current frame's depth + motion vectors for post-tonemap DLSS-NR (DLSS 5).
+pub(crate) struct NrInputs {
+    pub(crate) depth: ID3D12Resource,
+    pub(crate) vectors: ID3D12Resource,
+    pub(crate) render: [u32; 2],
+    pub(crate) vectors_size: [u32; 2],
+    pub(crate) vectors_scale: [f32; 2],
+    pub(crate) depth_inverted: bool,
+    pub(crate) reset: bool,
+}
+
+/// Peeks the last submitted frame's depth and motion vector copies (resting in [`INPUT_REST`])
+/// without consuming `SUBMITTED`, so frame generation still consumes them right after DLSS-NR.
+pub(crate) fn peek_nr_inputs() -> Option<NrInputs> {
+    let submitted = held(&SUBMITTED);
+    let inp = submitted.as_ref()?;
+    Some(NrInputs {
+        depth: inp.copies.depth.clone(),
+        vectors: inp.copies.vectors.clone(),
+        render: inp.render,
+        vectors_size: inp.vectors_size,
+        vectors_scale: inp.vectors_scale,
+        depth_inverted: inp.depth_inverted,
+        reset: inp.reset,
+    })
 }
 
 /// What XeSS frame generation ([`crate::xefg`]) takes of the frame the title presents next.
