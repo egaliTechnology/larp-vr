@@ -11,9 +11,11 @@ if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
 if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
 New-Item -ItemType Directory -Path $stage -Force | Out-Null
 
-# Core executable & launcher
+# Core executable, launcher & optional drop-in installer scripts
 Copy-Item (Join-Path $repo "target\release\larp.exe") $stage -Force
 Copy-Item (Join-Path $repo "vr-package\Launch-VR.cmd") $stage -Force
+Copy-Item (Join-Path $repo "vr-package\Install-Over-LarpCity.cmd") $stage -Force
+Copy-Item (Join-Path $repo "vr-package\Uninstall-VR.cmd") $stage -Force
 Copy-Item (Join-Path $repo "VR-README.md") $stage -Force
 
 # Bundled DXIL replacement shaders (required)
