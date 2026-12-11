@@ -93,9 +93,9 @@ const XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW: i32 = 48;
 const XR_TYPE_ACTION_STATE_BOOLEAN: i32 = 23;
 const XR_TYPE_ACTION_STATE_FLOAT: i32 = 24;
 const XR_TYPE_ACTION_STATE_VECTOR2F: i32 = 25;
+const XR_TYPE_HAPTIC_VIBRATION: i32 = 13;
 const XR_TYPE_ACTION_SET_CREATE_INFO: i32 = 28;
 const XR_TYPE_ACTION_CREATE_INFO: i32 = 29;
-const XR_TYPE_HAPTIC_VIBRATION: i32 = 30;
 const XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING: i32 = 51;
 const XR_TYPE_ACTION_STATE_GET_INFO: i32 = 58;
 const XR_TYPE_HAPTIC_ACTION_INFO: i32 = 59;
@@ -1702,12 +1702,16 @@ impl OpenXrSession {
                         frequency: XR_FREQUENCY_UNSPECIFIED,
                         amplitude: amp,
                     };
-                    unsafe {
-                        let _ = (self.fns.apply_haptic)(
+                    let r = unsafe {
+                        (self.fns.apply_haptic)(
                             self.session,
                             &info,
                             (&vib as *const XrHapticVibration).cast::<XrHapticBaseHeader>(),
-                        );
+                        )
+                    };
+                    static LOGGED_HAPTIC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                    if !LOGGED_HAPTIC.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        super::vr_log(&format!("vr: first OpenXR haptic pulse (hand={idx}, amp={amp:.2}, xr_res={r})"));
                     }
                     a.haptic_active[idx] = true;
                     a.haptic_last_amp[idx] = amp;

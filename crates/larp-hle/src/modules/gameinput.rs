@@ -678,7 +678,7 @@ impl Device {
             // DualSense hooks are on (their levels drive the trigger rumble
             // fallback; larpcity/larp#1525).
             rumble_motors: if index == PAD {
-                if playstation::hooks_enabled() { 0xF } else { 0x3 }
+                if playstation::hooks_enabled() || larp_gpu::vr::active() { 0xF } else { 0x3 }
             } else {
                 0
             },
