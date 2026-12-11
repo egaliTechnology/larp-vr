@@ -1383,6 +1383,18 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
         return None;
     };
     let pool = ready.copies.gpu;
+    let vr_rt = if crate::vr::active() { crate::vr::rt_mode() } else { 0 };
+    let vr_empty_tlas = vr_rt == 3
+        || (vr_rt == 2
+            && matches!(
+                hash,
+                "6d7fe7745ab9c6d8" | "3592426e3e9142d8" | "36f04a4ed0ad1d9b"
+            ));
+    if vr_empty_tlas {
+        list.keep(&ready.empty);
+        count(hash, P_BOUND_EMPTY);
+        return Some((ready.empty_gpu, pool));
+    }
     if let Some(title) = title
         && let Some(s) = map_read().as_ref().and_then(|m| m.get(&title)).filter(|s| s.top)
     {

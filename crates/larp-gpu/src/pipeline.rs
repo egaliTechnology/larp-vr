@@ -759,36 +759,10 @@ pub(crate) fn is_skipped(this: This) -> bool {
         //   3 = Off (handled cleanly in `rt.rs` by skipping BVH/TLAS builds and binding an
         //       empty 0-triangle TLAS so every RT shader still writes clean miss/fallback
         //       outputs without leaving aliased VRAM textures overlaid on screen!).
-        const RT_REFL: [&str; 3] = [
-            "6d7fe7745ab9c6d8", // RaytraceVBuffer_RayBinning_ShaderBinning_Mixed_WithFar
-            "3592426e3e9142d8", // Primary_GatherVBuffer_WithFar
-            "36f04a4ed0ad1d9b", // GatherAlphaVBuffer_WithFar
-        ];
-        const RT_SHADOWS: [&str; 7] = [
-            "0873f80dd84a3c5c", // RaytraceShadows_Mixed
-            "17829ac71aab4e8d", // RTDistantShadowTraceTemporalUpsample4X32_Tiled
-            "32ed072b9f845048", // LaserLightShadowRaytracing
-            "559d9f0184e15fe3", // TraceShadowRays_Checkerboard
-            "a1b20bc47e3c9597", // RTDistantShadowTrace32_Tiled
-            "afeea48bbb9913ad", // RTDistantShadowTraceLeakPlugTemporalUpsample4X32_Tiled
-            "e8c962358d862e3f", // RTDistantShadowTraceLeakPlug32_Tiled
-        ];
-        const RT_GI: [&str; 3] = [
-            "b58eb3ca6ee46427", // IrradianceCache_GatherVBuffer_WithFar (world-space bounce lighting)
-            "f22a76fcb967ee59", // ScreenProbes_TraceRays (GI screen probes)
-            "f607780aa8e502d0", // IrradianceCache_ShadowTrace_WithFar (GI shadow trace)
-        ];
-        let rt = crate::vr::rt_mode();
-        if rt != 0 {
-            if shaders.iter().any(|s| {
-                let h = s.hash.as_str();
-                RT_REFL.contains(&h)
-                    || (rt >= 2 && RT_SHADOWS.contains(&h))
-                    || (rt >= 3 && RT_GI.contains(&h))
-            }) {
-                return true;
-            }
-        }
+        // Note: VR Ray Tracing Off (`rt == 3`) and GI Only (`rt == 2`) bind the 0-triangle
+        // `empty_gpu` TLAS in `rt.rs::structure()` instead of skipping RT shader dispatches here,
+        // so every RT shader still writes clean miss/fallback outputs each frame with ZERO frozen
+        // RT lighting ghosts stuck to the headset!
         // Safe Pass-1 Stereo Reuse (`dt = 0` Right eye in Synced Sequential Stereo).
         // ONLY truly world-space caches (IrradianceCache + DensityShadowMapMips) are safe to reuse
         // on Pass 1; skipping screen-space RT_REFL / RT_SHADOWS / ScreenProbes_TraceRays causes

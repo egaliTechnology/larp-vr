@@ -205,8 +205,8 @@ fn vr_choices(s: &State, r: VrRow) -> Vec<String> {
         ],
         VrRow::RayTracing => vec![
             "Full (Console Default)".into(),
-            "No RT Reflections".into(),
-            "GI Only (No Refl / Shadows)".into(),
+            "VR Clean (RT GI + Refl, Raster Shadows)".into(),
+            "GI Only (No Refl / RT Shadows)".into(),
             "Off (All RT Disabled)".into(),
         ],
         VrRow::TimeOfDay => vec!["Auto".into(), "Morning (7:00)".into(), "Afternoon (14:00)".into(), "Evening (18:30)".into(), "Night (22:30)".into()],
@@ -302,11 +302,13 @@ fn vr_apply(s: &mut State, r: VrRow, idx: usize) {
         VrRow::Vrs => vr::set_vrs_mode(idx as u32),
         VrRow::RayTracing => {
             vr::set_rt_mode(idx as u32);
-            // Sync GTA VI's live (`When::Now`) native RT/screen-space shadow and water SSR
-            // toggles so `GI Only` / `Off` cleanly fall back to world-space raster shadows
-            // (eliminating eye-to-eye shadow jumping indoors/outdoors) and world-space reflections.
-            let shadow_val = if idx >= 2 { Some(0) } else { None };
-            let ssr_val = if idx >= 1 { Some(0) } else { None };
+            // Sync GTA VI's live (`When::Now`) native RT/screen-space shadow and water SSR toggles:
+            // - Mode 0 (Full): all native RT shadows & water SSR at game defaults
+            // - Mode 1 (VR Clean): native raster shadows (stops indoor/outdoor shadow jumping!)
+            //   while keeping full RT GI + full RT & water reflections!
+            // - Mode 2 (GI Only) / Mode 3 (Off): native raster shadows + water SSR off
+            let shadow_val = if idx >= 1 { Some(0) } else { None };
+            let ssr_val = if idx >= 2 { Some(0) } else { None };
             for (key, val) in [
                 ("rt_local_shadows", shadow_val),
                 ("rt_directional_shadows", shadow_val),
