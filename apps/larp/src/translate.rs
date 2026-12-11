@@ -161,10 +161,11 @@ impl Tally {
     }
 }
 
-/// The optional checks after emission, one set per thread.
-struct Checks {
+/// The optional checks after emission, one set per thread: a validator of
+/// its own, and the one host device the threads share ([`open_host`]).
+struct Checks<'a> {
     validator: Option<Validator>,
-    host: Option<(Host, emit::HostShader)>,
+    host: Option<&'a (Host, emit::HostShader)>,
 }
 
 pub fn run(
@@ -196,11 +197,9 @@ pub fn run(
                 .map_or("dxil.dll".into(), |p| p.display().to_string())
         );
     }
-    if pipelines {
-        Host::new().map_err(anyhow::Error::msg)?;
-    }
-    let threads =
-        jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
+    let device = open_host(pipelines, Host::new)?.map(|h| (h, host::stub_ps()));
+    let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let threads = worker_threads(jobs, logical, pipelines, larp_gpu::pipeline::compile_slots);
     let seen = Mutex::new(HashSet::new());
     let total = Mutex::new(Tally::default());
     for root in &paths {
@@ -217,31 +216,25 @@ pub fn run(
             let jobs = sources(&data);
             let next = AtomicUsize::new(0);
             let named = AtomicUsize::new(0);
-            std::thread::scope(|s| {
-                for _ in 0..threads.min(jobs.len()) {
-                    s.spawn(|| {
-                        if larp_tracy::ON {
-                            let n = named.fetch_add(1, Ordering::Relaxed);
-                            larp_tracy::thread_name(&format!("larp-translate-{n}"));
-                        }
-                        let mut t = Tally {
-                            list,
-                            ..Tally::default()
-                        };
-                        let mut checks = Checks {
-                            validator: validate
-                                .then(|| Validator::load(dll.as_deref()).ok())
-                                .flatten(),
-                            host: pipelines
-                                .then(|| Host::new().ok().map(|h| (h, host::stub_ps())))
-                                .flatten(),
-                        };
-                        while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                            translate(job, entry.path(), &seen, &mut t, &mut checks);
-                        }
-                        lock(&total).merge(t);
-                    });
+            pool(threads.min(jobs.len()), device.as_ref(), |device| {
+                if larp_tracy::ON {
+                    let n = named.fetch_add(1, Ordering::Relaxed);
+                    larp_tracy::thread_name(&format!("larp-translate-{n}"));
                 }
+                let mut t = Tally {
+                    list,
+                    ..Tally::default()
+                };
+                let mut checks = Checks {
+                    validator: validate
+                        .then(|| Validator::load(dll.as_deref()).ok())
+                        .flatten(),
+                    host: device,
+                };
+                while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    translate(job, entry.path(), &seen, &mut t, &mut checks);
+                }
+                lock(&total).merge(t);
             });
         }
     }
@@ -592,7 +585,7 @@ fn check(
             &shader.dxil,
         );
     }
-    if let Some((h, stub_ps)) = &checks.host {
+    if let Some((h, stub_ps)) = checks.host {
         let made = match shader.stage {
             HwStage::Vs => h.pipeline(&shader, stub_ps).map(drop),
             HwStage::Cs => h.compute_pipeline(&shader).map(drop),
@@ -826,6 +819,101 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The host device pipelines are made on, with `--pipelines`: one for the
+/// whole batch, made by `make` (`Host::new`), whose error ends the batch.
+///
+/// Each worker made a device of its own before, up to one per logical
+/// processor at once (issue #129). One is enough: `Host` holds only an
+/// `ID3D12Device`, which the `windows` crate declares `Send` and `Sync`,
+/// and D3D12 devices are free-threaded, pipeline creation included.
+fn open_host<H>(pipelines: bool, make: impl FnOnce() -> Result<H, String>) -> Result<Option<H>> {
+    pipelines.then(make).transpose().map_err(anyhow::Error::msg)
+}
+
+/// Runs `work` on `threads` threads at once, each given the one `host`.
+fn pool<H: Sync>(threads: usize, host: Option<&H>, work: impl Fn(Option<&H>) + Sync) {
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            s.spawn(|| work(host));
+        }
+    });
+}
+
+/// How many threads translate (`jobs`, else every one of `logical`
+/// processors). With `pipelines` each also has the host driver compile,
+/// which commits memory of its own: at most as many as a run's workers
+/// (three quarters of the processors, 2 to 24, `larp_gpu::pipeline`; an
+/// explicit `jobs` 1 to 24, as `LARP_PIPELINE_WORKERS` is), and of those
+/// what the commit headroom allows (`slots`,
+/// `larp_gpu::pipeline::compile_slots`). At least one.
+fn worker_threads(
+    jobs: Option<usize>,
+    logical: usize,
+    pipelines: bool,
+    slots: impl Fn(usize) -> usize,
+) -> usize {
+    if !pipelines {
+        return jobs.unwrap_or(logical).max(1);
+    }
+    let wanted = jobs.map_or_else(|| (logical * 3 / 4).clamp(2, 24), |j| j.clamp(1, 24));
+    slots(wanted).clamp(1, wanted)
+}
+
+/// The containers [`prepare_shaders`] has workers take, held a batch at a
+/// time: one is handed on once it holds `max_bytes` or more. All of them
+/// were held at once before, read before the first was translated.
+struct Batcher {
+    max_bytes: usize,
+    bytes: usize,
+    items: Vec<Vec<u8>>,
+}
+
+impl Batcher {
+    fn new(max_bytes: usize) -> Batcher {
+        Batcher { max_bytes, bytes: 0, items: Vec::new() }
+    }
+
+    /// Adds `item`: the batch, if it is full now.
+    fn push(&mut self, item: Vec<u8>) -> Option<Vec<Vec<u8>>> {
+        self.bytes += item.len();
+        self.items.push(item);
+        (self.bytes >= self.max_bytes).then(|| self.rest())
+    }
+
+    /// What is held, however much.
+    fn rest(&mut self) -> Vec<Vec<u8>> {
+        self.bytes = 0;
+        std::mem::take(&mut self.items)
+    }
+}
+
+/// The bytes of shader containers [`prepare_shaders`] holds at once, about.
+const PREPARE_BATCH: usize = 256 << 20;
+
+/// Every shader container in the files under `paths`, by its bytes.
+fn each_container(paths: &[PathBuf], mut f: impl FnMut(std::borrow::Cow<'_, [u8]>)) {
+    for root in paths {
+        for entry in walkdir::WalkDir::new(root)
+            .into_iter()
+            .filter_map(Result::ok)
+        {
+            if !entry.file_type().is_file()
+                || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE
+            {
+                continue;
+            }
+            let Ok(data) = std::fs::read(entry.path()) else {
+                continue;
+            };
+            for src in sources(&data) {
+                if let Some(bytes) = src.bytes() {
+                    f(bytes);
+                }
+            }
+        }
+    }
+}
+
 /// Pre-warms the gameplay disk shader cache (`LARP_CACHE_DIR/shaders`) using
 /// the exact same host device limits, wave width, and BLAKE3 cache key as
 /// `larp run`, emitting `PROGRESS <done>/<total>` lines for the launcher.
@@ -842,9 +930,7 @@ pub fn prepare_shaders(
     larp_hle::modules::d3d12x::use_shader_cache(cache_dir.clone());
     shader_replace::open().map_err(anyhow::Error::msg)?;
     larp_hle::modules::d3d12x::prepare_host_for_cache();
-    if pipelines {
-        Host::new().map_err(anyhow::Error::msg)?;
-    }
+    let device = open_host(pipelines, Host::new)?.map(|h| (h, host::stub_ps()));
 
     println!("cache_dir    {}", cache_dir.display());
     println!(
@@ -855,36 +941,15 @@ pub fn prepare_shaders(
     );
     let _ = std::io::stdout().flush();
 
-    // First pass: collect unique shader containers across all input paths so
-    // we report accurate PROGRESS done/total counts.
+    // First pass: count the unique shader containers across all input paths
+    // so we report accurate PROGRESS done/total counts, keeping only their
+    // hashes.
     let mut seen: HashSet<blake3::Hash> = HashSet::new();
-    let mut containers: Vec<Vec<u8>> = Vec::new();
-    for root in &paths {
-        for entry in walkdir::WalkDir::new(root)
-            .into_iter()
-            .filter_map(Result::ok)
-        {
-            if !entry.file_type().is_file()
-                || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE
-            {
-                continue;
-            }
-            let Ok(data) = std::fs::read(entry.path()) else {
-                continue;
-            };
-            for src in sources(&data) {
-                let Some(bytes) = src.bytes() else {
-                    continue;
-                };
-                let hash = blake3::hash(&bytes);
-                if seen.insert(hash) {
-                    containers.push(bytes.into_owned());
-                }
-            }
-        }
-    }
+    each_container(&paths, |bytes| {
+        seen.insert(blake3::hash(&bytes));
+    });
 
-    let total = containers.len();
+    let total = seen.len();
     println!("PROGRESS 0/{total}");
     let _ = std::io::stdout().flush();
     if total == 0 {
@@ -892,52 +957,64 @@ pub fn prepare_shaders(
         return Ok(());
     }
 
-    let threads =
-        jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
-    let next = AtomicUsize::new(0);
+    let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let threads = worker_threads(jobs, logical, pipelines, larp_gpu::pipeline::compile_slots);
     let done = AtomicUsize::new(0);
     let ok_count = AtomicUsize::new(0);
     let pipe_count = AtomicUsize::new(0);
     let skip_count = AtomicUsize::new(0);
     let progress_lock = Mutex::new(());
 
-    std::thread::scope(|s| {
-        for _ in 0..threads.min(total) {
-            s.spawn(|| {
-                let host = pipelines
-                    .then(|| Host::new().ok().map(|h| (h, host::stub_ps())))
-                    .flatten();
-                while let Some(bytes) = containers.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    match larp_hle::modules::d3d12x::warm_container(bytes) {
-                        Ok(shader) => {
-                            ok_count.fetch_add(1, Ordering::Relaxed);
-                            if let Some((h, stub_ps)) = &host {
-                                let made = match shader.stage {
-                                    HwStage::Vs => h.pipeline(&shader, stub_ps).map(drop),
-                                    HwStage::Cs => h.compute_pipeline(&shader).map(drop),
-                                    HwStage::Ms => h.mesh_pipeline(&shader, stub_ps).map(drop),
-                                    _ => host::stub_vs(&shader)
-                                        .and_then(|vs| h.pipeline(&vs, &shader).map(drop)),
-                                };
-                                if made.is_ok() {
-                                    pipe_count.fetch_add(1, Ordering::Relaxed);
-                                }
+    let prepare = |batch: &[Vec<u8>]| {
+        let next = AtomicUsize::new(0);
+        pool(threads.min(batch.len()), device.as_ref(), |device| {
+            while let Some(bytes) = batch.get(next.fetch_add(1, Ordering::Relaxed)) {
+                match larp_hle::modules::d3d12x::warm_container(bytes) {
+                    Ok(shader) => {
+                        ok_count.fetch_add(1, Ordering::Relaxed);
+                        if let Some((h, stub_ps)) = device {
+                            let made = match shader.stage {
+                                HwStage::Vs => h.pipeline(&shader, stub_ps).map(drop),
+                                HwStage::Cs => h.compute_pipeline(&shader).map(drop),
+                                HwStage::Ms => h.mesh_pipeline(&shader, stub_ps).map(drop),
+                                _ => host::stub_vs(&shader)
+                                    .and_then(|vs| h.pipeline(&vs, &shader).map(drop)),
+                            };
+                            if made.is_ok() {
+                                pipe_count.fetch_add(1, Ordering::Relaxed);
                             }
                         }
-                        Err(_) => {
-                            skip_count.fetch_add(1, Ordering::Relaxed);
-                        }
                     }
-                    let d = done.fetch_add(1, Ordering::Relaxed) + 1;
-                    if d % 64 == 0 || d == total {
-                        let _g = lock(&progress_lock);
-                        println!("PROGRESS {d}/{total}");
-                        let _ = std::io::stdout().flush();
+                    Err(_) => {
+                        skip_count.fetch_add(1, Ordering::Relaxed);
                     }
                 }
-            });
+                let d = done.fetch_add(1, Ordering::Relaxed) + 1;
+                if d.is_multiple_of(64) || d == total {
+                    let _g = lock(&progress_lock);
+                    println!("PROGRESS {d}/{total}");
+                    let _ = std::io::stdout().flush();
+                }
+            }
+        });
+    };
+
+    // Second pass: the containers counted, each once, a batch at a time.
+    let mut batcher = Batcher::new(PREPARE_BATCH);
+    each_container(&paths, |bytes| {
+        if seen.remove(&blake3::hash(&bytes))
+            && let Some(batch) = batcher.push(bytes.into_owned())
+        {
+            prepare(&batch);
         }
     });
+    prepare(&batcher.rest());
+    // A file that changed or went between the passes leaves fewer done.
+    let d = done.load(Ordering::Relaxed);
+    if d != total && !d.is_multiple_of(64) {
+        println!("PROGRESS {d}/{total}");
+        let _ = std::io::stdout().flush();
+    }
 
     let (hits, misses) = larp_hle::modules::d3d12x::shader_cache_stats();
     println!(
@@ -947,4 +1024,78 @@ pub fn prepare_shaders(
         skip_count.load(Ordering::Relaxed),
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Stands in for the host device: counts how many are made.
+    struct Device(u32);
+
+    #[test]
+    fn one_host_is_made_and_every_worker_shares_it() {
+        let made = AtomicUsize::new(0);
+        let host = open_host(true, || {
+            made.fetch_add(1, Ordering::Relaxed);
+            Ok(Device(7))
+        })
+        .unwrap();
+        let seen = Mutex::new(Vec::new());
+        // Two batches of eight workers, as two files or batches are.
+        for _ in 0..2 {
+            pool(8, host.as_ref(), |h| {
+                lock(&seen).push(h.map(|d| (std::ptr::from_ref(d) as usize, d.0)));
+            });
+        }
+        assert_eq!(made.load(Ordering::Relaxed), 1, "one device for the whole run");
+        let seen = seen.into_inner().unwrap();
+        assert_eq!(seen.len(), 16);
+        let first = seen[0].expect("workers are given the host");
+        assert!(seen.iter().all(|s| *s == Some(first)), "every worker shares the one host");
+
+        let none = open_host(false, || -> Result<Device, String> { panic!("no device without --pipelines") });
+        assert!(none.unwrap().is_none());
+        assert!(open_host(true, || -> Result<Device, String> { Err("no device".into()) }).is_err());
+    }
+
+    #[test]
+    fn the_host_device_and_its_stub_are_shared_across_threads() {
+        fn shared<T: Send + Sync>() {}
+        shared::<Host>();
+        shared::<emit::HostShader>();
+    }
+
+    #[test]
+    fn workers_making_pipelines_are_bounded_by_commit_headroom() {
+        // Translation alone: every logical processor, or as asked.
+        assert_eq!(worker_threads(None, 32, false, |_| 1), 32);
+        assert_eq!(worker_threads(Some(5), 32, false, |_| 1), 5);
+        // With pipelines: the runtime's worker count at most, then the
+        // commit headroom's slots.
+        assert_eq!(worker_threads(None, 32, true, |n| n), 24);
+        assert_eq!(worker_threads(None, 8, true, |n| n), 6);
+        assert_eq!(worker_threads(None, 32, true, |n| n.min(3)), 3);
+        assert_eq!(worker_threads(Some(64), 32, true, |n| n.min(4)), 4);
+        // An explicit --jobs is held to the runtime's 24 workers at most too.
+        assert_eq!(worker_threads(Some(64), 32, true, |n| n), 24);
+        assert_eq!(worker_threads(Some(3), 32, true, |n| n), 3);
+        assert_eq!(worker_threads(Some(0), 32, true, |_| 0), 1);
+        assert_eq!(worker_threads(None, 1, false, |n| n), 1);
+    }
+
+    #[test]
+    fn containers_are_handed_on_in_batches_of_bounded_bytes() {
+        let mut batcher = Batcher::new(100);
+        let mut batches = Vec::new();
+        for len in [40, 40, 40, 10, 200, 5] {
+            if let Some(batch) = batcher.push(vec![0u8; len]) {
+                batches.push(batch.iter().map(Vec::len).collect::<Vec<_>>());
+            }
+        }
+        batches.push(batcher.rest().iter().map(Vec::len).collect());
+        // Handed on once it holds 100 bytes or more; the rest at the end.
+        assert_eq!(batches, [vec![40, 40, 40], vec![10, 200], vec![5]]);
+        assert!(batcher.rest().is_empty());
+    }
 }

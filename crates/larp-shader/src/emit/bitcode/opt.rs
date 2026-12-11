@@ -6171,6 +6171,17 @@ impl Module {
                 });
             }
         };
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &id in blk.phis.iter().chain(&blk.body) {
+                if uses[id as usize] == 0 {
+                    dead_q.push(id);
+                }
+            }
+        }
+        drop_dead_uses(&mut dead_q, &mut uses, &self.insts, &self.funcs);
 
         let mut changed = false;
         let block_count = self.blocks.len();
@@ -6180,6 +6191,9 @@ impl Module {
             }
             for idx in (0..self.blocks[b].body.len()).rev() {
                 let s_id = self.blocks[b].body[idx];
+                if uses[s_id as usize] == 0 {
+                    continue;
+                }
                 let Op::Select(cond, t, f) = self.insts[s_id as usize].op else {
                     continue;
                 };
@@ -11509,6 +11523,60 @@ mod pr3145_tests {
         assert_eq!(selects, 1, "expected intermediate guarded selects to collapse");
         for ((a, b), want) in [(0u32, 7u32), (1065353216, 99)].into_iter().zip(expected) {
             assert_eq!(run(&m, &[a, b])[0].1[0], want);
+        }
+    }
+
+    #[test]
+    fn narrow_guarded_selects_skips_dead_select_sharing_operand_with_live_arm() {
+        // Regression test for red smoke / explosions in 6a17862db2c70793:
+        // When `outer = select(cond, mid, fallback)` narrows `mid = select(cond, op(v), v)`
+        // away (`uses[mid] -> 0`), `drop_dead_uses` drops `uses[v]` from 2 to 1 (its only
+        // remaining use is inside the live TRUE arm `op(v)`). Visiting the now-dead `mid`
+        // used to see `uses[v] == 1` on `mid`'s false arm and mutate `v = bitcast(sel1)`
+        // to the false arm of `sel1`, silently corrupting the live true arm.
+        let Kit {
+            mut m,
+            b: entry,
+            pure: _,
+            reads,
+            writes,
+        } = kit();
+        let f32t = m.float();
+        let i32t = m.int(32);
+        let zero_i = m.i32(0);
+        let one_i = m.i32(1);
+        let two_i = m.i32(2);
+        let add_f = m.f32(1.5f32.to_bits());
+
+        let cond_src = m.call(entry, reads, vec![zero_i, zero_i]);
+        let new_val = m.call(entry, reads, vec![one_i, one_i]);
+        let old_val = m.call(entry, reads, vec![two_i, two_i]);
+        let cond = m.cmp(entry, pred::NE, cond_src, zero_i);
+
+        let sel1_i = m.select(entry, cond, new_val, old_val);
+        let v_f = m.cast(entry, Cast::Bitcast, sel1_i, f32t);
+        let updated_f = m.bin(entry, Bin::Add, v_f, add_f);
+        let mid_f = m.select(entry, cond, updated_f, v_f);
+        let mid_i = m.cast(entry, Cast::Bitcast, mid_f, i32t);
+        let outer_i = m.select(entry, cond, mid_i, zero_i);
+        m.call(entry, writes, vec![outer_i, zero_i]);
+        m.terminate(entry, Term::Ret);
+
+        let cases = [
+            [0u32, 2.0f32.to_bits(), 100.0f32.to_bits()],
+            [1u32, 2.0f32.to_bits(), 100.0f32.to_bits()],
+            [1u32, 0.25f32.to_bits(), 50.0f32.to_bits()],
+        ];
+        let expected: Vec<_> = cases.iter().map(|c| run(&m, c)[0].1[0]).collect();
+
+        m.optimise(DEAD | FOLD | REUSE);
+
+        for (case, want) in cases.iter().zip(expected) {
+            assert_eq!(
+                run(&m, case)[0].1[0],
+                want,
+                "dead inner select must not rewrite shared bitcast operand to false arm"
+            );
         }
     }
 

@@ -145,6 +145,27 @@ if ($SkipBuild) {
     & $dxc -help | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "DXC failed to start at '$dxc'." }
 
+    # pnpm builds the launcher's web UI: check for it (or corepack's) before the long fat-LTO
+    # build rather than failing after it (#128).
+    $pnpm = @(if (Get-Command pnpm -ErrorAction SilentlyContinue) {
+        'pnpm'
+    } elseif (Get-Command corepack -ErrorAction SilentlyContinue) {
+        'corepack', 'pnpm'
+    } else {
+        throw "pnpm not found on PATH, and corepack is unavailable. Install pnpm or run 'corepack enable' before building a release."
+    })
+    $pnpmArgs = @($pnpm | Select-Object -Skip 1)
+    # (judged by the exit code alone, as Invoke-Build does: corepack's pnpm writes a download
+    # notice to stderr on first use)
+    $preference = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        & $pnpm[0] @pnpmArgs --version | Out-Null
+    } finally {
+        $ErrorActionPreference = $preference
+    }
+    if ($LASTEXITCODE -ne 0) { throw "pnpm failed to start ('$($pnpm -join ' ') --version')." }
+
     # vodka.exe: fat LTO and one codegen unit, as the published builds are.
     Invoke-Build $repo @{
         DXC = $dxc
@@ -157,8 +178,8 @@ if ($SkipBuild) {
     } { cargo build --release --locked -p larp --target $targetTriple }
 
     # vodka-launcher.exe: the web UI, then the Tauri program that embeds it.
-    Invoke-Build $launcherDir @{} { pnpm install --frozen-lockfile }
-    Invoke-Build $launcherDir @{} { pnpm build }
+    Invoke-Build $launcherDir @{} { & $pnpm[0] @pnpmArgs install --frozen-lockfile }
+    Invoke-Build $launcherDir @{} { & $pnpm[0] @pnpmArgs build }
     Invoke-Build (Join-Path $launcherDir 'src-tauri') @{
         RUSTFLAGS = $null
         CARGO_ENCODED_RUSTFLAGS = $null
@@ -173,12 +194,22 @@ Assert-BuildId 'vodka-launcher.exe' ([IO.File]::ReadAllBytes($launcherExe)) $bui
 # build.rs writes shader output below the checkout, independent of CARGO_TARGET_DIR.
 $shaderSource = Join-Path $repo 'shaders\replace'
 $shaderOutput = Join-Path $repo 'target\shader-replace'
+# Exclude shaders listed in RETIRED (crates/larp-gpu/src/shader_replace.rs) so clean installs
+# do not ship unused graphics-stage replacements or log "is retired" lines on boot (#227).
+$shaderReplaceRs = Get-Content -Raw (Join-Path $repo 'crates\larp-gpu\src\shader_replace.rs')
+$retiredBlock = [regex]::Match($shaderReplaceRs, '(?s)const RETIRED:\s*&\[&str\]\s*=\s*&\[(.*?)\];').Groups[1].Value
+$retiredShaders = @([regex]::Matches($retiredBlock, '"([0-9a-f]{16}\.(?:compute|pixel|vertex|mesh))"') |
+    ForEach-Object { $_.Groups[1].Value.ToLowerInvariant() })
 $latestInclude = Get-ChildItem -LiteralPath (Join-Path $repo 'shaders') -File -Recurse |
     Where-Object Extension -In '.hlsli', '.h' |
     Sort-Object LastWriteTimeUtc -Descending |
     Select-Object -First 1
 $sources = @(Get-ChildItem -LiteralPath $shaderSource -File |
-    Where-Object Extension -In '.hlsl', '.views', '.interface')
+    Where-Object Extension -In '.hlsl', '.views', '.interface' |
+    Where-Object {
+        $stem = [IO.Path]::GetFileNameWithoutExtension($_.Name).ToLowerInvariant()
+        $retiredShaders -notcontains $stem
+    })
 if (-not ($sources | Where-Object Extension -EQ '.hlsl')) { throw 'No replacement shader sources found.' }
 
 $shaderFiles = foreach ($source in $sources) {
@@ -220,10 +251,10 @@ $copies = [ordered]@{
     'LICENSE' = 'LICENSE'
     'README.md' = 'README.md'
     'CHANGELOG.md' = 'CHANGELOG.md'
-    'scripts\get-runtimes.ps1' = 'scripts\get-runtimes.ps1'
-    'licenses\D3D12MA-LICENSE.txt' = 'crates\larp-gpu\d3d12ma\LICENSE.txt'
-    'licenses\D3D12MA-NOTICES.txt' = 'crates\larp-gpu\d3d12ma\NOTICES.txt'
-    'licenses\VI-Ultrawide-CREDITS.txt' = 'crates\larp-ultrawide\CREDITS.txt'
+    'scripts/get-runtimes.ps1' = 'scripts\get-runtimes.ps1'
+    'licenses/D3D12MA-LICENSE.txt' = 'crates\larp-gpu\d3d12ma\LICENSE.txt'
+    'licenses/D3D12MA-NOTICES.txt' = 'crates\larp-gpu\d3d12ma\NOTICES.txt'
+    'licenses/VI-Ultrawide-CREDITS.txt' = 'crates\larp-ultrawide\CREDITS.txt'
 }
 
 # A release folder where someone installed runtimes or copied personal data is in use.
@@ -264,18 +295,27 @@ try {
         Copy-Item -LiteralPath $shader.FullName -Destination (Join-Path $payload 'shader-replace')
     }
 
+    Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $zip = Join-Path $stage $zipName
-    [IO.Compression.ZipFile]::CreateFromDirectory($payload, $zip, [IO.Compression.CompressionLevel]::Optimal, $false)
+    $entryNames = @('vodka.exe', 'vodka-launcher.exe') + @($copies.Keys) +
+        @($shaderFiles | ForEach-Object { "shader-replace/$($_.Name)" })
+    $archive = [IO.Compression.ZipFile]::Open($zip, [IO.Compression.ZipArchiveMode]::Create)
+    try {
+        foreach ($entryName in $entryNames) {
+            [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+                $archive, (Join-Path $payload $entryName), $entryName, [IO.Compression.CompressionLevel]::Optimal)
+        }
+    } finally {
+        $archive.Dispose()
+    }
 
     # Check what was zipped, not only what was built: every file present, both programs this build.
     $archive = [IO.Compression.ZipFile]::OpenRead($zip)
     try {
         $entries = @{}
-        foreach ($entry in $archive.Entries) { $entries[$entry.FullName.Replace('\', '/')] = $entry }
-        $expected = @('vodka.exe', 'vodka-launcher.exe') + @($copies.Keys | ForEach-Object { $_.Replace('\', '/') }) +
-            @($shaderFiles | ForEach-Object { "shader-replace/$($_.Name)" })
-        $missing = @($expected | Where-Object { -not $entries.ContainsKey($_) })
+        foreach ($entry in $archive.Entries) { $entries[$entry.FullName] = $entry }
+        $missing = @($entryNames | Where-Object { -not $entries.ContainsKey($_) })
         if ($missing) { throw "The zip is missing: $($missing -join ', ')." }
         foreach ($name in @('vodka.exe', 'vodka-launcher.exe')) {
             $memory = New-Object IO.MemoryStream

@@ -4413,11 +4413,33 @@ impl State {
         // frame.
         // shortcut: what the title writes into such buffers between lists
         // of one frame is seen a frame late.
-        static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
-        let frame = crate::frame::current();
-        if FRAME.swap(frame, Ordering::Relaxed) == frame {
-            return Some(gpu);
+        // Publish the frame stamp only after all descriptor updates and refresh
+        // requests are recorded so concurrent list recorders on the same frame
+        // never skip the pass before refreshes are queued (larp #5504).
+        struct HeapPass<'a> {
+            completed: &'a AtomicU64,
+            stamp: u64,
+            _lock: std::sync::MutexGuard<'a, ()>,
         }
+        impl<'a> HeapPass<'a> {
+            fn begin(completed: &'a AtomicU64, lock: &'a std::sync::Mutex<()>, frame: u64) -> Option<Self> {
+                let stamp = frame.saturating_add(1);
+                if completed.load(Ordering::Acquire) >= stamp {
+                    return None;
+                }
+                let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                (completed.load(Ordering::Relaxed) < stamp).then_some(Self { completed, stamp, _lock: guard })
+            }
+            fn finish(self) {
+                self.completed.store(self.stamp, Ordering::Release);
+            }
+        }
+        static FRAME: AtomicU64 = AtomicU64::new(0);
+        static WHOLE_PASS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let frame = crate::frame::current();
+        let Some(pass) = HeapPass::begin(&FRAME, &WHOLE_PASS, frame) else {
+            return Some(gpu);
+        };
         let started = std::time::Instant::now();
         // Diagnostics: the pass is a phase of its own (`crate::vmcalls`).
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::HeapPass);
@@ -4622,6 +4644,7 @@ impl State {
                 }
             }
         }
+        pass.finish();
         HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
         HEAP_PASS_VIEWS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
@@ -8693,11 +8716,11 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
     crate::capture::op(std::ptr::from_ref(list) as usize, || {
         format!("DEPTH BOUNDS {min}..{max}")
     });
-    if crate::host::host().is_some_and(|h| h.depth_bounds())
-        && let Ok(l1) = list.list.cast::<ID3D12GraphicsCommandList1>()
-    {
+    if crate::host::host().is_some_and(|h| h.depth_bounds()) {
+        // The list's `ID3D12GraphicsCommandList7`, already held, has
+        // `OMSetDepthBounds` (from List1): no QueryInterface per call.
         // SAFETY: an open list on a device that supports depth bounds.
-        unsafe { l1.OMSetDepthBounds(min, max) };
+        unsafe { list.list7.OMSetDepthBounds(min, max) };
     }
 }
 

@@ -211,7 +211,7 @@ const PACKAGES: &[Package] = &[
     Package {
         id: "xess",
         title: "Intel XeSS 3.0.2",
-        detail: "XeSS Super Resolution and 2×–4× Frame Generation + XeLL for any Direct3D 12 GPU.",
+        detail: "XeSS Super Resolution and Frame Generation + XeLL (2× on NVIDIA/AMD, 2×–4× on Intel Arc).",
         folder: "xess",
         source: Source::Archive {
             url: "https://github.com/intel/xess/releases/download/v3.0.2/XeSS_SDK_3.0.2.zip",

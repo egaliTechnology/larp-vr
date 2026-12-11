@@ -138,7 +138,7 @@ fn session(t: u32) -> u32 {
 /// AMD's (one added to each), and whether Streamline presents the generated frames (our presents
 /// then count only the title's).
 pub(super) fn generation() -> (u32, &'static str, bool, bool) {
-    if crate::streamline::live() {
+    if crate::streamline::active() && !crate::vr::active() {
         let n = crate::dlssfg::generated_each() + 1;
         return if n > 1 { (n, "DLSS", false, true) } else { (0, "", false, true) };
     }
@@ -370,19 +370,20 @@ mod sampler {
     /// ground.
     fn colour(pool: Pool) -> [u8; 3] {
         match pool {
-            Pool::Streamed => [86, 156, 255],
-            Pool::Textures => [255, 146, 72],
-            Pool::Copies => [96, 206, 124],
-            Pool::FedHeap => [236, 206, 76],
-            Pool::Geometry => [184, 124, 255],
-            Pool::RayTracing => [255, 98, 124],
-            Pool::Bind => [80, 214, 214],
-            Pool::FrameGen => [244, 124, 206],
-            Pool::Sharpen => [140, 232, 176],
-            Pool::Upload => [168, 196, 92],
-            Pool::ReadBack => [204, 164, 126],
-            Pool::Diagnostics => [164, 164, 196],
-            Pool::AliasPool => [226, 232, 120],
+            Pool::Streamed => [0xf9, 0x73, 0x16],   // Ember orange
+            Pool::Textures => [0xfb, 0xbf, 0x24],   // Warm amber
+            Pool::Copies => [0x4a, 0xde, 0x80],     // Ready green
+            Pool::FedHeap => [0x38, 0xbd, 0xf8],    // Crisp sky
+            Pool::Geometry => [0xc0, 0x84, 0xfc],   // Soft violet
+            Pool::RayTracing => [0xf8, 0x71, 0x71], // Coral red
+            Pool::Bind => [0x2d, 0xd4, 0xbf],       // Teal
+            Pool::FrameGen => [0xf4, 0x72, 0xb6],   // Rose
+            Pool::Sharpen => [0x86, 0xef, 0xac],    // Mint
+            Pool::RayReconstruction => [0x81, 0x8c, 0xf8], // Periwinkle
+            Pool::Upload => [0xa3, 0xe6, 0x35],     // Lime
+            Pool::ReadBack => [0xd6, 0xb2, 0x8a],   // Sand
+            Pool::Diagnostics => [0xa8, 0x9f, 0x96],// Warm stone
+            Pool::AliasPool => [0xfd, 0xe0, 0x47],  // Bright gold
         }
     }
 

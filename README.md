@@ -1,6 +1,6 @@
 # LarpCity VR (`larp-vr`) — Standalone PCVR Mod for GTA VI on PC
 
-A standalone PCVR (**OpenXR 1.0 + DirectX 12**) stereoscopic VR mod for GTA VI on PC, rebased on **[VODKA (`skuza-oss/vodka` v0.5.0)](https://github.com/skuza-oss/vodka)** / **[LarpCity (`larp`)](https://github.com/larpcity/larp)** and inspired by **[VIVR (`thenayr/vivr`)](https://github.com/thenayr/vivr)**.
+A standalone PCVR (**OpenXR 1.0 + DirectX 12**) stereoscopic VR mod for GTA VI on PC, rebased on **[VODKA (`skuza-oss/vodka` v0.5.5)](https://github.com/skuza-oss/vodka)** / **[LarpCity (`larp`)](https://github.com/larpcity/larp)** and inspired by **[VIVR (`thenayr/vivr`)](https://github.com/thenayr/vivr)**.
 
 > **No original game files are included.** Supply your own Xbox Series GTA VI dump (`game_scarlett_master.exe` + dump assets). Everything else — `larp.exe`, DirectX 12 Agility SDK, all 4 NVIDIA-signed DLSS DLLs (SR, RR, FG, DLSS 5 NR), AMD FSR 3.1.6, and replacement shaders — is bundled in the standalone release zip.
 
@@ -21,7 +21,7 @@ A standalone PCVR (**OpenXR 1.0 + DirectX 12**) stereoscopic VR mod for GTA VI o
 
 ## Key Features
 
-- **Rebased on VODKA v0.5.0** — Major CPU/GPU performance, VRAM stability, and DX12 pipeline upgrades.
+- **Updated to VODKA v0.5.5** — Major CPU/GPU performance, VRAM stability, water halo/red smoke/RR moire fixes, warm pipeline manifest, and DX12 pipeline upgrades.
 - **True Stereoscopic PCVR (OpenXR 1.0 + D3D12)** — **Synced Sequential**, **Alternating Eye (AER)**, **Depth 3D**, and **Virtual Screen** modes with automatic live OpenXR headset IPD and a streamlined single `FOV` slider (auto 1:1 horizontal FOV).
 - **Eye-Tracked Foveated Rendering**:
   - **CheekyFoveated DLSS** (including DLAA fovea + Preset M) — runs DLSS strictly on the eye-tracked foveal subrect.

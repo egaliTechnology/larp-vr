@@ -154,6 +154,10 @@ pub struct Options {
     pub borderless: Borderless,
     /// Loading screen art zoomed to fill the screen (the game's own way) instead of fitted with bars.
     pub loading_fill: bool,
+    /// VODKA: started for its own Resolution option (a size the title does not list). VODKA sizes the back-buffer
+    /// block, the render-target heaps and the page pool itself (from that size, at stock-byte-checked sites), so
+    /// those are left alone here; only the resolution, aspect and UI patches are made.
+    pub hosted: bool,
 }
 
 /// `key = value` lines; `//`, `;` and `#` start a comment. Unknown keys are ignored.
@@ -266,7 +270,7 @@ fn parse(text: &str) -> Options {
             false
         }
     };
-    Options { res, auto_res, fov, hud_scale, disable_upscaling, ignore_gamever, borderless, loading_fill }
+    Options { res, auto_res, fov, hud_scale, disable_upscaling, ignore_gamever, borderless, loading_fill, hosted: false }
 }
 
 #[cfg(test)]

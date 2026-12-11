@@ -45,6 +45,7 @@ pub struct LaunchOptions {
     pub skip_intro: bool,
     pub stream_budget: Option<u64>,
     pub card_budget: Option<u64>,
+    pub kept_mips_mb: Option<u64>,
     pub ultimate_edition: bool,
     pub vice_city_pack: bool,
     pub dlss_preset: String,
@@ -54,8 +55,14 @@ pub struct LaunchOptions {
     pub subrender_workers: u8,
     pub lazy_pipelines: bool,
     pub perf_overlay: bool,
+    pub hide_pipeline_banner: bool,
+    pub auto_minimize: bool,
+    pub game_language: String,
     pub ultrawide: bool,
     pub allow_tearing: bool,
+    pub vsync: bool,
+    pub async_compute: bool,
+    pub weather_fix: bool,
     pub ds_triggers: bool,
     pub ds_trigger_strength: String,
     pub ds_lightbar: String,
@@ -73,6 +80,7 @@ impl Default for LaunchOptions {
             skip_intro: true,
             stream_budget: None,
             card_budget: None,
+            kept_mips_mb: None,
             ultimate_edition: false,
             vice_city_pack: false,
             dlss_preset: DEFAULT.into(),
@@ -82,8 +90,14 @@ impl Default for LaunchOptions {
             subrender_workers: 8,
             lazy_pipelines: false,
             perf_overlay: false,
+            hide_pipeline_banner: false,
+            auto_minimize: true,
+            game_language: "auto".into(),
             ultrawide: false,
             allow_tearing: true,
+            vsync: false,
+            async_compute: true,
+            weather_fix: false,
             ds_triggers: true,
             ds_trigger_strength: "strong".into(),
             ds_lightbar: "dynamic".into(),
@@ -111,12 +125,38 @@ impl Default for Theme {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+fn default_language() -> String {
+    "en".into()
+}
+
+pub const SUPPORTED_LANGUAGES: &[&str] = &[
+    "en", "zh-CN", "zh-TW", "es", "pt-BR", "fr", "de", "ru", "it", "pl", "tr", "ko",
+];
+
+pub const SUPPORTED_GAME_LANGUAGES: &[&str] = &[
+    "auto", "en-US", "fr-FR", "de-DE", "it-IT", "es-ES", "es-MX", "pt-BR", "pt-PT", "ru-RU",
+    "pl-PL", "ko-KR", "zh-CN", "zh-TW",
+];
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct Config {
     pub paths: Paths,
     pub launch: LaunchOptions,
     pub theme: Theme,
+    #[serde(default = "default_language")]
+    pub language: String,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            paths: Paths::default(),
+            launch: LaunchOptions::default(),
+            theme: Theme::default(),
+            language: default_language(),
+        }
+    }
 }
 
 impl Config {
@@ -196,6 +236,18 @@ impl Config {
                     config.launch.subrender_workers = clamped;
                     dirty = true;
                 }
+                if config.launch.rt != "hardware" {
+                    config.launch.rt = "hardware".into();
+                    dirty = true;
+                }
+                if !SUPPORTED_LANGUAGES.contains(&config.language.as_str()) {
+                    config.language = default_language();
+                    dirty = true;
+                }
+                if !SUPPORTED_GAME_LANGUAGES.contains(&config.launch.game_language.as_str()) {
+                    config.launch.game_language = "auto".into();
+                    dirty = true;
+                }
                 if dirty {
                     let _ = config.save(base);
                 }
@@ -253,6 +305,14 @@ impl Config {
         ensure!(
             matches!(options.rt.as_str(), "hardware" | "off"),
             "Choose a ray tracing mode"
+        );
+        ensure!(
+            SUPPORTED_LANGUAGES.contains(&self.language.as_str()),
+            "Choose a supported launcher language"
+        );
+        ensure!(
+            SUPPORTED_GAME_LANGUAGES.contains(&options.game_language.as_str()),
+            "Choose a supported game language"
         );
         ensure!(
             options.mip_bias.is_none_or(f32::is_finite),
@@ -447,6 +507,18 @@ mod tests {
             config.validate().unwrap_err().to_string(),
             "Choose a supported DLSS INT8 mode"
         );
+    }
+
+    #[test]
+    fn migrates_legacy_rt_off_to_hardware() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("launcher-config.json"),
+            r#"{"launch": {"rt": "off"}}"#,
+        )
+        .unwrap();
+        let loaded = Config::load(dir.path()).unwrap();
+        assert_eq!(loaded.launch.rt, "hardware");
     }
 
     #[test]

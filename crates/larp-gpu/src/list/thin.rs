@@ -137,12 +137,56 @@ fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Calls COM `IUnknown::AddRef` (vtable slot 1) on a non-null object pointer.
+///
+/// # Safety
+/// `ptr` must be null or point to a live COM `Object` whose vtable slot 1 is `AddRef`.
+#[inline]
+unsafe fn com_add_ref(ptr: This) {
+    if ptr.is_null() {
+        return;
+    }
+    // SAFETY: every console/host COM object starts with a vtable pointer whose
+    // slot 1 is `extern "system" fn(This) -> u32` (`AddRef`).
+    let vtable = unsafe { (*ptr).table() };
+    let add_ref: extern "system" fn(This) -> u32 = unsafe { std::mem::transmute(*vtable.add(1)) };
+    add_ref(ptr);
+}
+
+/// Calls COM `IUnknown::Release` (vtable slot 2) on a non-null object pointer.
+///
+/// # Safety
+/// `ptr` must match a prior [`com_add_ref`] call on a live COM `Object`.
+#[inline]
+unsafe fn com_release(ptr: This) {
+    if ptr.is_null() {
+        return;
+    }
+    let vtable = unsafe { (*ptr).table() };
+    let release: extern "system" fn(This) -> u32 = unsafe { std::mem::transmute(*vtable.add(2)) };
+    release(ptr);
+}
+
+fn release_refs(refs: Vec<usize>) {
+    for ptr in refs {
+        // SAFETY: every entry came from `Front::retain`, which called `com_add_ref`.
+        unsafe { com_release(ptr as This) };
+    }
+}
+
 /// What a title list keeps: the recording being written and its words not
 /// handed over yet.
 #[derive(Default)]
 pub(super) struct Front {
     recording: Option<Arc<Recording>>,
     words: Vec<u64>,
+    /// COM objects (`Pipeline`, `Resource`, `Heap`, `Signature`, ...) referenced
+    /// by `words` that have been `AddRef`d on the title thread and will move
+    /// into [`Recording`]'s `inner.refs` at [`Self::hand_over`].
+    refs: Vec<usize>,
+    /// Last object retained for this recording (avoids redundant atomics on
+    /// repeated binds of the same PSO/heap).
+    last_ref: usize,
     closed: bool,
     submitted: bool,
     /// Blocks [`allocate_upload`] handed out while nothing was recorded (the
@@ -157,6 +201,24 @@ impl Drop for Front {
 }
 
 impl Front {
+    /// Pins a COM object pointer (`Pipeline`, `Resource`, `Heap`, `Signature`, ...)
+    /// until this recording finishes translating or drops, preventing UAF on
+    /// `larp-list-*` translator threads if the title frees the object early.
+    #[inline]
+    fn retain(&mut self, ptr: This) {
+        if self.closed || self.recording.is_none() || ptr.is_null() {
+            return;
+        }
+        let addr = ptr as usize;
+        if addr == self.last_ref {
+            return;
+        }
+        // SAFETY: title is actively passing this COM pointer into a list call.
+        unsafe { com_add_ref(ptr) };
+        self.refs.push(addr);
+        self.last_ref = addr;
+    }
+
     /// Lets go of the recording there is: one never submitted is not run
     /// any further (its calls are passed over).
     fn leave(&mut self) {
@@ -166,6 +228,11 @@ impl Front {
             recording.abandoned.store(true, Release);
         }
         self.words.clear();
+        self.last_ref = 0;
+        let refs = std::mem::take(&mut self.refs);
+        if !refs.is_empty() {
+            release_refs(refs);
+        }
     }
 
     /// Begins a recording, with `pipeline` bound.
@@ -176,6 +243,7 @@ impl Front {
         self.unrecorded.clear();
         self.closed = false;
         self.submitted = false;
+        self.retain(pipeline);
         self.put(RESET, &[pipeline as u64]);
     }
 
@@ -221,10 +289,14 @@ impl Front {
         }
         let fresh = take_word_buf();
         let words = std::mem::replace(&mut self.words, fresh);
+        let refs = std::mem::take(&mut self.refs);
         recording.handed.fetch_add(1, Release);
         let schedule = {
             let mut inner = held(&recording.inner);
             inner.chunks.push_back(words);
+            if !refs.is_empty() {
+                inner.refs.extend(refs);
+            }
             !std::mem::replace(&mut inner.scheduled, true)
         };
         if !schedule {
@@ -390,6 +462,9 @@ struct Inner {
     chunks: VecDeque<Vec<u64>>,
     /// Streams translated (commands may name places in them until the end).
     kept: Vec<Vec<u64>>,
+    /// COM objects (`This`) pinned via `AddRef` for the duration of this
+    /// recording; released after `CLOSE` finishes translating or on `Drop`.
+    refs: Vec<usize>,
     /// It is among [`READY`] or being translated.
     scheduled: bool,
     /// The list of ours (0: none yet).
@@ -488,13 +563,19 @@ impl Recording {
                     if closed {
                         inner.closed = true;
                         let kept = std::mem::take(&mut inner.kept);
-                        self.done.store(true, Release);
                         let next_chunk = inner.chunks.pop_front();
-                        if next_chunk.is_none() {
+                        let refs = if next_chunk.is_none() {
                             inner.scheduled = false;
-                        }
+                            std::mem::take(&mut inner.refs)
+                        } else {
+                            Vec::new()
+                        };
+                        self.done.store(true, Release);
                         drop(inner);
                         give_back(kept);
+                        if !refs.is_empty() {
+                            release_refs(refs);
+                        }
                         if wake {
                             self.moved.notify_all();
                         }
@@ -564,6 +645,10 @@ impl Drop for Recording {
                 // SAFETY: `back_list` made it with `Box::into_raw`; nobody uses it.
                 unsafe { drop(Box::from_raw(inner.back as *mut List)) };
             }
+        }
+        let refs = std::mem::take(&mut inner.refs);
+        if !refs.is_empty() {
+            release_refs(refs);
         }
     }
 }
@@ -883,6 +968,9 @@ pub(crate) fn reading(i: u32) -> Option<std::sync::RwLockReadGuard<'static, ()>>
 trait Word: Copy {
     fn word(self) -> u64;
     fn unword(w: u64) -> Self;
+    /// Retain any COM object pointer carried by this argument.
+    #[inline]
+    fn retain(self, _front: &mut Front) {}
 }
 macro_rules! words {
     ($($t:ty),*) => { $(impl Word for $t {
@@ -892,7 +980,21 @@ macro_rules! words {
         fn unword(w: u64) -> Self { w as $t }
     })* };
 }
-words!(u8, u32, i32, u64, This);
+words!(u8, u32, i32, u64);
+impl Word for This {
+    #[inline]
+    fn word(self) -> u64 {
+        self as u64
+    }
+    #[inline]
+    fn unword(w: u64) -> Self {
+        w as This
+    }
+    #[inline]
+    fn retain(self, front: &mut Front) {
+        front.retain(self);
+    }
+}
 impl Word for f32 {
     #[inline]
     fn word(self) -> u64 {
@@ -912,7 +1014,9 @@ macro_rules! plain {
         #[repr(u64)]
         enum Plain { $($op),* , END }
         $(extern "system" fn $name(this: This $(, $a: $t)*) {
-            front(this).put(Plain::$op as u64, &[$(Word::word($a)),*]);
+            let f = front(this);
+            $(Word::retain($a, f);)*
+            f.put(Plain::$op as u64, &[$(Word::word($a)),*]);
         })*
         /// Whether `op` was one of them; made on `list`.
         #[inline]
@@ -1081,7 +1185,16 @@ extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mu
 
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     if !barriers.is_null() {
-        front(this).put_with(BARRIER, &[u64::from(count)], &[bytes_of(barriers, count as usize)]);
+        let f = front(this);
+        // SAFETY: the title passes `count` barriers.
+        let slice = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
+        for b in slice {
+            f.retain(b.first);
+            if b.kind == 1 {
+                f.retain(b.second as This);
+            }
+        }
+        f.put_with(BARRIER, &[u64::from(count)], &[bytes_of(barriers, count as usize)]);
     }
     0
 }
@@ -1126,16 +1239,33 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     }
     // SAFETY: as above.
     let gs = unsafe { std::slice::from_raw_parts(groups.cast::<Group>(), count as usize) };
+    let f = front(this);
     let mut heads: Vec<u64> = Vec::with_capacity(gs.len());
     let mut blobs: Vec<&[u8]> = Vec::with_capacity(gs.len());
     for g in gs {
         heads.push(u64::from(g.kind) | u64::from(g.count) << 32);
         let size = group_record_size(g.kind).unwrap_or(0);
-        blobs.push(bytes_of(g.records, size * g.count as usize));
+        let bytes = bytes_of(g.records, size * g.count as usize);
+        // Retain every `ID3D12Resource*` referenced by texture (offset 24, stride 64)
+        // or buffer (offset 16, stride 40) barrier records.
+        let res_off = match g.kind {
+            1 => Some(24usize),
+            2 => Some(16usize),
+            _ => None,
+        };
+        if let Some(off) = res_off
+            && size >= off + size_of::<usize>()
+        {
+            for rec in bytes.chunks_exact(size) {
+                let raw = usize::from_ne_bytes(rec[off..off + size_of::<usize>()].try_into().unwrap());
+                f.retain(raw as This);
+            }
+        }
+        blobs.push(bytes);
     }
     let mut args = vec![u64::from(count), 1];
     args.extend_from_slice(&heads);
-    front(this).put_with(BARRIER_GROUPS, &args, &blobs);
+    f.put_with(BARRIER_GROUPS, &args, &blobs);
 }
 
 extern "system" fn viewports(this: This, count: u32, items: *const D3D12_VIEWPORT) {
@@ -1152,7 +1282,14 @@ extern "system" fn blend_factor(this: This, factor: *const [f32; 4]) {
 }
 extern "system" fn heaps(this: This, count: u32, items: *const This) {
     let count = if items.is_null() { 0 } else { count };
-    front(this).put_with(HEAPS, &[u64::from(count)], &[bytes_of(items, count as usize)]);
+    let f = front(this);
+    if count > 0 {
+        // SAFETY: the title passes `count` descriptor heap pointers.
+        for &heap in unsafe { std::slice::from_raw_parts(items, count as usize) } {
+            f.retain(heap);
+        }
+    }
+    f.put_with(HEAPS, &[u64::from(count)], &[bytes_of(items, count as usize)]);
 }
 fn constants(this: This, op: u64, slot: u32, count: u32, values: *const u32, offset: u32) {
     let count = if values.is_null() { 0 } else { count };
@@ -1281,8 +1418,14 @@ extern "system" fn copy_texture_region(
     if dst.is_null() || src.is_null() {
         return;
     }
+    let f = front(this);
+    // SAFETY: checked non-null; the title passes copy locations.
+    unsafe {
+        f.retain((*dst).resource);
+        f.retain((*src).resource);
+    }
     let boxed = !source_box.is_null();
-    front(this).put_with(
+    f.put_with(
         COPY_TEXTURE,
         &[u64::from(x) | u64::from(y) << 32, u64::from(z) | u64::from(boxed) << 32],
         &[bytes_of(dst, 1), bytes_of(src, 1), bytes_of(source_box, usize::from(boxed))],
@@ -1673,5 +1816,57 @@ mod upload_tests {
         unsafe { std::ptr::write_bytes(place, 0xab, 100) };
         assert_eq!(list.thin.unrecorded.len(), 1);
         assert!(list.thin.words.is_empty(), "nothing is written down on a closed list");
+    }
+
+    #[test]
+    fn deferred_recording_pins_com_objects_until_drop() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        #[repr(C)]
+        struct Dummy {
+            object: Object,
+            dropped: *const AtomicBool,
+        }
+        impl Drop for Dummy {
+            fn drop(&mut self) {
+                unsafe { (*self.dropped).store(true, Ordering::SeqCst) };
+            }
+        }
+        extern "system" fn dummy_release(this: This) -> u32 {
+            object::release_boxed::<Dummy>(this)
+        }
+        static DUMMY_TABLE: Table<8> = {
+            let mut f = object::missing_table::<{ object::PIPELINE }, 8>();
+            f[2] = dummy_release as *const ();
+            Table(f)
+        };
+
+        let dropped = AtomicBool::new(false);
+        let dummy = Box::into_raw(Box::new(Dummy {
+            object: Object::new(&DUMMY_TABLE),
+            dropped: &dropped,
+        }))
+        .cast_const()
+        .cast::<Object>();
+        object::add_ref(dummy); // title's initial ref = 1
+
+        let mut list = closed_list();
+        let this: This = (&*list as *const List).cast();
+        // Closed list must not retain.
+        list.thin.retain(dummy);
+        assert!(list.thin.refs.is_empty());
+
+        // Begin a recording and bind `dummy` as pipeline.
+        list.thin.begin(0, dummy);
+        // Repeated consecutive bind is deduplicated (still 1 retained ref).
+        super::set_pipeline(this, dummy);
+        assert_eq!(list.thin.refs.len(), 1);
+
+        // Simulate title releasing its own reference while the deferred recording is still live!
+        assert_eq!(dummy_release(dummy), 1);
+        assert!(!dropped.load(Ordering::SeqCst), "recording must keep COM object alive");
+
+        // Leaving/dropping the recording must release the pinned ref and free `Dummy`.
+        list.thin.leave();
+        assert!(dropped.load(Ordering::SeqCst), "pinned COM object must be released when recording ends");
     }
 }

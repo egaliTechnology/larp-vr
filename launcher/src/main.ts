@@ -30,6 +30,7 @@ import {
   type LaunchFieldMeta,
   type SegmentedOption,
 } from './controls'
+import { LAUNCHER_LANGUAGES, setLanguage, t } from './i18n'
 import {
   applyThemeToDocument,
   buildThemeForPreset,
@@ -53,6 +54,7 @@ import type {
   Config,
   Definition,
   Hardware,
+  Language,
   LaunchOptions,
   LiveTelemetry,
   LogFilter,
@@ -245,6 +247,23 @@ function compactGpuName(gpu: string | null | undefined): string {
 
 function isNvidiaGpu(): boolean {
   return !hardware?.gpu || /nvidia|geforce|rtx|gtx/i.test(hardware.gpu)
+}
+
+function isIntelGpu(): boolean {
+  return Boolean(hardware?.gpu && /\bintel\b|\barc\b/i.test(hardware.gpu))
+}
+
+function frameGenerationOptions(): SegmentedOption[] {
+  const gen = settingValue('frame_generator')
+  const xessNonIntel = gen === 'xess' && !isIntelGpu()
+  const fsrOnly2x = gen === 'fsr'
+  if (!xessNonIntel && !fsrOnly2x) return segmentedTitleControls.frame_generation
+  const reason = fsrOnly2x
+    ? 'FSR Frame Generation supports 2× only.'
+    : 'Intel XeSS Frame Generation runs at 2× on NVIDIA/AMD GPUs (3×/4× require Intel Arc).'
+  return segmentedTitleControls.frame_generation.map(opt =>
+    opt.value === '3x' || opt.value === '4x' ? { ...opt, disabled: true, title: reason } : opt,
+  )
 }
 
 function larpRootDir(): string {
@@ -529,6 +548,15 @@ function saveTitleSetting(key: string, nextValue: string, label?: string, deboun
   else values[key] = nextValue
   pendingSettingWrites[key] = nextValue
 
+  // Clamp 3x/4x down to 2x when switching to a generator that caps this GPU at 2x.
+  if (key === 'frame_generator' && (nextValue === 'fsr' || (nextValue === 'xess' && !isIntelGpu()))) {
+    const fg = settingValue('frame_generation')
+    if (fg === '3x' || fg === '4x') {
+      values.frame_generation = '2x'
+      pendingSettingWrites.frame_generation = '2x'
+    }
+  }
+
   const readable = label ?? definitions.get(key)?.label ?? key
   const valLabel = nextValue === 'default' ? 'Auto' : formatChoiceLabel(nextValue)
   const flashMsg = `${readable}: ${valLabel}`
@@ -624,12 +652,12 @@ function ingestLogMetrics(line: LogLine): void {
  * ============================================================================ */
 
 function getPageTitleHtml(): string {
-  if (tab === 'Setup') return 'PC <b>Setup</b>'
-  if (tab !== 'Play') return esc(tab)
+  if (tab === 'Setup') return esc(t('PC Setup'))
+  if (tab !== 'Play') return esc(t(tab))
   if (process?.active && process.kind === 'play') return 'Playing <b>GTA VI</b>'
-  if (process?.active && process.kind === 'shaders') return 'Preparing <b>shaders</b>'
+  if (process?.active && process.kind === 'shaders') return esc(t('Prepare Shaders'))
   if (!ready) return 'Set up <b>VODKA</b>'
-  return 'Ready to <b>play</b>'
+  return esc(t('Ready to play'))
 }
 
 function getTopbarSubtitle(): string {
@@ -776,12 +804,12 @@ function updateChrome(): void {
     const isRunning = !!process?.active
     const label = isRunning
       ? stopping
-        ? process?.kind === 'play' ? 'Stopping…' : 'Canceling…'
-        : process?.kind === 'play' ? 'Stop' : 'Cancel'
+        ? process?.kind === 'play' ? t('Stopping…') : t('Canceling…')
+        : process?.kind === 'play' ? t('Stop') : t('Cancel')
       : starting
-        ? 'Starting…'
-        : 'Play'
-    quickLaunch.innerHTML = `${isRunning ? icons.stop : icons.play}<span>${label}</span>`
+        ? t('Starting…')
+        : t('Play')
+    quickLaunch.innerHTML = `${isRunning ? icons.stop : icons.play}<span>${esc(label)}</span>`
     quickLaunch.classList.toggle('is-running', isRunning)
     quickLaunch.disabled = stopping || starting || runtimeBusy || updateInstalling || (!isRunning && !ready)
     quickLaunch.title = !isRunning && !ready ? 'Finish setup on the Play page first' : ''
@@ -823,7 +851,9 @@ function renderSegmentedHtml(
   return `<div class="segmented" role="radiogroup" aria-label="${esc(key)}">${options
     .map(opt => {
       const pressed = opt.matches ? opt.matches.includes(current) : current === opt.value
-      return `<button type="button" class="seg-btn" data-seg-kind="${kind}" data-seg-key="${esc(key)}" data-seg-value="${esc(opt.value)}" aria-pressed="${pressed}"${disabled ? ' disabled' : ''}>${esc(opt.label)}</button>`
+      const isDisabled = disabled || Boolean(opt.disabled)
+      const titleAttr = opt.title ? ` title="${esc(opt.title)}"` : ''
+      return `<button type="button" class="seg-btn" data-seg-kind="${kind}" data-seg-key="${esc(key)}" data-seg-value="${esc(opt.value)}" aria-pressed="${pressed}"${titleAttr}${isDisabled ? ' disabled' : ''}>${esc(t(opt.label))}</button>`
     })
     .join('')}</div>`
 }
@@ -863,12 +893,18 @@ function formatSliderReadout(
   }
 }
 
+function defaultResolutionLabel(): string {
+  return isSeriesS()
+    ? t('Default ({0} · {1})', '1920×1080', 'Series S')
+    : t('Default ({0} · {1})', '3840×2160', 'Series X')
+}
+
 function renderResolutionSelectHtml(id: string): string {
   const resDef = definitions.get('resolution')
   const choices = resDef?.choices ?? ['1280x720', '1600x900', '1920x1080', '2560x1440', '3840x2160']
   const current = config.launch.resolution
   const opts: [string, string][] = [
-    ['default', 'Auto (Desktop)'],
+    ['default', defaultResolutionLabel()],
     ...choices.map(c => [c, formatChoiceLabel(c)] as [string, string]),
   ]
   return `
@@ -1156,17 +1192,21 @@ function renderQuickGraphicsInner(): string {
           { value: 'series-x', label: 'Series X' },
         ]),
       )}
-      ${row('Resolution', 'Size of the game window.', renderResolutionSelectHtml('quick-resolution'))}
+      ${row(t('Resolution'), t('Size of the game window.'), renderResolutionSelectHtml('quick-resolution'))}
       ${row(
-        'Upscaler',
-        'Draws at a lower resolution and upscales the picture.',
+        t('Upscaler'),
+        t('Draws at a lower resolution and upscales the picture.'),
         renderSegmentedHtml('setting', 'upscaler', up, segmentedTitleControls.upscaler) +
           renderUpscalerModeSelectHtml('quick-upscaler-mode', up === 'off'),
       )}
       ${row(
-        'Frame generation',
-        'Inserts generated frames between rendered ones.',
-        renderSegmentedHtml('setting', 'frame_generation', fg, segmentedTitleControls.frame_generation) +
+        t('Frame generation'),
+        !fgOff && gen === 'xess' && !isIntelGpu()
+          ? 'Intel XeSS runs at 2× on NVIDIA/AMD (3×/4× require Intel Arc).'
+          : !fgOff && gen === 'fsr'
+            ? 'AMD FSR inserts 1 generated frame (2×) on any GPU.'
+            : 'Inserts generated frames between rendered ones.',
+        renderSegmentedHtml('setting', 'frame_generation', fg, frameGenerationOptions()) +
           renderSegmentedHtml('setting', 'frame_generator', gen, segmentedTitleControls.frame_generator, fgOff),
       )}
       ${row(
@@ -1306,7 +1346,8 @@ function renderTitleSettingRow(def: Definition): string {
         <span class="slider-readout ${sl.isDefault ? 'is-default' : ''}" id="slider-readout-${esc(def.key)}">${esc(sl.text)}</span>
       </div>`
   } else if (!isRes && segmentedTitleControls[def.key]) {
-    controlHtml = renderSegmentedHtml('setting', def.key, current, segmentedTitleControls[def.key], dim.disabled)
+    const segOptions = def.key === 'frame_generation' ? frameGenerationOptions() : segmentedTitleControls[def.key]
+    controlHtml = renderSegmentedHtml('setting', def.key, current, segOptions, dim.disabled)
   } else if (!isRes && isBinarySwitchDef(def)) {
     controlHtml = renderSegmentedHtml(
       'setting',
@@ -1322,13 +1363,13 @@ function renderTitleSettingRow(def: Definition): string {
   } else {
     cellClass += ' wide'
     const defaultLabel = isRes
-      ? 'Auto (Desktop)'
+      ? defaultResolutionLabel()
       : def.defaultDetail
-        ? `Auto (${formatChoiceLabel(def.defaultDetail)})`
-        : 'Auto'
+        ? `${t('Auto')} (${t(formatChoiceLabel(def.defaultDetail))})`
+        : t('Auto')
     const opts: [string, string][] = [
       ['default', defaultLabel],
-      ...choicesFor(def.key, def.choices).map(choice => [choice, formatChoiceLabel(choice)] as [string, string]),
+      ...choicesFor(def.key, def.choices).map(choice => [choice, t(formatChoiceLabel(choice))] as [string, string]),
     ]
     const attr = isRes ? 'data-option="resolution"' : `data-setting="${esc(def.key)}"`
     controlHtml = `
@@ -1344,15 +1385,15 @@ function renderTitleSettingRow(def: Definition): string {
     <div class="setting-row ${modified ? 'is-modified' : ''} ${dim.disabled ? 'is-dimmed' : ''}" data-row-key="${esc(def.key)}">
       <div class="setting-info">
         <div class="setting-label-row">
-          <label class="setting-label" for="${id}">${esc(def.label)}</label>
-          <span class="mod-dot" title="Modified from default"></span>
+          <label class="setting-label" for="${id}">${esc(t(def.label))}</label>
+          <span class="mod-dot" title="${esc(t('Modified from default'))}"></span>
         </div>
-        <p class="setting-desc">${esc(desc)}</p>
+        <p class="setting-desc">${esc(t(desc))}</p>
       </div>
       <div class="${cellClass}">
         <button type="button" class="btn sm icon-only ghost revert-btn"
           data-revert-kind="${isRes ? 'option' : 'setting'}" data-revert-key="${esc(def.key)}"
-          title="Reset ${esc(def.label)}" aria-label="Reset ${esc(def.label)}"${dim.disabled ? ' disabled' : ''}>${icons.revert}</button>
+          title="Reset ${esc(t(def.label))}" aria-label="Reset ${esc(t(def.label))}"${dim.disabled ? ' disabled' : ''}>${icons.revert}</button>
         ${controlHtml}
       </div>
     </div>`
@@ -1420,7 +1461,7 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
     controlHtml = `
       <div class="select-wrap">
         <select id="${id}" class="select-native" data-option="${esc(field.key)}"${dim.disabled ? ' disabled' : ''}>
-          ${field.choices.map(([v, l]) => `<option value="${esc(v)}"${String(val) === v ? ' selected' : ''}>${esc(l)}</option>`).join('')}
+          ${field.choices.map(([v, l]) => `<option value="${esc(v)}"${String(val) === v ? ' selected' : ''}>${esc(t(l))}</option>`).join('')}
         </select>
         <span class="select-chevron">${icons.chevron}</span>
       </div>`
@@ -1440,7 +1481,7 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
           ${field.min != null ? `min="${field.min}"` : ''}
           ${field.max != null ? `max="${field.max}"` : ''}
           step="${field.control === 'integer' ? '1' : 'any'}"
-          placeholder="${esc(field.placeholder ?? '')}"${dim.disabled ? ' disabled' : ''}>
+          placeholder="${esc(t(field.placeholder ?? ''))}"${dim.disabled ? ' disabled' : ''}>
         ${field.unit ? `<span class="num-unit">${esc(field.unit)}</span>` : ''}
       </div>`
   }
@@ -1449,15 +1490,15 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
     <div class="setting-row ${modified ? 'is-modified' : ''} ${dim.disabled ? 'is-dimmed' : ''}" data-row-key="${esc(field.key)}">
       <div class="setting-info">
         <div class="setting-label-row">
-          <label class="setting-label" for="${id}">${esc(field.label)}</label>
-          <span class="mod-dot" title="Modified from default"></span>
+          <label class="setting-label" for="${id}">${esc(t(field.label))}</label>
+          <span class="mod-dot" title="${esc(t('Modified from default'))}"></span>
         </div>
-        <p class="setting-desc">${esc(desc)}</p>
+        <p class="setting-desc">${esc(t(desc))}</p>
       </div>
       <div class="${cellClass}">
         <button type="button" class="btn sm icon-only ghost revert-btn"
           data-revert-kind="option" data-revert-key="${esc(field.key)}"
-          title="Reset ${esc(field.label)}" aria-label="Reset ${esc(field.label)}"${dim.disabled ? ' disabled' : ''}>${icons.revert}</button>
+          title="Reset ${esc(t(field.label))}" aria-label="Reset ${esc(t(field.label))}"${dim.disabled ? ' disabled' : ''}>${icons.revert}</button>
         ${controlHtml}
       </div>
     </div>`
@@ -1790,25 +1831,43 @@ function renderAppearanceSection(): string {
     </button>`
   }).join('')
 
+  const currentLang = config.language ?? 'en'
+  const langSelectHtml = `
+    <div class="select-wrap">
+      <select id="launcher-language" class="select-native" data-launcher-language="1">
+        ${LAUNCHER_LANGUAGES.map(([code, label]) => `<option value="${esc(code)}"${currentLang === code ? ' selected' : ''}>${esc(label)}</option>`).join('')}
+      </select>
+      <span class="select-chevron">${icons.chevron}</span>
+    </div>`
+
   return `
     <div class="adv-section">
-      <h3 class="adv-section-title">Appearance &amp; Theme</h3>
+      <h3 class="adv-section-title">${esc(t('Appearance & Language'))}</h3>
       <div class="flat-rows">
         <div class="setting-row">
           <div class="setting-info">
             <div class="setting-label-row">
-              <span class="setting-label">Interface size</span>
+              <label class="setting-label" for="launcher-language">${esc(t('Launcher Language'))}</label>
             </div>
-            <p class="setting-desc">Auto grows the launcher with its window, so a maximized window on a big screen gets bigger text and controls.</p>
+            <p class="setting-desc">${esc(t('Changes the language of the VODKA launcher interface.'))}</p>
+          </div>
+          <div class="setting-control-cell wide">${langSelectHtml}</div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label-row">
+              <span class="setting-label">${esc(t('Interface size'))}</span>
+            </div>
+            <p class="setting-desc">${esc(t('Auto grows the launcher with its window, so a maximized window on a big screen gets bigger text and controls.'))}</p>
           </div>
           <div class="setting-control-cell">${renderUiScaleControl()}</div>
         </div>
         <div class="setting-row">
           <div class="setting-info">
             <div class="setting-label-row">
-              <span class="setting-label">Color Theme</span>
+              <span class="setting-label">${esc(t('Color Theme'))}</span>
             </div>
-            <p class="setting-desc">Applies to the VODKA launcher and all in-game overlays (F9 performance HUD, F10 menu, pipeline progress). Default: Ember.</p>
+            <p class="setting-desc">${esc(t('Applies to the VODKA launcher and all in-game overlays (F9 performance HUD, F10 menu, pipeline progress). Default: Ember.'))}</p>
           </div>
           <div class="setting-control-cell">
             <div class="theme-presets-inline">${chips}</div>
@@ -1817,9 +1876,9 @@ function renderAppearanceSection(): string {
         <div class="setting-row">
           <div class="setting-info">
             <div class="setting-label-row">
-              <span class="setting-label">Palette Studio</span>
+              <span class="setting-label">${esc(t('Palette Studio'))}</span>
             </div>
-            <p class="setting-desc">Fine-tune individual background, surface, text, and accent colors for both launcher and overlays.</p>
+            <p class="setting-desc">${esc(t('Fine-tune individual background, surface, text, and accent colors for both launcher and overlays.'))}</p>
           </div>
           <div class="setting-control-cell">
             <button type="button" class="palette-trigger" id="palette-trigger"
@@ -2121,11 +2180,11 @@ function drawSettingsTabContent(): void {
     host.innerHTML = `
       <div class="flat-rows">${graphicsTabFields.map(renderFieldByKey).join('')}</div>
       <div class="adv-section">
-        <h3 class="adv-section-title">Post-Processing &amp; Screen Effects</h3>
+        <h3 class="adv-section-title">${esc(t('Post-Processing & Screen Effects'))}</h3>
         <div class="flat-rows">${postfxFields.map(renderFieldByKey).join('')}</div>
       </div>
       <div class="adv-section">
-        <h3 class="adv-section-title">World &amp; Performance</h3>
+        <h3 class="adv-section-title">${esc(t('World & Performance'))}</h3>
         <div class="flat-rows">${worldFields.map(renderFieldByKey).join('')}</div>
       </div>`
     return
@@ -2154,7 +2213,7 @@ function drawSettingsTabContent(): void {
       </div>
       ${renderAppearanceSection()}
       <div class="adv-section">
-        <h3 class="adv-section-title">Paths &amp; Driver Profile</h3>
+        <h3 class="adv-section-title">${esc(t('Paths & Driver Profile'))}</h3>
         <div class="flat-rows">
           ${gameTabPathKeys.map(renderPathSettingRow).join('')}
           <div class="setting-row">
@@ -2270,14 +2329,14 @@ function renderSettings(): string {
         <div class="underline-tabs" role="tablist" aria-label="Settings categories">
           ${settingsTabs
             .map(
-              t => `<button type="button" class="underline-tab" role="tab" data-settings-tab="${t.id}" aria-selected="${settingsTab === t.id}">${esc(t.label)}</button>`,
+              item => `<button type="button" class="underline-tab" role="tab" data-settings-tab="${item.id}" aria-selected="${settingsTab === item.id}">${esc(t(item.label))}</button>`,
             )
             .join('')}
         </div>
         <div class="settings-header-right">
-          <span class="sync-pill" id="settings-sync-pill"><span class="dot ok"></span><span>Auto-saved</span></span>
+          <span class="sync-pill" id="settings-sync-pill"><span class="dot ok"></span><span>${esc(t('Auto-saved'))}</span></span>
           <button type="button" class="link-btn quiet" id="reset-tab-btn" data-action="reset-tab">
-            ${icons.revert}<span>Reset tab</span>
+            ${icons.revert}<span>${esc(t('Reset tab'))}</span>
           </button>
         </div>
       </div>
@@ -3918,7 +3977,14 @@ function wireEvents(): void {
 
   app.addEventListener('change', event => {
     const target = event.target as HTMLInputElement | HTMLSelectElement
-    if (target.dataset.path) {
+    if (target.dataset.launcherLanguage) {
+      const nextLang = setLanguage(target.value) as Language
+      config.language = nextLang
+      syncShellTranslations()
+      renderPane()
+      updateChrome()
+      void saveConfig(t('Launcher Language')).catch(() => undefined)
+    } else if (target.dataset.path) {
       void changePath(target.dataset.path as keyof Paths | 'mfgUnlocker', target.value.trim())
     } else if (target.dataset.setting) {
       saveTitleSetting(target.dataset.setting, target.value)
@@ -4244,6 +4310,29 @@ async function syncWindowMaxState(): Promise<void> {
   }
 }
 
+function syncShellTranslations(): void {
+  for (const item of TABS) {
+    const labelEl = document.querySelector<HTMLElement>(`#tab-${item.id} .nav-label`)
+    if (labelEl) labelEl.textContent = t(item.label)
+  }
+  const fluxerTitle = document.querySelector<HTMLElement>('.rail-link.fluxer strong')
+  if (fluxerTitle) fluxerTitle.textContent = t('Join Fluxer')
+  const fluxerSub = document.querySelector<HTMLElement>('.rail-link.fluxer small')
+  if (fluxerSub) fluxerSub.textContent = t('VODKA community')
+  const kofiTitle = document.querySelector<HTMLElement>('.rail-link.kofi strong')
+  if (kofiTitle) kofiTitle.textContent = t('Support VODKA')
+  const kofiSub = document.querySelector<HTMLElement>('.rail-link.kofi small')
+  if (kofiSub) kofiSub.textContent = t('Buy me a Ko-fi')
+  const updateLabel = document.querySelector<HTMLElement>('#rail-update-btn .rail-update-label')
+  if (updateLabel && !updateInfo?.updateAvailable && !updateInstalling) {
+    updateLabel.textContent = t('Check updates')
+  }
+  const shadersSpan = document.querySelector<HTMLElement>('.actionbar [data-process="shaders"] span')
+  if (shadersSpan) shadersSpan.textContent = t('Prepare Shaders')
+  const drawerTitle = document.querySelector<HTMLElement>('.drawer-head-title span')
+  if (drawerTitle) drawerTitle.textContent = t('Palette Studio')
+}
+
 function mountShell(): void {
   app.innerHTML = `
     <div class="app-frame" id="app-frame">
@@ -4345,6 +4434,8 @@ async function main(): Promise<void> {
   mountShell()
   boot = await invoke<Bootstrap>('bootstrap')
   config = boot.config
+  setLanguage(config.language)
+  syncShellTranslations()
   definitions = new Map(boot.definitions.map(def => [def.key, def]))
 
   await Promise.all([

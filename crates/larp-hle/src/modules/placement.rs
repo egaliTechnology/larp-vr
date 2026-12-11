@@ -624,12 +624,19 @@ fn title_priority_max() -> Option<i32> {
     })
 }
 
-/// Clamps title `SetThreadPriority` requests to [`title_priority_max`] so a
-/// high-priority Xbox thread cannot starve D3D12/submit/audio threads on 6C/12T.
+/// Clamps non-realtime title `SetThreadPriority` requests to [`title_priority_max`]
+/// so high-priority Xbox worker threads cannot starve D3D12/submit threads on 6C/12T,
+/// while ALWAYS preserving `THREAD_PRIORITY_TIME_CRITICAL` (`>= 15`) so the title's
+/// real-time audio mixer never drops below audio priority (fixes v0.5.0 audio crackle).
 pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
-    let clamped = match title_priority_max() {
-        Some(max_p) if priority > max_p => max_p,
-        _ => priority,
+    const THREAD_PRIORITY_TIME_CRITICAL: i32 = 15;
+    let clamped = if priority >= THREAD_PRIORITY_TIME_CRITICAL {
+        priority
+    } else {
+        match title_priority_max() {
+            Some(max_p) if priority > max_p => max_p,
+            _ => priority,
+        }
     };
     host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32)(thread, clamped)
 }

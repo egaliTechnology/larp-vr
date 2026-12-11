@@ -8,6 +8,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering::*};
 use std::sync::{Mutex, OnceLock};
 
+use smallvec::SmallVec;
+
 use super::Map;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,6 +71,13 @@ pub(crate) fn latest_for(render: [u32; 2]) -> Option<Bound> {
 pub(crate) fn pass_key(formats: &[u32]) -> String {
     let formats: Vec<String> = formats.iter().map(|&f| if f == 0 { "_".to_owned() } else { f.to_string() }).collect();
     format!("pass:{}", formats.join("/"))
+}
+
+/// Whether a binding's pass key is wanted: by the first match's log line
+/// (until `logged`) or by an active probe. A matched G-buffer pass is bound
+/// each frame, and its key otherwise goes nowhere.
+fn should_format_pass_key(logged: bool, probe_active: bool) -> bool {
+    !logged || probe_active
 }
 
 pub(crate) fn active() -> bool {
@@ -217,7 +226,8 @@ pub(crate) fn bound(slots: &[(usize, u32)], depth_resource: usize, depth_format:
     if map.is_none() && want_probe.is_none() {
         return;
     }
-    let resolved: Vec<Slot> = slots
+    // D3D12 binds 8 render targets at most: no allocation for a binding.
+    let resolved: SmallVec<[Slot; 8]> = slots
         .iter()
         .map(|&(resource, view_format)| {
             let Some(held) = crate::resource::held_texture(resource) else {
@@ -238,11 +248,15 @@ pub(crate) fn bound(slots: &[(usize, u32)], depth_resource: usize, depth_format:
         })
         .collect();
     let frame = crate::queue::presented() + 1;
-    let formats: Vec<u32> = resolved.iter().map(|s| if s.resource == 0 { 0 } else { s.view_format }).collect();
-    let key = pass_key(&formats);
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+    let probing = want_probe.is_some() && crate::dlss::evaluated_count() > 0;
+    let key = should_format_pass_key(LOGGED.load(Relaxed), probing).then(|| {
+        let formats: SmallVec<[u32; 8]> = resolved.iter().map(|s| if s.resource == 0 { 0 } else { s.view_format }).collect();
+        pass_key(&formats)
+    });
     if let Some(map) = map && let Some(size) = fits(&resolved, map, depth_resource != 0) {
-        static LOGGED: AtomicBool = AtomicBool::new(false);
         if !LOGGED.swap(true, Relaxed) {
+            let key = key.as_deref().unwrap_or_default();
             let slot_desc: Vec<(usize, u32, u32)> = resolved
                 .iter()
                 .enumerate()
@@ -256,8 +270,11 @@ pub(crate) fn bound(slots: &[(usize, u32)], depth_resource: usize, depth_format:
             size,
         });
     }
-    if let Some(frames) = want_probe && crate::dlss::evaluated_count() > 0 {
-        record_probe(frame, &resolved, depth_resource, depth_format, &key, frames);
+    if let Some(frames) = want_probe
+        && probing
+        && let Some(key) = &key
+    {
+        record_probe(frame, &resolved, depth_resource, depth_format, key, frames);
     }
 }
 
@@ -296,5 +313,13 @@ mod tests {
             cache.record(Bound { frame: 20 + i as u64, slots: vec![i], size: [640 + i as u32, 480] });
         }
         assert!(cache.latest_for([2560, 1440]).is_none(), "oldest size must be evicted when cap is exceeded");
+    }
+
+    #[test]
+    fn pass_key_is_formatted_only_for_the_first_match_log_or_a_probe() {
+        assert!(should_format_pass_key(false, false), "the first match logs its key");
+        assert!(should_format_pass_key(false, true));
+        assert!(should_format_pass_key(true, true), "a probe records every key");
+        assert!(!should_format_pass_key(true, false), "logged and no probe: no key to format");
     }
 }

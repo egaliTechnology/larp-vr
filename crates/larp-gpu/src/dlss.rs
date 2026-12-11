@@ -1447,9 +1447,16 @@ fn set_eval_common(
     map.set_f32(c"Sharpness", 0.0);
     map.set_u32(c"DLSS.Render.Subrect.Dimensions.Width", render[0]);
     map.set_u32(c"DLSS.Render.Subrect.Dimensions.Height", render[1]);
-    map.set_f32(c"DLSS.Pre.Exposure", if pre_exposure == 0.0 { 1.0 } else { pre_exposure });
+    map.set_f32(c"DLSS.Pre.Exposure", sanitize_pre_exposure(pre_exposure));
     map.set_f32(c"DLSS.Exposure.Scale", 1.0);
     map.set_f32(c"FrameTimeDeltaInMsec", frame_ms);
+}
+
+/// The title's pre-exposure where DLSS can use it (finite and above 0),
+/// else 1: a NaN, an infinity, a 0 or a negative one would darken or blank
+/// the picture DLSS hands back.
+fn sanitize_pre_exposure(pre_exposure: f32) -> f32 {
+    if pre_exposure.is_finite() && pre_exposure > 0.0 { pre_exposure } else { 1.0 }
 }
 
 /// A title resource's host copy, made readable as a draw's shader view is
@@ -1645,11 +1652,17 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let dispatch = ctx.dispatches.fetch_add(1, Relaxed) + 1;
     crate::list::with_state(title_list, |list, state| {
         ran = true;
+        // The colour's host copy once, for the upscaler and Ray Reconstruction both.
         let color_res = input_resource(list, title_color).cloned();
         let depth_res = input_resource(list, title_depth).cloned();
         let vectors_res = input_resource(list, title_vectors).cloned();
         let out_res_obj = output_resource(list, out).cloned();
-        let found = (input(list, color), input(list, depth), input(list, vectors), output(list, out));
+        let found = (
+            color_res.as_ref().map(Interface::as_raw),
+            depth_res.as_ref().map(Interface::as_raw),
+            vectors_res.as_ref().map(Interface::as_raw),
+            out_res_obj.as_ref().map(Interface::as_raw),
+        );
         let (Some(color), Some(depth), Some(vectors), Some(out)) = found else {
             SKIPPED.fetch_add(1, Relaxed);
             static SAID: AtomicBool = AtomicBool::new(false);
@@ -1957,7 +1970,20 @@ pub(crate) fn report(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::perf_quality;
+    use super::{perf_quality, sanitize_pre_exposure};
+
+    #[test]
+    fn sanitize_pre_exposure_guards_non_finite_and_non_positive() {
+        assert_eq!(sanitize_pre_exposure(0.0), 1.0);
+        assert_eq!(sanitize_pre_exposure(-0.0), 1.0);
+        assert_eq!(sanitize_pre_exposure(-2.5), 1.0);
+        assert_eq!(sanitize_pre_exposure(f32::NAN), 1.0);
+        assert_eq!(sanitize_pre_exposure(f32::INFINITY), 1.0);
+        assert_eq!(sanitize_pre_exposure(f32::NEG_INFINITY), 1.0);
+        assert_eq!(sanitize_pre_exposure(f32::MIN_POSITIVE), f32::MIN_POSITIVE);
+        assert_eq!(sanitize_pre_exposure(0.25), 0.25);
+        assert_eq!(sanitize_pre_exposure(4.0), 4.0);
+    }
 
     /// Each mode's render width on the title's grid, at the common output
     /// widths, gives that mode's perf-quality value.

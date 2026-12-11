@@ -153,6 +153,56 @@ pub fn size_of(v: f64) -> (u32, u32) {
     ((n >> 16) as u32, (n & 0xFFFF) as u32)
 }
 
+/// The output sizes in the title's own fixed mode list (all 16:9). Any
+/// other size of the Resolution option needs `larp-ultrawide`'s
+/// any-resolution patches to be shown at that size.
+pub const TITLE_SIZES: [(u32, u32); 5] = [
+    (3840, 2160),
+    (2560, 1440),
+    (1920, 1080),
+    (1664, 936),
+    (1280, 720),
+];
+
+/// Whether the title lists `(width, height)` itself ([`TITLE_SIZES`]).
+pub fn title_lists(width: u32, height: u32) -> bool {
+    TITLE_SIZES.contains(&(width, height))
+}
+
+/// The largest the title's UI plane (its second set of back buffers) gets
+/// for a `width` x `height` output, for the back-buffer budget: 3840x2160
+/// for the sizes it lists; for any other, the size `larp-ultrawide` lays
+/// the UI out at (4K proportions: at least 3840x2160 both ways, so
+/// 3840x2400 at 16:10), which on Series S its patches size the plane's
+/// target to. (`uiResolution` itself stays 3840x2160: `larp_hle`
+/// `ui_layout`.)
+pub fn ui_plane(width: u32, height: u32) -> (u32, u32) {
+    if width == 0 || height == 0 || title_lists(width, height) {
+        return (3840, 2160);
+    }
+    let (w, h) = (f64::from(width), f64::from(height));
+    let k = (2160.0 / h)
+        .max(3840.0 / w)
+        .max(1.0)
+        .min(16384.0 / w.max(h));
+    if (k - 1.0).abs() <= 1e-3 {
+        return (width, height);
+    }
+    ((w * k).round() as u32, (h * k).round() as u32)
+}
+
+/// The size a `LARP_RESOLUTION`-style text names, if it is one of the
+/// Resolution option's choices (case ignored, e.g. `2560x1600`).
+pub fn output_choice(text: &str) -> Option<(u32, u32)> {
+    let def = SETTINGS
+        .iter()
+        .find(|s| matches!(s.target, Target::OutputSize { .. }))?;
+    def.choices
+        .iter()
+        .find(|c| c.text.eq_ignore_ascii_case(text.trim()))
+        .map(|c| size_of(c.value))
+}
+
 /// When a changed value reaches the game.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum When {
@@ -298,11 +348,14 @@ pub const SETTINGS: &[Setting] = &[
         about: "Output size the title renders at: its window, its back buffers and the targets sized from the output (the render size is a part of it).",
         // video.resolutionFullscreen: frame_settings_fill_device_cfg copies
         // it into the device config and takes the mode of that size from
-        // the title's own fixed list (these five sizes; one not in it
+        // the title's own fixed list ([`TITLE_SIZES`]; one not in it
         // becomes a listed one there, while the frame resets take the
         // setting as it is). rdev_init makes the window and the back
         // buffers at the config's size, once; nothing makes the back
-        // buffers again for a changed size.
+        // buffers again for a changed size. The 16:10 sizes are not in
+        // that list: `apps/larp` starts `larp-ultrawide`'s any-resolution
+        // patches for them, which put the size in the list and give the
+        // camera, the UI and the render pools its aspect.
         target: Target::OutputSize { width_at: 0x654, height_at: 0x658 },
         choices: &[
             // 1.08:1 HMD-matched VR presets (3840x3552 native panel ladder, 1.5x down to 0.5x)
@@ -340,10 +393,15 @@ pub const SETTINGS: &[Setting] = &[
             c("1600x1200", size(1600, 1200)),
             c("1440x1080", size(1440, 1080)),
             c("1280x960", size(1280, 960)),
+            c("3840x2400", size(3840, 2400)),
             c("3840x2160", size(3840, 2160)),
+            c("2560x1600", size(2560, 1600)),
             c("2560x1440", size(2560, 1440)),
+            c("1920x1200", size(1920, 1200)),
             c("1920x1080", size(1920, 1080)),
+            c("1680x1050", size(1680, 1050)),
             c("1664x936", size(1664, 936)),
+            c("1280x800", size(1280, 800)),
             c("1280x720", size(1280, 720)),
         ],
         when: When::Start("the title makes its window and back buffers at this size once, at start"),
@@ -455,7 +513,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generation",
         page: Page::Picture,
         label: "Frame generation",
-        about: "Pictures generated between the title's frames: one, two or three to each (2x to 4x; FSR makes one). Needs DLSS or FSR upscaling.",
+        about: "Pictures generated between the title's frames: one, two or three to each (2x to 4x; FSR is 2x; XeSS is 2x on NVIDIA/AMD and up to 4x on Intel Arc). Needs DLSS, FSR or XeSS upscaling.",
         target: Target::FrameGeneration,
         choices: &[c("off", 0.0), c("2x", 1.0), c("3x", 2.0), c("4x", 3.0)],
         when: When::Now,
@@ -465,7 +523,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generator",
         page: Page::Picture,
         label: "Frame generator",
-        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation (Streamline; RTX 40/50 or MFG-Unlocker), AMD FSR (any card), or Intel XeSS (any card; libxess_fg.dll + libxell.dll in xess\\ beside vodka.exe; 2x-4x, takes effect on restart).",
+        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation (Streamline; RTX 40/50 or MFG-Unlocker), AMD FSR (2x on any card), or Intel XeSS (2x on NVIDIA/AMD, 2x-4x on Intel Arc; libxess_fg.dll + libxell.dll in xess\\ beside vodka.exe; takes effect on restart).",
         target: Target::FrameGenerator,
         choices: &[c("dlss", 1.0), c("fsr", 2.0), c("xess", 3.0)],
         when: When::Now,
@@ -780,6 +838,34 @@ mod tests {
             }
         }
         lines
+    }
+
+    #[test]
+    fn resolution_offers_the_titles_sizes_and_16_10_ones() {
+        let def = SETTINGS.iter().find(|s| s.key == "resolution").unwrap();
+        let sizes: Vec<(u32, u32)> = def.choices.iter().map(|c| size_of(c.value)).collect();
+        for (w, h) in TITLE_SIZES {
+            assert!(sizes.contains(&(w, h)), "{w}x{h}");
+            assert!(title_lists(w, h));
+        }
+        for c in def.choices {
+            let (w, h) = size_of(c.value);
+            assert_eq!(c.text, format!("{w}x{h}"));
+            assert_eq!(output_choice(&c.text.to_uppercase()), Some((w, h)));
+            // Every size the title does not list is 16:10, inside
+            // larp-ultrawide's range (640-7680 x 360-4320).
+            if !title_lists(w, h) {
+                assert_eq!(w * 10, h * 16, "{w}x{h}");
+                assert!((640..=7680).contains(&w) && (360..=4320).contains(&h));
+            }
+        }
+        assert_eq!(ui_plane(2560, 1600), (3840, 2400));
+        assert_eq!(ui_plane(1920, 1200), (3840, 2400));
+        assert_eq!(ui_plane(3840, 2400), (3840, 2400));
+        assert_eq!(ui_plane(1920, 1080), (3840, 2160));
+        assert_eq!(output_choice(" 2560x1600 "), Some((2560, 1600)));
+        assert!(!title_lists(2560, 1600));
+        assert_eq!(output_choice("3440x1440"), None);
     }
 
     #[test]

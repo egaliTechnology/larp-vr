@@ -1695,14 +1695,10 @@ fn create() -> windows::core::Result<Host> {
         let mut device: Option<ID3D12Device> = None;
         D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
         let device = device.ok_or_else(windows::core::Error::empty)?;
-        // Before any queue or swap chain is made (skip Streamline if Intel XeSS FG is requested).
-        // When Streamline is active, it creates the direct queue through its device proxy and
-        // hands back the native queue for host submissions.
-        let sl_queue = if !crate::xefg::on() {
-            crate::streamline::init(&device)
-        } else {
-            None
-        };
+        // Before any swap chain is made (skip Streamline if Intel XeSS FG is requested).
+        if !crate::xefg::on() {
+            crate::streamline::init(&device);
+        }
         #[cfg(feature = "aftermath")]
         crate::aftermath::initialize(&device);
         enhanced_barriers(&device)?;
@@ -1725,13 +1721,10 @@ fn create() -> windows::core::Result<Host> {
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
-        let queue: ID3D12CommandQueue = match sl_queue {
-            Some(queue) => queue,
-            None => device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
-                ..Default::default()
-            })?,
-        };
+        let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            ..Default::default()
+        })?;
         let compute: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
             Type: crate::queues::compute_type(),
             ..Default::default()
@@ -1951,6 +1944,12 @@ pub(crate) struct HostList {
     /// addresses (from, to), for the order between the host queues
     /// ([`Touch`]).
     card_reads: Mutex<Vec<(usize, usize, usize)>>,
+    /// Whether this list recorded ray-tracing traversal reads (`rt::structure`
+    /// or `rt::heap_structures`) or acceleration-structure/positions writes
+    /// (`rt::record_jobs` or `rt::copied`), for cross-queue ordering in [`Touch`]
+    /// (larp #5507).
+    rt_read: std::sync::atomic::AtomicBool,
+    rt_write: std::sync::atomic::AtomicBool,
     /// What the title's list holds that this host list does not show, as
     /// [`Repeat`] bits; set when a submission takes it ([`HostList::mark`]).
     repeat: std::sync::atomic::AtomicU8,
@@ -4325,6 +4324,10 @@ struct Touch {
     card: FastSet<usize>,
     /// The host copies the fills of [`fill_late`] read in the preludes.
     fills: FastSet<usize>,
+    /// Whether any list in this submission read or wrote host ray-tracing
+    /// acceleration structures / positions pools (larp #5507).
+    rt_read: bool,
+    rt_write: bool,
     /// The value of its host queue's fence signalled last before its
     /// lists: its marks (the signals behind its groups,
     /// [`Host::send_groups`]) and its fence are above it, and no other
@@ -4343,6 +4346,8 @@ impl Touch {
             to.entry(shadow).or_default().push((from, end));
         };
         for list in runs {
+            t.rt_read |= list.rt_read.load(Ordering::Relaxed);
+            t.rt_write |= list.rt_write.load(Ordering::Relaxed);
             if list.has_dirty(DIRTY_NAMED) {
                 for (&key, n) in list.named.lock().unwrap_or_else(|e| e.into_inner()).iter() {
                     t.textures.entry(key).or_insert(TexUse { write: false, bracket: false }).write |= n.write;
@@ -4473,6 +4478,12 @@ fn meet(a: &Touch, b: &Touch) -> Shared {
         }
     }
     if !a.card.is_empty() && !b.card.is_empty() {
+        s.order = true;
+    }
+    // Order cross-queue ray-tracing structure/positions writes against any RT
+    // read or write on the other queue (non-RT compute still overlaps freely;
+    // larp #5507).
+    if (a.rt_write && (b.rt_read || b.rt_write)) || (b.rt_write && a.rt_read) {
         s.order = true;
     }
     s.held = a.held.iter().any(|k| b.names(*k)) || b.held.iter().any(|k| a.names(*k));
@@ -5856,19 +5867,23 @@ impl Drop for MmcssGuard {
     }
 }
 
-/// Elevates the current worker thread via dynamic `avrt.dll` MMCSS `"Games"`
-/// when natively available, falling back to `THREAD_PRIORITY_ABOVE_NORMAL`.
+/// Elevates the current worker thread (`larp-relay` / `larp-land`): uses
+/// `avrt.dll` MMCSS `"Games"` on `>12T` CPUs (or `LARP_MMCSS_RELAY=1`), and
+/// `THREAD_PRIORITY_ABOVE_NORMAL` on `<=12T` CPUs (avoiding MMCSS real-time
+/// priority inversion on 6-core CPUs while keeping frame submission and fence
+/// landing above normal translator/streaming workers).
 fn boost_mmcss_games() -> MmcssGuard {
-    // MiniXS #501: MMCSS "Games" boost on larp-relay/larp-land causes priority-inversion
-    // livelocks on 6-core CPUs. Disabled by default; opt-in via LARP_MMCSS_RELAY=1.
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    if !*ENABLED.get_or_init(|| std::env::var("LARP_MMCSS_RELAY").is_ok_and(|v| v.trim() == "1")) {
-        return MmcssGuard { task_handle: None };
-    }
+    static USE_MMCSS: OnceLock<bool> = OnceLock::new();
+    let use_mmcss = *USE_MMCSS.get_or_init(|| match std::env::var("LARP_MMCSS_RELAY").ok().as_deref().map(str::trim) {
+        Some("1" | "on" | "true" | "ON" | "TRUE") => true,
+        Some("0" | "off" | "false" | "OFF" | "FALSE") => false,
+        _ => std::thread::available_parallelism().map_or(8, |n| n.get()) > 12,
+    });
     use windows::Win32::System::Threading::{
         GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
     };
-    if !on_wine()
+    if use_mmcss
+        && !on_wine()
         && let Some(fns) = avrt_fns()
     {
         let mut task_index = 0u32;
@@ -6813,6 +6828,8 @@ impl Host {
                 indirect_args: Mutex::default(),
                 card_constants: Mutex::default(),
                 card_reads: Mutex::default(),
+                rt_read: std::sync::atomic::AtomicBool::new(false),
+                rt_write: std::sync::atomic::AtomicBool::new(false),
                 repeat: std::sync::atomic::AtomicU8::new(0),
                 card_fills: Mutex::default(),
                 card_declared: Mutex::default(),
@@ -6982,6 +6999,19 @@ impl Host {
                     // SAFETY: the title lists keep the source and scratch
                     // buffers alive through the submission.
                     unsafe {
+                        // Issue #206: `D3D12_RESOURCE_STATE_GENERIC_READ` includes
+                        // `INDEX_BUFFER` and `PIXEL_SHADER_RESOURCE`, which are illegal on
+                        // `D3D12_COMMAND_LIST_TYPE_COMPUTE` lists (`DXGI_ERROR_INVALID_CALL`).
+                        let read_state = if list.GetType()
+                            == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE
+                        {
+                            D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
+                                | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                                | D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
+                                | D3D12_RESOURCE_STATE_COPY_SOURCE
+                        } else {
+                            D3D12_RESOURCE_STATE_GENERIC_READ
+                        };
                         list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
                             Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
                             ..Default::default()
@@ -6989,7 +7019,7 @@ impl Host {
                         for (chunk, at, shadow, from, len) in fills {
                             list.CopyBufferRegion(&chunk, at, &shadow.buffer, from, len);
                             if chunks.insert(chunk.as_raw() as usize) {
-                                read.push(transition(&chunk, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ));
+                                read.push(transition(&chunk, D3D12_RESOURCE_STATE_COPY_DEST, read_state));
                             }
                         }
                         list.ResourceBarrier(&read);
@@ -11274,6 +11304,8 @@ impl HostList {
         if dirty & DIRTY_CARD_READS != 0 {
             self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
+        self.rt_read.store(false, Ordering::Relaxed);
+        self.rt_write.store(false, Ordering::Relaxed);
         self.repeat.store(0, Ordering::Relaxed);
         if dirty & DIRTY_CARD_CONSTANTS != 0
             && let Some(c) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
@@ -11457,6 +11489,18 @@ impl HostList {
         self.texture_writes.load(Ordering::Relaxed)
     }
 
+    /// Notes that this list recorded a ray-tracing traversal read so cross-queue
+    /// submissions carrying RT structure/positions writes are ordered against it.
+    pub(crate) fn note_rt_read(&self) {
+        self.rt_read.store(true, Ordering::Relaxed);
+    }
+
+    /// Notes that this list recorded a ray-tracing structure/positions write so
+    /// cross-queue submissions carrying RT reads or writes are ordered against it.
+    pub(crate) fn note_rt_write(&self) {
+        self.rt_write.store(true, Ordering::Relaxed);
+    }
+
     /// The list's last use of `copy` ([`HostList::uses`]), if it has one:
     /// for the diagnostics that read a texture inside the list.
     #[cfg(feature = "diagnostics")]
@@ -11542,6 +11586,17 @@ impl HostList {
             }
             from
         };
+        let (from, to) = if self.compute {
+            // Issue #206: never emit graphics-only states (e.g. PIXEL_SHADER_RESOURCE,
+            // RENDER_TARGET, DEPTH_*) on a D3D12_COMMAND_LIST_TYPE_COMPUTE list.
+            const COMPUTE_STATES: u32 = 0x1 | 0x8 | 0x40 | 0x200 | 0x400 | 0x800 | 0x40_0000;
+            (from & COMPUTE_STATES, to & COMPUTE_STATES)
+        } else {
+            (from, to)
+        };
+        if from == to {
+            return;
+        }
         let barrier = transition(&copy.texture, D3D12_RESOURCE_STATES(from as i32), D3D12_RESOURCE_STATES(to as i32));
         self.note_gpu_barrier_work();
         // SAFETY: an open list and a live texture.
@@ -11554,12 +11609,20 @@ impl HostList {
         if !self.has_dirty(DIRTY_AWAY) {
             return;
         }
+        const COMPUTE_STATES: u32 = 0x1 | 0x8 | 0x40 | 0x200 | 0x400 | 0x800 | 0x40_0000;
         let away = std::mem::take(&mut *self.away.lock().unwrap_or_else(|e| e.into_inner()));
         let barriers: Vec<D3D12_RESOURCE_BARRIER> = away
             .iter()
             .filter_map(|(copy, state)| {
                 let rest = copy.rest()?;
-                Some(transition(&copy.texture, D3D12_RESOURCE_STATES(*state as i32), D3D12_RESOURCE_STATES(rest as i32)))
+                let (from, to) = if self.compute {
+                    (*state & COMPUTE_STATES, rest & COMPUTE_STATES)
+                } else {
+                    (*state, rest)
+                };
+                (from != to).then(|| {
+                    transition(&copy.texture, D3D12_RESOURCE_STATES(from as i32), D3D12_RESOURCE_STATES(to as i32))
+                })
             })
             .collect();
         if !barriers.is_empty() {
@@ -11900,10 +11963,16 @@ impl HostList {
         let at = *used;
         *used += room;
         // Read as a constant buffer (a root view) and through a raw view (a
-        // table's constants): every read state a shader's buffer takes.
-        let constants = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
-            | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
-            | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        // table's constants): every read state a shader's buffer takes on this
+        // command list type (Issue #206: omit PIXEL_SHADER_RESOURCE on COMPUTE).
+        let constants = if self.compute {
+            D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
+                | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+        } else {
+            D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
+                | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+        };
         self.note_gpu_work();
         // SAFETY: an open list; both buffers are live and the ranges inside
         // them (checked above).
@@ -13475,8 +13544,9 @@ pub(crate) fn on_wine() -> bool {
 }
 
 /// Copies host memory into title memory after a submission (what shaders
-/// wrote), leaving pages that are not mapped alone.
-pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) {
+/// wrote), leaving pages that are not mapped alone. Whether every byte was
+/// written: if not, a 4 KiB piece or more was not (others may have been).
+pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) -> bool {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     // Under Wine, writes into our own process (`NtWriteVirtualMemory`,
@@ -13510,17 +13580,20 @@ pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) {
     // (timed with `crate::vmcalls` in diagnostics builds)
     let write = |at: usize, n: usize| crate::vmcalls::timed(|| write(at, n), |_| crate::vmcalls::Vm::Write);
     if len == 0 || write(dst as usize, len) {
-        return;
+        return true;
     }
+    let mut all = true;
     for_pieces(dst as usize, len, 64 << 10, |at, n| {
         if !write(at, n) {
             for_pieces(at, n, 4 << 10, |at, n| {
                 if !write(at, n) {
+                    all = false;
                     crate::shadow::race(7, || format!("our write into title memory at {at:#x}+{n:#x} failed"));
                 }
             });
         }
     });
+    all
 }
 
 /// Calls `f` with the pieces of `[start, start + len)` cut at multiples of
@@ -13685,8 +13758,6 @@ fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 
 const BUFFERS: u32 = 2;
 
-/// Swap chain back-buffer count: 4 (or `LARP_SL_BUFFERS`) when Streamline owns
-/// the swap chain so DLSS-G flip metering never starves, else [`BUFFERS`].
 fn buffers() -> u32 {
     if !crate::xefg::on() && crate::streamline::active() {
         crate::streamline::buffers()
@@ -13703,10 +13774,6 @@ fn buffers() -> u32 {
 /// window as on the whole screen. Set where the swap chain is made.
 static TEARING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Whether the swap chain dimensions exceed the monitor's physical dimensions.
-static OVERSIZED_SWAPCHAIN: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
 /// The swap chain's flags, at its making and at every resize (which must
 /// name them again).
 fn swap_chain_flags() -> DXGI_SWAP_CHAIN_FLAG {
@@ -13716,6 +13783,40 @@ fn swap_chain_flags() -> DXGI_SWAP_CHAIN_FLAG {
 /// The flags of a present at interval 0 ([`TEARING`]).
 pub(crate) fn present_flags() -> DXGI_PRESENT {
     if TEARING.load(Ordering::Relaxed) { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) }
+}
+
+/// Whether explicit VSync (`LARP_VSYNC=1`) was requested.
+pub(crate) fn vsync_requested() -> bool {
+    static VSYNC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *VSYNC.get_or_init(|| {
+        std::env::var("LARP_VSYNC")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
+    })
+}
+
+/// Resolved `(sync_interval, flags)` for `IDXGISwapChain::Present`.
+/// When `LARP_VSYNC=1`, uses `Present(1, 0)` on plain/FSR/XeSS paths and on
+/// Streamline DLSS-G when `is_vsync_support_available` is supported (falling
+/// back to `Present(0, 0)` if Streamline explicitly reports VSync unsupported).
+pub(crate) fn present_params() -> (u32, DXGI_PRESENT) {
+    if vsync_requested() {
+        if crate::streamline::active()
+            && crate::dlssfg::dlss_wanted()
+            && crate::streamline::dlssg_vsync_supported() == Some(false)
+        {
+            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !SAID.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    "VSync: Streamline reports DLSS-G VSync unavailable on this driver/display \
+                     (is_vsync_support_available=false); falling back to sync_interval=0 without tearing"
+                );
+            }
+            return (0, DXGI_PRESENT(0));
+        }
+        return (1, DXGI_PRESENT(0));
+    }
+    (0, present_flags())
 }
 
 struct Presenter {
@@ -14329,10 +14430,9 @@ impl Host {
             invalidate_target_views();
             crate::dlssfg::before_resize();
             // SAFETY: no back buffer is held; every submission was waited for.
-            let resize_buffers = if crate::streamline::live() { crate::streamline::buffers() } else { BUFFERS };
             let resized = unsafe {
                 p.swap_chain
-                    .ResizeBuffers(resize_buffers, width, height, format, swap_chain_flags())
+                    .ResizeBuffers(buffers(), width, height, format, swap_chain_flags())
             };
             match resized {
                 Ok(()) => {
@@ -14391,7 +14491,6 @@ impl Host {
         let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
         let xefg = crate::xefg::presents();
-        let streamline = !xefg && crate::streamline::live();
         if !xefg && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, size, size, format, read_now) {
             p.meter.frame(p.hwnd);
             return Some(false);
@@ -14450,20 +14549,6 @@ impl Host {
                     copy.hold(Box::new(inputs));
                 }
             }
-            let overlay_shown = crate::overlay::shown();
-            let sl_hudless = if streamline
-                && crate::dlssfg::dlss_wanted()
-                && !read_now
-                && (drawn || overlay_shown)
-            {
-                let h = crate::dlssfg::record_sl_hudless(list, texture, size, format);
-                if let Some(ref tex) = h {
-                    copy.hold(Box::new(tex.clone()));
-                }
-                h
-            } else {
-                None
-            };
             if drawn {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 for plane in &over {
@@ -14483,7 +14568,7 @@ impl Host {
             // The layer's panel over the frame, if one shows (expects and leaves `back` in COPY_DEST).
             // When the overlay is hidden, skip the redundant `state -> COPY_DEST` barrier and
             // transition directly `state -> PRESENT` below.
-            let overlay = if overlay_shown {
+            let overlay = if crate::overlay::shown() {
                 if state != D3D12_RESOURCE_STATE_COPY_DEST {
                     to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
                 }
@@ -14536,19 +14621,16 @@ impl Host {
                     crate::vr::submit_frame(self, &back, D3D12_RESOURCE_STATE_PRESENT, None, format, 0);
                 }
             }
-            if overlay_shown || streamline || xefg || !crate::vr::should_skip_desktop_present() {
+            if crate::overlay::menu_shown() || xefg || !crate::vr::should_skip_desktop_present() {
                 let _zone = larp_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
                 if xefg {
                     crate::xefg::before_present();
-                } else if streamline {
-                    crate::dlssfg::streamline_before_present(&p.swap_chain, size, read_now, sl_hudless);
                 }
-                presented(p.swap_chain.Present(0, present_flags()));
+                let (sync_interval, flags) = present_params();
+                presented(p.swap_chain.Present(sync_interval, flags));
                 if xefg {
                     crate::xefg::after_present();
-                } else if streamline {
-                    crate::dlssfg::streamline_after_present(size);
                 }
                 if flown != 0 {
                     present_ahead(flown, air, called.elapsed());
@@ -14575,10 +14657,16 @@ impl Host {
         self.log_video_memory("right before the swap chain is made");
         // SAFETY: plain object creation for our window.
         unsafe {
-            let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
+            let mut factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
+            // Intel's XeSS frame generation swap chain when requested (`LARP_XESS_FG=2..4`);
+            // otherwise Streamline's factory proxy, else our plain swap chain.
+            if !crate::xefg::on() {
+                if let Some(proxy) = crate::streamline::upgrade_factory(&factory) {
+                    factory = proxy;
+                }
+            }
             // Presents that the screen's refresh does not hold, where the
-            // system has them ([`TEARING`]). Checked on the native factory before
-            // Streamline upgrades it.
+            // system has them ([`TEARING`]).
             let mut tearing = windows::core::BOOL(0);
             let asked = factory.cast::<IDXGIFactory5>().and_then(|f| {
                 f.CheckFeatureSupport(
@@ -14608,12 +14696,11 @@ impl Host {
                     false
                 }
             };
-            OVERSIZED_SWAPCHAIN.store(oversized, Ordering::Relaxed);
             TEARING.store(
                 !no_tearing && !oversized && asked.is_ok() && tearing.as_bool(),
                 Ordering::Relaxed,
             );
-            let mut desc = DXGI_SWAP_CHAIN_DESC1 {
+            let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
                 Format: format,
@@ -14631,27 +14718,7 @@ impl Host {
                 crate::xefg::swap_chain(&factory, &self.device, &self.queues[crate::queues::GRAPHICS], hwnd, &desc)
             {
                 intel
-            } else if !crate::xefg::on()
-                && let Some((proxy_factory, proxy_queue)) = crate::streamline::swap_chain_factory(&factory)
-            {
-                match proxy_factory
-                    .CreateSwapChainForHwnd(&proxy_queue, hwnd, &desc, None, None)
-                    .and_then(|s| s.cast::<IDXGISwapChain3>())
-                {
-                    Ok(swap_chain) => {
-                        crate::streamline::swap_chain_made(true, None);
-                        swap_chain
-                    }
-                    Err(e) => {
-                        crate::streamline::swap_chain_made(false, Some(&e));
-                        desc.BufferCount = BUFFERS;
-                        factory
-                            .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
-                            .cast::<IDXGISwapChain3>()?
-                    }
-                }
             } else {
-                desc.BufferCount = BUFFERS;
                 factory
                     .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
                     .cast::<IDXGISwapChain3>()?
@@ -14698,6 +14765,8 @@ impl Host {
                 height,
                 format = format.0,
                 tearing = TEARING.load(Ordering::Relaxed),
+                vsync = vsync_requested(),
+                sync_interval = present_params().0,
                 "swap chain: presenting to a window"
             );
             self.log_video_memory("right after the swap chain is made");
@@ -15734,8 +15803,12 @@ fn ensure_backdrop() -> Option<HWND> {
 struct Borderless {
     /// `LARP_BORDERLESS_EXACT`: always cover the whole monitor.
     exact: bool,
-    /// A swap chain bigger than the monitor, or `LARP_NO_TEARING` /
-    /// `LARP_BORDERLESS_COMPOSED`.
+    /// `LARP_BORDERLESS_COMPOSED`: only on request. A window a pixel short
+    /// shows the taskbar along the bottom row and squeezes the frame one row,
+    /// so neither `LARP_NO_TEARING` (flip presents without `ALLOW_TEARING`
+    /// never tear, Independent Flip included) nor a swap chain bigger than
+    /// the monitor (DWM composes it anyway when it cannot scale it in
+    /// hardware) turns it on.
     composed: bool,
     /// Running under Wine ([`on_wine`]).
     wine: bool,
@@ -15890,9 +15963,7 @@ fn fit_borderless(hwnd: HWND) -> Option<Fit> {
                 .ok()
                 .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
         };
-        let composed = OVERSIZED_SWAPCHAIN.load(Ordering::Relaxed)
-            || env_on("LARP_NO_TEARING")
-            || env_on("LARP_BORDERLESS_COMPOSED");
+        let composed = env_on("LARP_BORDERLESS_COMPOSED");
         let wine = on_wine();
         let short = Borderless {
             exact: env_on("LARP_BORDERLESS_EXACT"),

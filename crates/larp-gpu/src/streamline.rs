@@ -37,13 +37,10 @@
 //! carry ([`crate::reflex`]), so the constants and the present match.
 
 use std::ffi::{CStr, c_char, c_void};
-use std::sync::{Mutex, OnceLock};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
-use windows::Win32::Graphics::Direct3D12::{
-    D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC, ID3D12CommandQueue, ID3D12Device,
-    ID3D12Resource,
-};
+use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12GraphicsCommandList, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::IDXGIFactory2;
 use windows::core::Interface;
 
@@ -56,25 +53,35 @@ const FEATURE_DLSS_G: u32 = 1000;
 
 /// `PreferenceFlags`.
 const DISABLE_CL_STATE_TRACKING: u64 = 1 << 0;
-const DISABLE_DEBUG_TEXT: u64 = 1 << 1;
 const USE_MANUAL_HOOKING: u64 = 1 << 2;
-const USE_DXGI_FACTORY_PROXY: u64 = 1 << 5;
 /// Needed for slSetTagForFrame (tags by frame token); without it every tag is refused.
 const USE_FRAME_BASED_RESOURCE_TAGGING: u64 = 1 << 7;
+/// `PreferenceFlags::eDisableDebugText`: keep Streamline's on-screen debug text off.
+const DISABLE_DEBUG_TEXT: u64 = 1 << 8;
+
+const RESULT_OK: i32 = 0;
+/// `sl::Result::eWarnOutOfVRAM` in Streamline v2.14.16 (`sl_result.h`: 39; 24 is `eErrorExceptionHandler`).
+const RESULT_WARN_OUT_OF_VRAM: i32 = 39;
+
+/// Both `slDLSSGSetOptions` and `slDLSSGGetState` still succeed and populate
+/// state when returning `eWarnOutOfVRAM` (39) on tight-VRAM cards (e.g. 8 GB
+/// GPUs past ~7 GB used). Treating 39 as a failure caused the stuck-FG watchdog
+/// to kill working DLSS Frame Generation every 90 presents.
+#[inline]
+const fn dlssg_result_ok(result: i32) -> bool {
+    result == RESULT_OK || result == RESULT_WARN_OUT_OF_VRAM
+}
 
 const BUFFER_DEPTH: u32 = 0;
 const BUFFER_MOTION_VECTORS: u32 = 1;
 const BUFFER_HUDLESS: u32 = 2;
 
-/// `ResourceLifecycle::eValidUntilPresent`: Streamline reads the resource at
-/// Present directly without issuing a per-frame shadow copy on our list.
-const VALID_UNTIL_PRESENT: u32 = 1;
+/// `ResourceLifecycle::eOnlyValidNow`: Streamline copies the resource on
+/// the list it is tagged with.
+const ONLY_VALID_NOW: u32 = 0;
 
 /// `DLSSGFlags::eRetainResourcesWhenOff`.
 const RETAIN_RESOURCES_WHEN_OFF: u32 = 1 << 3;
-
-const RESULT_OK: i32 = 0;
-const RESULT_WARN_OUT_OF_VRAM: i32 = 39;
 
 const INVALID_FLOAT: f32 = f32::MAX;
 
@@ -224,7 +231,7 @@ impl Default for Constants {
             far: INVALID_FLOAT,
             fov: INVALID_FLOAT,
             aspect: INVALID_FLOAT,
-            motion_vectors_invalid_value: 0.0,
+            motion_vectors_invalid_value: INVALID_FLOAT,
             depth_inverted: 0,
             camera_motion_included: 1,
             motion_vectors_3d: 0,
@@ -321,40 +328,25 @@ struct Api {
 unsafe impl Send for Api {}
 unsafe impl Sync for Api {}
 
-struct Proxies {
-    _device: ID3D12Device,
-    queue: ID3D12CommandQueue,
-}
-
-// SAFETY: D3D12 COM interfaces are free-threaded.
-unsafe impl Send for Proxies {}
-unsafe impl Sync for Proxies {}
-
 static API: OnceLock<Result<Api, String>> = OnceLock::new();
-static PROXIES: OnceLock<Proxies> = OnceLock::new();
-static SWAP_CHAIN_PROXIED: AtomicBool = AtomicBool::new(false);
 
-/// Whether Streamline is set up (device handed over and proxied direct queue ready).
+/// Whether Streamline is set up: the swap chain is its proxy, Reflex goes
+/// through it and DLSS frame generation is there.
 pub fn active() -> bool {
     matches!(API.get(), Some(Ok(_)))
 }
 
-/// Whether Streamline owns the active swap chain and can generate frames on Present.
-pub(crate) fn live() -> bool {
-    active() && SWAP_CHAIN_PROXIED.load(Acquire)
-}
-
-/// Back buffer count of a swap chain owned by Streamline (`LARP_SL_BUFFERS`,
-/// 2..=8, default 4). Double-buffering starves Streamline's flip-metering pacer
-/// and causes camera stutter-step on present.
+/// Swap-chain buffer count when Streamline owns the swap chain.
+/// Defaults to 2 (proven to engage RTX 50 flip metering); `LARP_SL_BUFFERS`
+/// overrides within `2..=8` for diagnostics.
 pub(crate) fn buffers() -> u32 {
-    static N: OnceLock<u32> = OnceLock::new();
-    *N.get_or_init(|| {
+    static BUFFERS: OnceLock<u32> = OnceLock::new();
+    *BUFFERS.get_or_init(|| {
         std::env::var("LARP_SL_BUFFERS")
             .ok()
-            .and_then(|v| v.trim().parse::<u32>().ok())
-            .filter(|n| (2..=8).contains(n))
-            .unwrap_or(4)
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .map(|n| n.clamp(2, 8))
+            .unwrap_or(2)
     })
 }
 
@@ -372,31 +364,20 @@ pub fn status() -> Option<String> {
 }
 
 /// Sets Streamline up for `device`: right after the host device is made,
-/// before any queue or swap chain. Returns the native direct command queue
-/// backing Streamline's proxied queue when Streamline is active, so the host
-/// submits on the native queue while the swap chain is created on Streamline's
-/// proxy queue.
-pub(crate) fn init(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
+/// before any swap chain.
+pub(crate) fn init(device: &ID3D12Device) {
     load_mfg_unlocker();
     load_dlss_int8();
-    let mut native_queue = None;
-    let found = API.get_or_init(|| {
-        load(device).map(|(api, queue)| {
-            native_queue = Some(queue);
-            api
-        })
-    });
+    let found = API.get_or_init(|| load(device));
     match found {
         Ok(_) => tracing::info!(
-            buffers = buffers(),
-            "Streamline: on; direct queue proxied, DLSS frame generation and Reflex go through Streamline"
+            "Streamline: on; DLSS frame generation and Reflex go through it, the swap chain is its proxy"
         ),
         Err(why) => tracing::info!(
             "Streamline: not set up ({why}); no DLSS frame generation, Reflex is the driver's own, the swap chain \
              the system's"
         ),
     }
-    native_queue
 }
 
 /// Loads the DLL requested by the user for the life of the process. Title
@@ -426,9 +407,23 @@ pub(crate) fn load_mfg_unlocker() {
             let error = std::io::Error::last_os_error();
             tracing::warn!(path = %path.display(), %error, "MFG Unlocker: could not load the DLL");
         } else {
+            MFG_UNLOCKER_LOADED.store(true, Relaxed);
             tracing::info!(path = %path.display(), "MFG Unlocker: DLL loaded");
         }
     });
+}
+
+/// The MFG Unlocker's DLL is loaded ([`load_mfg_unlocker`]).
+static MFG_UNLOCKER_LOADED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the MFG Unlocker is loaded: it changes the generated-frame count
+/// inside DLSS-G, while Streamline still reports the card's own most (one on
+/// RTX 20/30/40), so [`crate::dlssfg`] does not hold to that most. A count
+/// Streamline refuses is still stepped down ([`stepped_down_max`]).
+/// `LARP_MFG_STREAMLINE_MOST=1` holds to Streamline's most anyway (#198).
+pub(crate) fn mfg_unlocker_loaded() -> bool {
+    MFG_UNLOCKER_LOADED.load(Relaxed)
+        && !matches!(std::env::var("LARP_MFG_STREAMLINE_MOST").as_deref().map(str::trim), Ok("1"))
 }
 
 fn dlss_int8_modes(value: &str) -> Result<Option<(&'static str, &'static str)>, ()> {
@@ -546,26 +541,14 @@ unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
     // SAFETY: Streamline's terminated message, for the call.
     let text = unsafe { CStr::from_ptr(message) }.to_string_lossy();
     let text = text.trim_end();
-    if text.contains("since it is was not requested by the host") {
-        return;
-    }
-    static SAID: AtomicU64 = AtomicU64::new(0);
     match kind {
-        1 | 2 => {
-            let n = SAID.fetch_add(1, Relaxed);
-            if n < 200 || n.is_multiple_of(1000) {
-                if kind == 2 {
-                    tracing::error!("Streamline: {text}");
-                } else {
-                    tracing::warn!("Streamline: {text}");
-                }
-            }
-        }
+        2 => tracing::error!("Streamline: {text}"),
+        1 => tracing::warn!("Streamline: {text}"),
         _ => tracing::debug!("Streamline: {text}"),
     }
 }
 
-fn load(device: &ID3D12Device) -> Result<(Api, ID3D12CommandQueue), String> {
+fn load(device: &ID3D12Device) -> Result<Api, String> {
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
     let dir = folder().ok_or("no folder for its files")?;
     let interposer = dir.join("sl.interposer.dll");
@@ -590,30 +573,16 @@ fn load(device: &ID3D12Device) -> Result<(Api, ID3D12CommandQueue), String> {
     type FeatureFunction = unsafe extern "C" fn(u32, *const c_char, *mut *mut c_void) -> i32;
     type FeatureSupported = unsafe extern "C" fn(u32, *const AdapterInfo) -> i32;
     type Shutdown = unsafe extern "C" fn() -> i32;
-    type UpgradeInterface = unsafe extern "C" fn(*mut *mut c_void) -> i32;
-    type GetNativeInterface = unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> i32;
     // SAFETY: each export is Streamline's function of that name, with its
     // signature from the SDK's `sl_core_api.h`.
-    let (
-        sl_init,
-        shutdown,
-        supported,
-        set_device,
-        feature_function,
-        upgrade_interface,
-        get_native_interface,
-        new_frame_token,
-        set_constants,
-        set_tag_for_frame,
-    ) = unsafe {
+    let (sl_init, shutdown, supported, set_device, feature_function, upgrade_interface, new_frame_token, set_constants, set_tag_for_frame) = unsafe {
         (
             std::mem::transmute::<*mut c_void, Init>(export(c"slInit")?),
             std::mem::transmute::<*mut c_void, Shutdown>(export(c"slShutdown")?),
             std::mem::transmute::<*mut c_void, FeatureSupported>(export(c"slIsFeatureSupported")?),
             std::mem::transmute::<*mut c_void, SetDevice>(export(c"slSetD3DDevice")?),
             std::mem::transmute::<*mut c_void, FeatureFunction>(export(c"slGetFeatureFunction")?),
-            std::mem::transmute::<*mut c_void, UpgradeInterface>(export(c"slUpgradeInterface")?),
-            std::mem::transmute::<*mut c_void, GetNativeInterface>(export(c"slGetNativeInterface")?),
+            std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut *mut c_void) -> i32>(export(c"slUpgradeInterface")?),
             std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut Token, *const u32) -> i32>(export(c"slGetNewFrameToken")?),
             std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*const Constants, Token, *const Viewport) -> i32>(export(
                 c"slSetConstants",
@@ -633,29 +602,19 @@ fn load(device: &ID3D12Device) -> Result<(Api, ID3D12CommandQueue), String> {
             .collect::<Vec<_>>()
             .into_boxed_slice(),
     );
-    let log_dir = std::env::var_os("LARP_STREAMLINE_LOG")
-        .filter(|v| !v.is_empty() && v != "0");
-    let log_path: *const u16 = match log_dir.as_deref() {
-        Some(p) => Box::leak(wide(p).into_boxed_slice()).as_ptr(),
-        None => std::ptr::null(),
-    };
     let features: &'static [u32; 3] = &[FEATURE_DLSS_G, FEATURE_REFLEX, FEATURE_PCL];
     let preferences = Preferences {
         base: Base::new(Guid(0x1ca10965, 0xbf8e, 0x432b, [0x8d, 0xa1, 0x67, 0x16, 0xd8, 0x79, 0xfb, 0x14]), 1),
         show_console: false,
-        log_level: if log_dir.is_some() { 2 } else { 1 },
+        log_level: 1,
         paths_to_plugins: paths.as_ptr(),
         num_paths_to_plugins: paths.len() as u32,
-        path_to_logs_and_data: log_path,
+        path_to_logs_and_data: std::ptr::null(),
         allocate_callback: std::ptr::null(),
         release_callback: std::ptr::null(),
         log_message_callback: Some(log_message),
         // No over-the-air updates: only the signed files in the folder.
-        flags: USE_MANUAL_HOOKING
-            | DISABLE_CL_STATE_TRACKING
-            | DISABLE_DEBUG_TEXT
-            | USE_DXGI_FACTORY_PROXY
-            | USE_FRAME_BASED_RESOURCE_TAGGING,
+        flags: USE_MANUAL_HOOKING | DISABLE_CL_STATE_TRACKING | USE_FRAME_BASED_RESOURCE_TAGGING | DISABLE_DEBUG_TEXT,
         features_to_load: features.as_ptr(),
         num_features_to_load: features.len() as u32,
         application_id: 0,
@@ -672,7 +631,7 @@ fn load(device: &ID3D12Device) -> Result<(Api, ID3D12CommandQueue), String> {
     }
     // From here Streamline is initialised: all of it is there, or it is
     // shut down again and the run goes on without it.
-    let set_up = || -> Result<(Api, ID3D12CommandQueue), String> {
+    let set_up = || -> Result<Api, String> {
         // Frame generation on this card, system and driver, before anything
         // is made for it: the card the host device is on.
         // SAFETY: the host device.
@@ -736,55 +695,14 @@ fn load(device: &ID3D12Device) -> Result<(Api, ID3D12CommandQueue), String> {
                 )?),
             }
         };
-        // Create the direct command queue through Streamline's device proxy so
-        // DLSS-G's swap chain synchronizes and paces presents against our direct
-        // submissions; hand the underlying native queue back to the host.
-        let native_queue = proxied_queue(upgrade_interface, get_native_interface, device)?;
-        Ok((api, native_queue))
+        Ok(api)
     };
-    let res = set_up();
-    if res.is_err() {
+    let api = set_up();
+    if api.is_err() {
         // SAFETY: Streamline's own shutdown, after its init; nothing of ours holds anything of it.
         unsafe { shutdown() };
     }
-    res
-}
-
-fn proxied_queue(
-    upgrade_interface: unsafe extern "C" fn(*mut *mut c_void) -> i32,
-    get_native_interface: unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> i32,
-    device: &ID3D12Device,
-) -> Result<ID3D12CommandQueue, String> {
-    let mut raw = device.as_raw();
-    // SAFETY: live native device; on success `raw` is a new Streamline proxy
-    // holding its own reference to the device.
-    let code = unsafe { upgrade_interface(&mut raw) };
-    if code != 0 || raw.is_null() || raw == device.as_raw() {
-        return Err(format!("slUpgradeInterface(device): result {code}"));
-    }
-    // SAFETY: the proxy's reference is now owned by `proxy_device`.
-    let proxy_device = unsafe { ID3D12Device::from_raw(raw) };
-    let desc = D3D12_COMMAND_QUEUE_DESC {
-        Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
-        ..Default::default()
-    };
-    // SAFETY: plain direct command queue creation through the proxy device.
-    let proxy_queue: ID3D12CommandQueue = unsafe { proxy_device.CreateCommandQueue(&desc) }
-        .map_err(|e| format!("Streamline proxy device CreateCommandQueue failed: {e}"))?;
-    let mut native = std::ptr::null_mut();
-    // SAFETY: `proxy_queue` is Streamline's proxy queue; `native` comes back
-    // with an owned reference.
-    let code = unsafe { get_native_interface(proxy_queue.as_raw(), &mut native) };
-    if code != 0 || native.is_null() {
-        return Err(format!("slGetNativeInterface(queue): result {code}"));
-    }
-    // SAFETY: the reference added by `slGetNativeInterface`.
-    let native = unsafe { ID3D12CommandQueue::from_raw(native) };
-    let _ = PROXIES.set(Proxies {
-        _device: proxy_device,
-        queue: proxy_queue,
-    });
-    Ok(native)
+    api
 }
 
 /// Checks the Authenticode signature of `path` (`WinVerifyTrust`, no
@@ -849,44 +767,24 @@ fn verify_signature(path: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Streamline's proxy of `factory` and its proxy of the direct command queue,
-/// through which the swap chain is made; `None` without Streamline or if the
-/// upgrade failed.
-pub(crate) fn swap_chain_factory(factory: &IDXGIFactory2) -> Option<(IDXGIFactory2, ID3D12CommandQueue)> {
+/// `factory` as Streamline's proxy, through which the swap chain is made;
+/// `None` without Streamline or if it refused.
+pub(crate) fn upgrade_factory(factory: &IDXGIFactory2) -> Option<IDXGIFactory2> {
     let api = api()?;
-    let queue = PROXIES.get()?.queue.clone();
-    let mut raw = factory.as_raw();
-    // SAFETY: live DXGI factory; on success `raw` is a new proxy holding its
-    // own reference to the factory.
+    // The proxy takes over this reference.
+    let mut raw = factory.clone().into_raw();
+    // SAFETY: a DXGI factory's pointer with a reference of its own.
     let result = unsafe { (api.upgrade_interface)(&mut raw) };
-    if result != 0 || raw.is_null() || raw == factory.as_raw() {
-        tracing::error!(
-            result,
-            "Streamline: slUpgradeInterface refused the factory; the swap chain is the system's and DLSS frame generation stays off"
-        );
+    // SAFETY: on success the proxy, else the factory, each with that reference.
+    let upgraded = unsafe { IDXGIFactory2::from_raw(raw) };
+    if result != 0 {
+        tracing::error!(result, "Streamline: slUpgradeInterface refused the factory; the swap chain is the system's and DLSS frame generation shows no frames of its own");
         return None;
     }
-    // SAFETY: the proxy's reference, now owned by us.
-    Some((unsafe { IDXGIFactory2::from_raw(raw) }, queue))
-}
-
-pub(crate) fn swap_chain_made(proxied: bool, error: Option<&windows::core::Error>) {
-    SWAP_CHAIN_PROXIED.store(proxied, Release);
-    if proxied {
-        tracing::info!(
-            buffers = buffers(),
-            "Streamline: swap chain created through Streamline factory & queue proxies"
-        );
-    } else {
-        tracing::warn!(
-            error = error.map(|e| e.to_string()).unwrap_or_default(),
-            "Streamline: proxied swap chain creation failed; falling back to plain swap chain (DLSS frame generation off)"
-        );
-    }
+    Some(upgraded)
 }
 
 fn token(api: &Api, frame: u64) -> Option<Token> {
-    // Streamline frame numbers are 32-bit and never 0.
     let index = (frame as u32).max(1);
     let mut token: Token = std::ptr::null();
     // SAFETY: the out pointer and the frame's number.
@@ -900,6 +798,7 @@ fn viewport() -> Viewport {
 
 /// Results other than success, said once each per call.
 fn said(call: &'static str, result: i32) {
+    use std::sync::Mutex;
     static SAID: Mutex<Vec<(&str, i32)>> = Mutex::new(Vec::new());
     if result == 0 {
         return;
@@ -919,9 +818,7 @@ pub(crate) fn reflex_mode(mode: u32) -> bool {
         base: Base::new(Guid(0xf03af81a, 0x6d0b, 0x4902, [0xa6, 0x51, 0xc4, 0x96, 0x5e, 0x21, 0x54, 0x34]), 1),
         mode,
         frame_limit_us: 0,
-        // Hooked console tick markers do not match native PC Reflex cadence;
-        // enabling marker optimization mis-paces Streamline DLSS-G presents.
-        use_markers_to_optimize: false,
+        use_markers_to_optimize: true,
         virtual_key: 0,
         id_thread: 0,
     };
@@ -971,17 +868,10 @@ pub(crate) struct Tag<'a> {
     pub extent: Extent,
 }
 
-/// Tags frame `frame`'s depth, motion vectors and (optionally) its HUD-less
-/// picture with `VALID_UNTIL_PRESENT` right before `Present`: the lists that
-/// wrote them were already submitted on the direct queue, and Streamline reads
-/// them directly at Present without an extra shadow-copy command list.
-pub(crate) fn tag_for_present(
-    frame: u64,
-    depth: Tag,
-    vectors: Tag,
-    hudless: Option<Tag>,
-    clear_hudless: bool,
-) -> bool {
+/// Tags frame `frame`'s depth, motion vectors and (if there is one) its
+/// HUD-less picture on `list`, which runs before its present: Streamline
+/// copies each there.
+pub(crate) fn tag(frame: u64, list: &ID3D12GraphicsCommandList, depth: Tag, vectors: Tag, hudless: Option<Tag>) -> bool {
     let Some(api) = api() else { return false };
     let Some(token) = token(api, frame) else { return false };
     let resource = |t: &Tag| {
@@ -1006,172 +896,164 @@ pub(crate) fn tag_for_present(
             reserved: 0,
         }
     };
-    let mut resources: Vec<(Resource, u32, Extent)> = vec![
-        (resource(&depth), BUFFER_DEPTH, depth.extent),
-        (resource(&vectors), BUFFER_MOTION_VECTORS, vectors.extent),
+    let mut inputs = [
+        Some((resource(&depth), BUFFER_DEPTH, depth.extent)),
+        Some((resource(&vectors), BUFFER_MOTION_VECTORS, vectors.extent)),
+        hudless.as_ref().map(|h| (resource(h), BUFFER_HUDLESS, h.extent)),
     ];
-    if let Some(h) = &hudless {
-        resources.push((resource(h), BUFFER_HUDLESS, h.extent));
-    }
-    let mut tags: Vec<ResourceTag> = resources
-        .iter_mut()
-        .map(|(r, kind, extent)| ResourceTag {
+    let mut tags = std::array::from_fn::<ResourceTag, 3, _>(|_| ResourceTag {
+        base: Base::new(Guid(0x4c6a5aad, 0xb445, 0x496c, [0x87, 0xff, 0x1a, 0xf3, 0x84, 0x5b, 0xe6, 0x53]), 1),
+        resource: std::ptr::null_mut(),
+        kind: 0,
+        lifecycle: ONLY_VALID_NOW,
+        extent: Extent::default(),
+    });
+    let mut count = 0usize;
+    for (r, kind, extent) in inputs.iter_mut().flatten() {
+        tags[count] = ResourceTag {
             base: Base::new(Guid(0x4c6a5aad, 0xb445, 0x496c, [0x87, 0xff, 0x1a, 0xf3, 0x84, 0x5b, 0xe6, 0x53]), 1),
             resource: r,
             kind: *kind,
-            lifecycle: VALID_UNTIL_PRESENT,
+            lifecycle: ONLY_VALID_NOW,
             extent: *extent,
-        })
-        .collect();
-    if hudless.is_none() && clear_hudless {
-        tags.push(ResourceTag {
-            base: Base::new(Guid(0x4c6a5aad, 0xb445, 0x496c, [0x87, 0xff, 0x1a, 0xf3, 0x84, 0x5b, 0xe6, 0x53]), 1),
-            resource: std::ptr::null_mut(),
-            kind: BUFFER_HUDLESS,
-            lifecycle: VALID_UNTIL_PRESENT,
-            extent: Extent::default(),
-        });
+        };
+        count += 1;
     }
     let viewport = viewport();
-    // SAFETY: tags of the SDK's layout over resources alive until Present;
-    // null command list as required for `VALID_UNTIL_PRESENT`.
-    let result = unsafe {
-        (api.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut())
-    };
+    // SAFETY: tags of the SDK's layout over stack resources alive for the call;
+    // an open list of ours.
+    let result = unsafe { (api.set_tag_for_frame)(token, &viewport, tags.as_ptr(), count as u32, list.as_raw()) };
     said("slSetTagForFrame", result);
     result == 0
 }
 
-/// Clears Streamline's tags on a menu/loading/untagged frame so stale inputs
-/// from an earlier frame are never reused.
-pub(crate) fn clear_tags(frame: u64, size: [u32; 2]) {
-    let Some(api) = api() else { return };
-    let Some(token) = token(api, frame) else { return };
-    let extent = Extent { top: 0, left: 0, width: size[0], height: size[1] };
-    let tags = [BUFFER_DEPTH, BUFFER_MOTION_VECTORS, BUFFER_HUDLESS].map(|kind| ResourceTag {
-        base: Base::new(Guid(0x4c6a5aad, 0xb445, 0x496c, [0x87, 0xff, 0x1a, 0xf3, 0x84, 0x5b, 0xe6, 0x53]), 1),
-        resource: std::ptr::null_mut(),
-        kind,
-        lifecycle: VALID_UNTIL_PRESENT,
-        extent,
-    });
-    let viewport = viewport();
-    // SAFETY: null resource tags with VALID_UNTIL_PRESENT.
-    unsafe {
-        (api.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut());
-    }
-}
+/// The DLSS-G options last given: 0 for none yet, else 1 + mode * 8 +
+/// frames generated.
+static GIVEN: AtomicU32 = AtomicU32::new(0);
+/// If Streamline rejected a higher requested `num_frames_to_generate` (e.g.
+/// 3x/4x on a card whose driver caps DLSS-G at 2x), remember the stepped-down
+/// maximum so we don't churn `slDLSSGSetOptions` on every present.
+static STEPPED_DOWN_MAX: AtomicU32 = AtomicU32::new(0);
 
-unsafe extern "C" fn present_error(error: *const i32) {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    // SAFETY: Streamline passes a pointer to the failing HRESULT/VkResult for the call.
-    let code = unsafe { error.as_ref() }.copied().unwrap_or(0);
-    ONCE.call_once(|| {
-        tracing::warn!(
-            hresult = format_args!("{:#x}", code as u32),
-            "Streamline: DLSS Frame Generation: a present failed"
-        );
-    });
+/// Hard ceiling recorded if `slDLSSGSetOptions` explicitly refused a higher
+/// requested frame count on this card/driver.
+pub(crate) fn stepped_down_max() -> Option<u32> {
+    let cap = STEPPED_DOWN_MAX.load(Relaxed);
+    (cap > 0).then_some(cap)
 }
-
-fn dlssg_options(on: bool, count: u32, size: [u32; 2], retain: bool) -> DlssgOptions {
-    DlssgOptions {
-        base: Base::new(Guid(0xfac5f1cb, 0x2dfd, 0x4f36, [0xa1, 0xe6, 0x3a, 0x9e, 0x86, 0x52, 0x56, 0xc5]), 5),
-        mode: u32::from(on),
-        num_frames_to_generate: count.max(1),
-        flags: if retain { RETAIN_RESOURCES_WHEN_OFF } else { 0 },
-        dynamic_res_width: 0,
-        dynamic_res_height: 0,
-        num_back_buffers: buffers(),
-        mvec_depth_width: 0,
-        mvec_depth_height: 0,
-        color_width: size[0],
-        color_height: size[1],
-        color_buffer_format: 0,
-        mvec_buffer_format: 0,
-        depth_buffer_format: 0,
-        hudless_buffer_format: 0,
-        ui_buffer_format: 0,
-        on_error_callback: present_error as *const c_void,
-        reserved15: 2,
-        queue_parallelism_mode: 0,
-        enable_user_interface_recomposition: 0,
-        dynamic_target_frame_rate: 0.0,
-    }
-}
-
-/// The DLSS-G options last given: `(on, count, back_buffer_size)`.
-static GIVEN: Mutex<Option<(bool, u32, [u32; 2])>> = Mutex::new(None);
 
 /// DLSS-G on (`count` frames generated to each of the title's) or off,
-/// for the presents after this; given only where it or the output size changes.
-/// Its resources are kept while it is off, so it comes back without a stall.
-/// Returns the actual active generated-frame count on success (`Some(0)` when off).
-pub(crate) fn dlssg(on: bool, count: u32, size: [u32; 2]) -> Option<u32> {
+/// for the presents after this; given only where it changes. Its resources
+/// are kept while it is off, so it comes back without a stall.
+/// Returns `Some(active_count)` on success (possibly stepped down to what the
+/// card supports), or `None` if Streamline refused even 1 generated frame.
+pub(crate) fn dlssg(on: bool, count: u32) -> Option<u32> {
     let api = api()?;
-    let target = (on, if on { count.max(1) } else { 0 }, size);
-    let mut given = GIVEN.lock().unwrap_or_else(|e| e.into_inner());
-    if *given == Some(target) {
-        return Some(target.1);
+    let requested = count.max(1);
+    let effective = if on {
+        let cap = STEPPED_DOWN_MAX.load(Relaxed);
+        if cap > 0 { requested.min(cap) } else { requested }
+    } else {
+        requested
+    };
+    let key = 1 + u32::from(on) * 8 + effective;
+    if GIVEN.load(Relaxed) == key {
+        return Some(effective);
     }
     let viewport = viewport();
-    let options = dlssg_options(on, count, size, true);
-    // SAFETY: options of the SDK's layout, alive for the call.
-    let result = unsafe { (api.dlssg_set_options)(&viewport, &options) };
-    if result == RESULT_OK || result == RESULT_WARN_OUT_OF_VRAM {
-        *given = Some(target);
-        tracing::debug!(on, count = target.1, size = ?size, buffers = buffers(), result, "Streamline: DLSS-G options given");
-        return Some(target.1);
-    }
-    said("slDLSSGSetOptions", result);
-    if on && count > 1 {
-        let fallback = dlssg_options(true, 1, size, true);
-        // SAFETY: fallback options of the SDK's layout, alive for the call.
-        let fallback_result = unsafe { (api.dlssg_set_options)(&viewport, &fallback) };
-        if fallback_result == RESULT_OK || fallback_result == RESULT_WARN_OUT_OF_VRAM {
-            tracing::warn!(
-                requested_times = count + 1,
-                fallback_times = 2,
-                result,
-                "Streamline: slDLSSGSetOptions stepped down generated frames"
-            );
-            *given = Some((true, 1, size));
-            return Some(1);
+    let mut try_count = effective;
+    loop {
+        let options = DlssgOptions {
+            base: Base::new(Guid(0xfac5f1cb, 0x2dfd, 0x4f36, [0xa1, 0xe6, 0x3a, 0x9e, 0x86, 0x52, 0x56, 0xc5]), 5),
+            mode: u32::from(on),
+            num_frames_to_generate: try_count,
+            flags: RETAIN_RESOURCES_WHEN_OFF,
+            dynamic_res_width: 0,
+            dynamic_res_height: 0,
+            num_back_buffers: 0,
+            mvec_depth_width: 0,
+            mvec_depth_height: 0,
+            color_width: 0,
+            color_height: 0,
+            color_buffer_format: 0,
+            mvec_buffer_format: 0,
+            depth_buffer_format: 0,
+            hudless_buffer_format: 0,
+            ui_buffer_format: 0,
+            on_error_callback: std::ptr::null(),
+            reserved15: 2,
+            queue_parallelism_mode: 0,
+            enable_user_interface_recomposition: 0,
+            dynamic_target_frame_rate: 0.0,
+        };
+        // SAFETY: options of the SDK's layout, alive for the call.
+        let result = unsafe { (api.dlssg_set_options)(&viewport, &options) };
+        if dlssg_result_ok(result) {
+            if on && try_count < requested {
+                STEPPED_DOWN_MAX.store(try_count, Relaxed);
+                tracing::info!(
+                    requested,
+                    active = try_count,
+                    "Streamline: stepped DLSS-G generated frame count down to what this card supports"
+                );
+            }
+            GIVEN.store(1 + u32::from(on) * 8 + try_count, Relaxed);
+            tracing::debug!(on, count = try_count, result, "Streamline: DLSS-G options given");
+            return Some(try_count);
         }
+        if on && try_count > 1 {
+            try_count -= 1;
+            continue;
+        }
+        said("slDLSSGSetOptions", result);
+        return None;
     }
-    None
 }
 
-/// Forces a clean off -> on `slDLSSGSetOptions` cycle regardless of `GIVEN`,
-/// recovering DLSS-G after window focus loss (Alt-Tab) or DWM occlusion.
-pub(crate) fn dlssg_rearm(count: u32, size: [u32; 2]) -> Option<u32> {
-    *GIVEN.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    let _ = dlssg(false, count, size);
-    *GIVEN.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    dlssg(true, count, size)
+/// Schedules a clean two-frame off -> on `slDLSSGSetOptions` cycle regardless
+/// of `GIVEN`, recovering DLSS-G after window focus loss (Alt-Tab) or stuck
+/// retries without calling `slDLSSGSetOptions` twice on the same frame (#227).
+///
+/// This frame calls `slDLSSGSetOptions(Off)` once and leaves `GIVEN` in the off
+/// state; the next present's `dlssg(true, count)` call sees `GIVEN != on` and
+/// re-enables DLSS-G cleanly on frame N+1.
+pub(crate) fn dlssg_rearm(count: u32) -> Option<u32> {
+    let requested = count.clamp(1, 3);
+    let cap = STEPPED_DOWN_MAX.load(Relaxed);
+    let effective = if cap > 0 { requested.min(cap) } else { requested };
+    GIVEN.store(0, Relaxed);
+    let _ = dlssg(false, 1);
+    Some(effective)
 }
 
-/// Called right before `ResizeBuffers`: turns DLSS-G off without retaining
-/// size-dependent resources so the next present cleanly re-initializes it.
+/// Turns DLSS-G off cleanly before `IDXGISwapChain::ResizeBuffers` so
+/// Streamline releases its swap-chain references before resize, and resets
+/// `GIVEN` so the next present re-applies options.
 pub(crate) fn resizing() {
-    if !live() {
+    if !active() {
         return;
     }
-    let Some(api) = api() else { return };
-    let mut given = GIVEN.lock().unwrap_or_else(|e| e.into_inner());
-    if given.is_some_and(|(on, _, _)| on) {
-        let options = dlssg_options(false, 1, [0, 0], false);
-        let viewport = viewport();
-        // SAFETY: options of the SDK's layout, alive for the call.
-        let _ = unsafe { (api.dlssg_set_options)(&viewport, &options) };
+    let _ = dlssg(false, 1);
+    GIVEN.store(0, Relaxed);
+}
+
+/// Whether Streamline reported DLSS-G VSync support (`is_vsync_support_available`):
+/// 0 unknown (not queried yet), 1 unsupported, 2 supported.
+static VSYNC_SUPPORTED: AtomicU32 = AtomicU32::new(0);
+
+/// Whether Streamline's `slDLSSGGetState` reported `is_vsync_support_available`.
+pub(crate) fn dlssg_vsync_supported() -> Option<bool> {
+    match VSYNC_SUPPORTED.load(Relaxed) {
+        1 => Some(false),
+        2 => Some(true),
+        _ => None,
     }
-    *given = None;
 }
 
 /// DLSS-G's state: its status bits (`DLSSGStatus`, 0 fine), the frames it
 /// presented to each of the title's since the last ask, and the most it
-/// can generate to one. Pass `probe_size` when probing initial capability.
-pub(crate) fn dlssg_state(probe_size: Option<[u32; 2]>) -> Option<(u32, u32, u32)> {
+/// can generate to one.
+pub(crate) fn dlssg_state() -> Option<(u32, u32, u32)> {
     let api = api()?;
     let mut state = DlssgState {
         base: Base::new(Guid(0xcc8ac8e1, 0xa179, 0x44f5, [0x97, 0xfa, 0xe7, 0x41, 0x12, 0xf9, 0xbc, 0x61]), 4),
@@ -1187,12 +1069,34 @@ pub(crate) fn dlssg_state(probe_size: Option<[u32; 2]>) -> Option<(u32, u32, u32
         is_dynamic_mfg_supported: 0,
     };
     let viewport = viewport();
-    let probe = probe_size.map(|size| dlssg_options(true, 1, size, true));
-    let options_ptr = probe.as_ref().map_or(std::ptr::null(), |o| o as *const DlssgOptions);
-    // SAFETY: a state of the SDK's layout for it to write; optional probe options.
-    let result = unsafe { (api.dlssg_get_state)(&viewport, &mut state, options_ptr) };
-    said("slDLSSGGetState", result);
-    (result == 0).then_some((state.status, state.num_frames_actually_presented, state.num_frames_to_generate_max))
+    // SAFETY: a state of the SDK's layout for it to write; no options.
+    let result = unsafe { (api.dlssg_get_state)(&viewport, &mut state, std::ptr::null()) };
+    if dlssg_result_ok(result) {
+        if result == RESULT_WARN_OUT_OF_VRAM {
+            static WARNED_VRAM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !WARNED_VRAM.swap(true, Relaxed) {
+                tracing::info!(
+                    estimated_vram_mb = state.estimated_vram_usage_in_bytes >> 20,
+                    status = format_args!("{:#x}", state.status),
+                    presented = state.num_frames_actually_presented,
+                    "Streamline: slDLSSGGetState returned eWarnOutOfVRAM (39); keeping DLSS-G active with reported state"
+                );
+            }
+        }
+        let vsync_ok = state.is_vsync_support_available != 0;
+        let encoded = if vsync_ok { 2 } else { 1 };
+        if VSYNC_SUPPORTED.swap(encoded, Relaxed) != encoded {
+            tracing::info!(
+                dlssg_vsync_supported = vsync_ok,
+                vsync_requested = crate::host::vsync_requested(),
+                "Streamline: DLSS-G VSync support reported"
+            );
+        }
+        Some((state.status, state.num_frames_actually_presented, state.num_frames_to_generate_max))
+    } else {
+        said("slDLSSGGetState", result);
+        None
+    }
 }
 
 #[cfg(test)]
@@ -1237,5 +1141,14 @@ mod tests {
     fn dlss_int8_ini_enables_the_package_frame_generation_when_asked() {
         let ini = dlss_int8_ini("Auto-INT8", "Mixed", true);
         assert!(ini.contains("[General]\nEnabled=1\n"), "{ini}");
+    }
+
+    #[test]
+    fn dlssg_result_accepts_ok_and_out_of_vram_warning() {
+        use super::{RESULT_OK, RESULT_WARN_OUT_OF_VRAM, dlssg_result_ok};
+        assert!(dlssg_result_ok(RESULT_OK));
+        assert!(dlssg_result_ok(RESULT_WARN_OUT_OF_VRAM));
+        assert!(!dlssg_result_ok(24)); // eErrorExceptionHandler
+        assert!(!dlssg_result_ok(1));
     }
 }

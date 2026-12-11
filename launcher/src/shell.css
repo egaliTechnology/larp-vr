@@ -54,6 +54,18 @@
   --accent-soft: color-mix(in srgb, var(--accent) 12%, transparent);
 }
 
+:root[lang="zh-CN"],
+:root[lang="zh-TW"] {
+  --font-sans: Archivo, "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "Microsoft JhengHei UI", system-ui, sans-serif;
+  --font-display: Archivo, "Segoe UI Variable Display", "Segoe UI", "Microsoft YaHei UI", "Microsoft JhengHei UI", system-ui, sans-serif;
+  --font-mono: "Cascadia Mono", "JetBrains Mono", Consolas, "Microsoft YaHei UI", monospace;
+}
+
+:root[lang="ko"] {
+  --font-sans: Archivo, "Segoe UI Variable Text", "Segoe UI", "Malgun Gothic", system-ui, sans-serif;
+  --font-display: Archivo, "Segoe UI Variable Display", "Segoe UI", "Malgun Gothic", system-ui, sans-serif;
+}
+
 html,
 body {
   font: 500 14px/1.45 var(--font-sans);

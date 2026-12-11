@@ -149,16 +149,12 @@ fn workers() -> &'static [Mutex<Sender<Job>>] {
                     .spawn(move || {
                         crate::modules::placement::console_float_mode();
                         use windows_sys::Win32::System::Threading::{
-                            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
-                            THREAD_PRIORITY_HIGHEST,
+                            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
                         };
-                        let prio = if std::thread::available_parallelism().map_or(8, |n| n.get()) <= 12 {
-                            THREAD_PRIORITY_ABOVE_NORMAL
-                        } else {
-                            THREAD_PRIORITY_HIGHEST
-                        };
+                        // Keep FFT convolution reverb at HIGHEST on all CPUs so
+                        // heavy render/thin threads never preempt audio DSP.
                         // SAFETY: this thread's own pseudo handle.
-                        unsafe { SetThreadPriority(GetCurrentThread(), prio) };
+                        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
                         while let Ok(job) = rx.recv() {
                             run(job);
                         }

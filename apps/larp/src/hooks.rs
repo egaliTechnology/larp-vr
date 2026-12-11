@@ -55,6 +55,11 @@ struct FenceDesc {
     compare: usize,
 }
 
+/// Safety-net `WaitOnAddress` timeout in `fence_wait_detour` (LarpCity #5602).
+/// `fence::set()` wakes waiters immediately via `WakeByAddressAll`, so 25 ms
+/// avoids 1 ms OS timer wakeups on every 16–35 ms GPU-bound frame.
+const FENCE_WAIT_TIMEOUT_MS: u32 = 25;
+
 fn fence_reached(observed: u64, expected: u64) -> bool {
     observed.wrapping_sub(expected) & 0x0080_0000_0000_0000 == 0
 }
@@ -108,7 +113,9 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
     }
     loop {
         // SAFETY: `addr` is an aligned live fence qword and `observed` is a local u64.
-        let woken = unsafe { larp_hle::wait_on_address(addr as *const c_void, (&raw const observed).cast(), 8, 1) };
+        let woken = unsafe {
+            larp_hle::wait_on_address(addr as *const c_void, (&raw const observed).cast(), 8, FENCE_WAIT_TIMEOUT_MS)
+        };
         observed = value.load(Ordering::Acquire);
         if observed == u64::MAX {
             return fallback();
@@ -362,18 +369,27 @@ pub fn capacities(blake3_hex: &str, base: usize) {
 /// other output (at 4K: two back buffers only); each is this layer's own
 /// footprint of an RGBA8 target (`larp_gpu` `resource.rs` `footprint`:
 /// 64 KiB tiles of 128x128). 3840x2160 0x4000000, 1920x1080 0x5200000,
-/// 2560x1440 0x5E00000, 1664x936 0x4E00000, 1280x720 0x4800000. Patched now where the run's size is known (the environment),
-/// else at the title's first settings apply, which names it and comes
-/// before the device is made.
+/// 2560x1440 0x5E00000, 1664x936 0x4E00000, 1280x720 0x4800000. Patched now where the run's size is known (the environment)
+/// and one the title lists ([`budget_now`]), else at the title's first
+/// settings apply, which settles it and comes before the device is made.
 // shortcut: two buffers a set (the title makes three with triple buffering
 // on) of four bytes a pixel, at the size asked for (the title takes the
 // nearest of its listed modes).
 fn backbuffer_budget(c: &larp_game::hooks::Capacities, base: usize) {
     let sites = c.backbuffer_budget;
-    if let Some((w, h)) = larp_hle::settings::output_size() {
+    if let Some((w, h)) = budget_now(larp_hle::settings::output_size()) {
         patch_backbuffer_budget(&sites, base, w, h);
     }
     larp_hle::settings::on_output(move |w, h| patch_backbuffer_budget(&sites, base, w, h));
+}
+
+/// The output size to budget for before the title runs: the environment's,
+/// when the title lists it. A size it does not list (16:10) is the run's
+/// only if `larp-ultrawide`'s any-resolution patches went in, which the
+/// first settings apply settles (`larp_hle::settings` `ui_layout`: the
+/// listed size inside it otherwise), so its budget waits for that.
+fn budget_now(output: Option<(u32, u32)>) -> Option<(u32, u32)> {
+    output.filter(|&(w, h)| larp_game::settings::title_lists(w, h))
 }
 
 /// The budget for a `w` x `h` output (`None` before the size is known).
@@ -382,8 +398,17 @@ fn backbuffer_budget_for(w: u32, h: u32) -> Option<u32> {
         return None;
     }
     let surface = |w: u32, h: u32| u64::from(w.div_ceil(128)) * u64::from(h.div_ceil(128)) * 0x10000;
-    // At 4K `ui_layout` turns the UI plane off: the output's set only.
-    let ui_plane = if (w, h) == (3840, 2160) { 0 } else { 2 * surface(3840, 2160) };
+    // At 4K `ui_layout` turns the UI plane off: the output's set only. Else
+    // it is 3840x2160, or, for a size the title does not list (16:10), up
+    // to larp-ultrawide's UI size (its Series S target); a block larger than
+    // the use is fine there, as its patches skip the leftover check
+    // (title+0x247AF2B).
+    let ui_plane = if (w, h) == (3840, 2160) {
+        0
+    } else {
+        let (ui_w, ui_h) = larp_game::settings::ui_plane(w, h);
+        2 * surface(ui_w, ui_h)
+    };
     u32::try_from((ui_plane + 2 * surface(w, h)).next_multiple_of(0x20_0000)).ok()
 }
 
@@ -2412,6 +2437,30 @@ pub fn first_person(blake3_hex: &str, base: usize) {
     }
 }
 
+/// From SAS CNF LARP LAUNCHER 1.4.2 (SASKOMANDO, GPL-3.0, 3c3ed03; via larpcity/larp #3362):
+/// removes the title's limit on the camera's turn between two frames, which
+/// made the motion vectors of fast turns far too short (`LARP_TURN_LIMIT=1`
+/// leaves the clamp in place). Call before the title runs.
+pub fn turn_limit(blake3_hex: &str, base: usize) {
+    let Some(l) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.turn_limit) else {
+        tracing::warn!("hook: none for this build (turn limit): the motion vectors of fast turns stay short");
+        return;
+    };
+    if larp_core::switch::on("LARP_TURN_LIMIT") {
+        tracing::info!("hook: the title's limit on the camera's turn between frames is left (LARP_TURN_LIMIT)");
+        return;
+    }
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
+    // code runs yet; the bytes are checked before they are changed.
+    match unsafe { larp_loader::patch(base + l.rva, l.old, l.new) } {
+        Ok(()) => tracing::info!("hook: motion vectors follow the camera through fast turns (title+{:#x})", l.rva),
+        Err(e) => tracing::warn!(
+            "hook: the turn limit at title+{:#x} not patched: {e}; the motion vectors of fast turns stay short",
+            l.rva
+        ),
+    }
+}
+
 /// Mip streaming's decisions as they were, for the diagnostics counts
 /// (`larp_gpu::texevents::mips`): add entry, eligible, lower caps,
 /// records' expiry, handle release, record init, owner band (the swap-in's
@@ -2893,7 +2942,19 @@ pub fn population(blake3_hex: &str, base: usize) {
 
 #[cfg(test)]
 mod backbuffer_budget_tests {
-    use super::backbuffer_budget_for;
+    use super::{backbuffer_budget_for, budget_now};
+
+    #[test]
+    fn only_listed_sizes_are_budgeted_before_the_title_runs() {
+        // Listed: the environment's size is the run's.
+        assert_eq!(budget_now(Some((1920, 1080))), Some((1920, 1080)));
+        assert_eq!(budget_now(Some((3840, 2160))), Some((3840, 2160)));
+        // 16:10: waits for the first settings apply, which takes 2560x1440
+        // when the any-resolution patches did not go in.
+        assert_eq!(budget_now(Some((2560, 1600))), None);
+        assert_eq!(budget_now(Some((3840, 2400))), None);
+        assert_eq!(budget_now(None), None);
+    }
 
     #[test]
     fn budgets_match_the_title_at_every_listed_output() {
@@ -2904,5 +2965,32 @@ mod backbuffer_budget_tests {
         assert_eq!(backbuffer_budget_for(1664, 936), Some(0x04E0_0000));
         assert_eq!(backbuffer_budget_for(1280, 720), Some(0x0480_0000));
         assert_eq!(backbuffer_budget_for(0, 0), None);
+    }
+
+    #[test]
+    fn budgets_at_16_10_hold_the_larger_ui_plane() {
+        // The output's two buffers and the UI plane's two at 3840x2400 (30x19 tiles of 64 KiB).
+        assert_eq!(backbuffer_budget_for(2560, 1600), Some(0x0680_0000));
+        assert_eq!(backbuffer_budget_for(1920, 1200), Some(0x05A0_0000));
+        assert_eq!(backbuffer_budget_for(3840, 2400), Some(0x0900_0000));
+    }
+
+    #[test]
+    fn the_ui_plane_is_the_size_larp_ultrawide_lays_the_ui_out_at() {
+        let def = larp_game::settings::SETTINGS
+            .iter()
+            .find(|s| s.key == "resolution")
+            .unwrap();
+        for c in def.choices {
+            let (w, h) = larp_game::settings::size_of(c.value);
+            if !larp_game::settings::title_lists(w, h) {
+                assert_eq!(
+                    larp_game::settings::ui_plane(w, h),
+                    larp_ultrawide::ui_size((w, h)),
+                    "{}",
+                    c.text
+                );
+            }
+        }
     }
 }

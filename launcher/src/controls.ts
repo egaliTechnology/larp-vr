@@ -82,17 +82,6 @@ export const launchFields: LaunchFieldMeta[] = [
     ],
   },
   {
-    key: 'rt',
-    label: 'Ray Tracing (Advanced)',
-    description:
-      'GTA VI requires hardware ray tracing for lighting. Turning RT Off is only for GPUs without DXR and causes broken lighting and blown-out bloom.',
-    control: 'segmented',
-    choices: [
-      ['hardware', 'Hardware'],
-      ['off', 'Off'],
-    ],
-  },
-  {
     key: 'useMfgUnlocker',
     label: 'Built-in MFG-Unlocker',
     description: 'Automatically unlocks native Streamline DLSS Frame Generation (2×–4×) on GeForce RTX 20/30/40 GPUs.',
@@ -102,6 +91,12 @@ export const launchFields: LaunchFieldMeta[] = [
     key: 'perfOverlay',
     label: 'Performance Overlay',
     description: 'Shows frame time, FPS, and VRAM usage on screen (toggle anytime with F9).',
+    control: 'toggle',
+  },
+  {
+    key: 'hidePipelineBanner',
+    label: 'Hide Compiling Pipelines Banner',
+    description: 'Hides the top-of-screen "Compiling pipelines" progress bar while keeping background pipeline compilation active.',
     control: 'toggle',
   },
   {
@@ -156,9 +151,55 @@ export const launchFields: LaunchFieldMeta[] = [
     control: 'toggle',
   },
   {
+    key: 'vsync',
+    label: 'VSync',
+    description: 'Locks presents to your display refresh (sync interval 1) to eliminate screen tearing, including with DLSS Frame Generation when supported by your driver.',
+    control: 'toggle',
+  },
+  {
+    key: 'gameLanguage',
+    label: 'Game Language',
+    description: 'Overrides the in-game text and subtitle language (LARP_GAME_LANGUAGE). Leave on System Default to match Windows.',
+    control: 'select',
+    choices: [
+      ['auto', 'System Default'],
+      ['en-US', 'English'],
+      ['fr-FR', 'Français'],
+      ['de-DE', 'Deutsch'],
+      ['it-IT', 'Italiano'],
+      ['es-ES', 'Español (España)'],
+      ['es-MX', 'Español (Latinoamérica)'],
+      ['pt-BR', 'Português (Brasil)'],
+      ['pt-PT', 'Português (Portugal)'],
+      ['ru-RU', 'Русский'],
+      ['pl-PL', 'Polski'],
+      ['ko-KR', '한국어'],
+      ['zh-CN', '简体中文'],
+      ['zh-TW', '繁體中文'],
+    ],
+  },
+  {
+    key: 'autoMinimize',
+    label: 'Minimize Launcher While Playing',
+    description: 'Minimizes the launcher window when the game starts and restores it on exit. Also prevents the launcher window from interfering with NVIDIA Instant Replay.',
+    control: 'toggle',
+  },
+  {
     key: 'skipIntro',
     label: 'Skip Intro Movies',
     description: 'Jumps straight past startup logos to the title screen.',
+    control: 'toggle',
+  },
+  {
+    key: 'weatherFix',
+    label: 'Dynamic Weather Fix (Experimental)',
+    description: 'Fixes stuck weather locks, seasonal schedule progression, and day-0 forecast wraparound (ported from sov87/larp-weather-fix). Off by default.',
+    control: 'toggle',
+  },
+  {
+    key: 'asyncCompute',
+    label: 'Async Compute Queue',
+    description: 'Runs compute workloads on a dedicated D3D12 compute queue for higher 1% lows. Turn Off if you experience GPU device-removed crashes on older drivers.',
     control: 'toggle',
   },
   {
@@ -220,6 +261,15 @@ export const launchFields: LaunchFieldMeta[] = [
     min: 1,
     placeholder: 'Default',
     unit: 'MB',
+  },
+  {
+    key: 'keptMipsMb',
+    label: 'Texture Retention Cache Budget',
+    description: 'Optional MiB cap (LARP_KEPT_MIPS_MB) for keeping streamed texture mips resident in VRAM. Leave blank for Auto (128–512 MiB); 16–32 GB GPUs can raise this (e.g. 1024–2048) to reduce re-uploads.',
+    control: 'integer',
+    min: 1,
+    placeholder: 'Auto',
+    unit: 'MiB',
   },
   {
     key: 'dstorageCacheGb',
@@ -368,10 +418,12 @@ export const graphicsTabFields: string[] = [
   'resolution',
   'ultrawide',
   'allowTearing',
+  'vsync',
   'frame_rate',
   'texture_detail',
   'gamma',
   'perfOverlay',
+  'hidePipelineBanner',
 ]
 
 /** DualSense options shown on the Controls page. */
@@ -406,17 +458,18 @@ export const upscalingTabFields: string[] = [
 ]
 
 /** Game & everyday paths tab (launch preference + core user directories). */
-export const gameTabLaunchFields: string[] = ['skipIntro']
+export const gameTabLaunchFields: string[] = ['gameLanguage', 'autoMinimize', 'skipIntro', 'weatherFix']
 export const gameTabPathKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir', 'cacheDir', 'bindings']
 
 /** Advanced tuning fields moved cleanly out of everyday tabs. */
 export const advancedEngineFields: string[] = [
-  'rt',
+  'asyncCompute',
   'lazyPipelines',
   'subrenderWorkers',
   'mipBias',
   'streamBudget',
   'cardBudget',
+  'keptMipsMb',
   'dstorageCacheGb',
   'scaling_mode',
   'taa',
@@ -431,15 +484,15 @@ export const advancedOverrideFields: string[] = ['mfgUnlocker', 'ultimateEdition
 export const friendlyDescriptions: Record<string, string> = {
   display_mode: 'Borderless fills the whole monitor with Direct Flip and instant Alt+Tab (default). Windowed uses a standard movable frame. Alt+Enter toggles anytime.',
   hdr: 'HDR10 output (BT.2020 PQ). Requires Windows HDR enabled on an HDR display; falls back cleanly to SDR otherwise (applies on next launch).',
-  resolution: 'Output display resolution.',
+  resolution: 'Output display resolution. 16:10 sizes (2560×1600, 1920×1200, ...) turn on the bundled any-resolution patches (VI-Ultrawide) automatically; uw-options.ini is not used with them.',
   frame_rate: 'Target frame-rate cap. Leave Auto or pick 60 for smooth pacing.',
-  upscaler: 'Render at a lower internal resolution and reconstruct cleanly with DLSS or FSR.',
+  upscaler: 'Render at a lower internal resolution and reconstruct cleanly with DLSS, FSR, or XeSS.',
   upscaler_mode: 'Higher quality renders more native pixels; Performance gives more FPS. Native / DLAA renders at full resolution for the best image (Series X only, needs the most VRAM).',
   ray_reconstruction: 'Replaces built-in spatial RT denoisers with NVIDIA DLSS Ray Reconstruction (Preset F). Requires nvngx_dlssd.dll in Runtimes.',
   upscaler_sharpening: 'Post-upscale sharpening strength (HDR-safe AMD RCAS/CAS for DLSS, built-in RCAS for FSR).',
   upscaler_sharpener: 'DLSS sharpening filter: RCAS prevents halos and damps RT grain (default); CAS adds extra micro-contrast pop.',
-  frame_generation: 'Inserts generated frames between rendered frames for smoother motion.',
-  frame_generator: 'DLSS uses NVIDIA Streamline (highest image quality); FSR works on any GPU.',
+  frame_generation: 'Inserts generated frames between rendered frames for smoother motion (FSR is 2×; XeSS is 2× on NVIDIA/AMD and up to 4× on Intel Arc).',
+  frame_generator: 'DLSS uses NVIDIA Streamline (2×–4×); FSR works on any GPU (2×); XeSS runs at 2× on NVIDIA/AMD and 2×–4× on Intel Arc.',
   reflex: 'Reduces input latency, especially helpful with DLSS Frame Generation.',
   texture_detail: 'Lowering texture detail saves VRAM on 8 GB GPUs.',
   motion_blur: 'Camera and object motion blur.',
@@ -458,6 +511,8 @@ export interface SegmentedOption {
   value: string
   label: string
   matches?: string[]
+  disabled?: boolean
+  title?: string
 }
 
 export const segmentedTitleControls: Record<string, SegmentedOption[]> = {

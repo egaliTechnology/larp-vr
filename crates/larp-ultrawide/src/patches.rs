@@ -204,7 +204,7 @@ fn pool_px(o: &Options) -> Option<u64> {
 
 /// Resolution and aspect: preset table, pool assert, UI composite projection, default viewport, in-game screen
 /// rectangle, camera aspect (3D and cutscenes), FOV aspect factor.
-fn resolution((rx, ry): (u32, u32), (uw, uh): (u32, u32), pool_px: Option<u64>, read: Read) -> Option<Vec<Patch>> {
+fn resolution((rx, ry): (u32, u32), (uw, uh): (u32, u32), pool_px: Option<u64>, hosted: bool, read: Read) -> Option<Vec<Patch>> {
     let (w, h) = (rx as f64, ry as f64);
     let mut p: Vec<Patch> = Vec::new();
     for i in 0..5usize {
@@ -232,30 +232,35 @@ fn resolution((rx, ry): (u32, u32), (uw, uh): (u32, u32), pool_px: Option<u64>, 
     // 4K output at 2/3; past that grow it with the pixel count (7680x4320: a 59 MB target failed in it, int3 at
     // +0x2219650; 3440x1440 rendered natively failed there too).
     let heap = |row: usize| 0x6186250 + row + 8 + 2 * 8;
-    let x_cur = read(heap(0x50), 8)?;
-    let mut x_size = u64::from_le_bytes(x_cur[..].try_into().unwrap());
-    if let Some(px) = pool_px {
-        // Its allocator keeps the size in 32 bits (+0x554f6d3), so stay under 4 GB (8796 MB wrapped to 604 MB).
-        x_size = ((x_size * px / (3840 * 2160) + 0xfffff) & !0xfffff).min(0xfff0_0000);
-        p.push((heap(0x50), x_cur, x_size.to_le_bytes().to_vec()));
-        // Even 4 GB is not enough for native 8K (VICTORY_RENDER_SCALE=1). The target allocator (+0x193e1df) can take
-        // title memory directly (+0x5f3fcc0) and only falls back to that heap when the call fails; the game picks
-        // that path per resource (flag 0x40, [rsi+0x45] bit 4) and frees by the heap bit it sets (+0x193e274), so
-        // send every target there first.
-        p.push((0x193e1e3, hex("7514"), hex("eb14")));
-        p.push((0x193e202, hex("742c"), hex("9090")));
-        // The second pool (in 64 KB pages) grows in memory_only: its page array has to move first.
-    }
-    // Series S (row 0: 1277 MB) runs out at any custom output with the 4K-proportion UI (2560x1080: a 2 MB target, int3
-    // at +0x2219650); give it what Series X gets.
-    let s_cur = read(heap(0), 8)?;
-    if u64::from_le_bytes(s_cur[..].try_into().unwrap()) < x_size {
-        p.push((heap(0), s_cur, x_size.to_le_bytes().to_vec()));
-    }
-    // Its page pool too (+0x1d488ac `mov eax, 0x1290`: 297 MB; 2560x1080 needed 316 MB, int3 at +0x2473e88): Series X's
-    // count fits the stock page array. Past 4K memory_only rewrites the whole block for both consoles.
-    if pool_px.is_none() && read(0x1d488ac, 5) == Some(hex("b890120000")) {
-        p.push((0x1d488ac, hex("b890120000"), hex("b8602c0000")));
+    // VODKA (`hosted`): its own capacities patch these heap rows, the page pool's count and the back buffers' block from
+    // the output it was given, at sites it checks against the stock bytes; patching them here first would make those
+    // checks fail and leave the smaller sizes. Only the resolution, aspect and UI patches below are made then.
+    if !hosted {
+        let x_cur = read(heap(0x50), 8)?;
+        let mut x_size = u64::from_le_bytes(x_cur[..].try_into().unwrap());
+        if let Some(px) = pool_px {
+            // Its allocator keeps the size in 32 bits (+0x554f6d3), so stay under 4 GB (8796 MB wrapped to 604 MB).
+            x_size = ((x_size * px / (3840 * 2160) + 0xfffff) & !0xfffff).min(0xfff0_0000);
+            p.push((heap(0x50), x_cur, x_size.to_le_bytes().to_vec()));
+            // Even 4 GB is not enough for native 8K (VICTORY_RENDER_SCALE=1). The target allocator (+0x193e1df) can take
+            // title memory directly (+0x5f3fcc0) and only falls back to that heap when the call fails; the game picks
+            // that path per resource (flag 0x40, [rsi+0x45] bit 4) and frees by the heap bit it sets (+0x193e274), so
+            // send every target there first.
+            p.push((0x193e1e3, hex("7514"), hex("eb14")));
+            p.push((0x193e202, hex("742c"), hex("9090")));
+            // The second pool (in 64 KB pages) grows in memory_only: its page array has to move first.
+        }
+        // Series S (row 0: 1277 MB) runs out at any custom output with the 4K-proportion UI (2560x1080: a 2 MB target, int3
+        // at +0x2219650); give it what Series X gets.
+        let s_cur = read(heap(0), 8)?;
+        if u64::from_le_bytes(s_cur[..].try_into().unwrap()) < x_size {
+            p.push((heap(0), s_cur, x_size.to_le_bytes().to_vec()));
+        }
+        // Its page pool too (+0x1d488ac `mov eax, 0x1290`: 297 MB; 2560x1080 needed 316 MB, int3 at +0x2473e88): Series X's
+        // count fits the stock page array. Past 4K memory_only rewrites the whole block for both consoles.
+        if pool_px.is_none() && read(0x1d488ac, 5) == Some(hex("b890120000")) {
+            p.push((0x1d488ac, hex("b890120000"), hex("b8602c0000")));
+        }
     }
     // Series S upscales with FSR4 (type 7, chosen at +0x7e93f0 when capability bit 0x40 is set), which only ships
     // 1920x1080 tables: any other output logs "maxUpscaleSize must be 1920x1080" and divides by zero at +0x28f03e8.
@@ -268,26 +273,29 @@ fn resolution((rx, ry): (u32, u32), (uw, uh): (u32, u32), pool_px: Option<u64>, 
     p.push((0x1de411f, hex("490f44c7490f44f6"), hex("4c89f8904c89f690")));
     // Series S (eax) also keeps its UI plane's two buffers there (UI size; 5120x2160 at 2560x1080 failed in 82 MB).
     // Targets are padded (a 3440x1440 one takes 3456x1536): 8 bytes/px ran out at 3440x1440, so 12.
-    let mut pool_s = (((rx as u64 * ry as u64 + uw as u64 * uh as u64) * 12 + 0x200000 + 0xffff) & !0xffff).max(0x5200000) as u32;
-    let mut pool_x = if pool > 0x4000000 { pool.max(0x5200000) } else { 0x4000000 };
-    // A fork may have sized these already (Dar***'s Series X 1440 output: 94 MB): take its `mov eax/ecx` as the
-    // expected bytes and never shrink either pool. A grown Series X pool also holds the UI plane's two buffers, as
-    // Series S's does (2560x1080 with its 5120x2160 UI: int3 at +0x56a2afd in 94 MB), so size it by the same rule.
-    let cur_pool = read(0x247ad45, 10)?;
-    let expected_pool = if cur_pool[0] == 0xb8 && cur_pool[5] == 0xb9 {
-        let cur_x = u32::from_le_bytes(cur_pool[6..10].try_into().unwrap());
-        pool_s = pool_s.max(u32::from_le_bytes(cur_pool[1..5].try_into().unwrap()));
-        pool_x = pool_x.max(cur_x);
-        if cur_x > 0x4000000 {
-            pool_x = pool_x.max(pool_s);
+    // VODKA (`hosted`) sizes this block itself (apps/larp hooks' backbuffer_budget).
+    if !hosted {
+        let mut pool_s = (((rx as u64 * ry as u64 + uw as u64 * uh as u64) * 12 + 0x200000 + 0xffff) & !0xffff).max(0x5200000) as u32;
+        let mut pool_x = if pool > 0x4000000 { pool.max(0x5200000) } else { 0x4000000 };
+        // A fork may have sized these already (Dar***'s Series X 1440 output: 94 MB): take its `mov eax/ecx` as the
+        // expected bytes and never shrink either pool. A grown Series X pool also holds the UI plane's two buffers, as
+        // Series S's does (2560x1080 with its 5120x2160 UI: int3 at +0x56a2afd in 94 MB), so size it by the same rule.
+        let cur_pool = read(0x247ad45, 10)?;
+        let expected_pool = if cur_pool[0] == 0xb8 && cur_pool[5] == 0xb9 {
+            let cur_x = u32::from_le_bytes(cur_pool[6..10].try_into().unwrap());
+            pool_s = pool_s.max(u32::from_le_bytes(cur_pool[1..5].try_into().unwrap()));
+            pool_x = pool_x.max(cur_x);
+            if cur_x > 0x4000000 {
+                pool_x = pool_x.max(pool_s);
+            }
+            cur_pool
+        } else {
+            hex("b800002005b900000004")
+        };
+        let new_pool = [&[0xb8], &pool_s.to_le_bytes()[..], &[0xb9], &pool_x.to_le_bytes()[..]].concat();
+        if new_pool != expected_pool {
+            p.push((0x247ad45, expected_pool, new_pool));
         }
-        cur_pool
-    } else {
-        hex("b800002005b900000004")
-    };
-    let new_pool = [&[0xb8], &pool_s.to_le_bytes()[..], &[0xb9], &pool_x.to_le_bytes()[..]].concat();
-    if new_pool != expected_pool {
-        p.push((0x247ad45, expected_pool, new_pool));
     }
     let cave = ui_cave(w, h);
     p.push((CAVE, vec![0xcc; cave.len()], cave));
@@ -832,11 +840,17 @@ fn disable_fsr_4k(read: Read, restore_cmov: bool) -> Vec<Patch> {
     p
 }
 
+/// The UI size (the output times hud_k), or None without a resolution.
+pub fn ui_size(o: &Options) -> Option<(u32, u32)> {
+    let res = o.res?;
+    Some(hud_k(o).map_or(res, |k| ((res.0 as f64 * k).round() as u32, (res.1 as f64 * k).round() as u32)))
+}
+
 pub fn patch_list(o: &Options, read: Read) -> Result<Vec<Patch>, Vec<usize>> {
     let mut p = Vec::new();
     if let Some(res) = o.res {
-        let ui = hud_k(o).map_or(res, |k| ((res.0 as f64 * k).round() as u32, (res.1 as f64 * k).round() as u32));
-        p.extend(resolution(res, ui, pool_px(o), read).ok_or_else(Vec::new)?);
+        let ui = ui_size(o).unwrap_or(res);
+        p.extend(resolution(res, ui, pool_px(o), o.hosted, read).ok_or_else(Vec::new)?);
     }
     if let Some(scale) = o.fov {
         p.extend(fov(scale, read).ok_or_else(Vec::new)?);
@@ -990,6 +1004,65 @@ fn peek(addr: usize, n: usize) -> Option<Vec<u8>> {
     let ok = unsafe { ReadProcessMemory(-1isize as *mut c_void, addr as *const c_void, v.as_mut_ptr().cast(), n, &mut got) };
     (ok != 0 && got == n).then_some(v)
 }
+
+/// VODKA: whether the patcher's writes may still land, for a host that has to size memory from the outcome
+/// ([`settle`]). The patcher claims it before its first write; a host that settles first closes it.
+pub(crate) struct Gate(std::sync::atomic::AtomicU8);
+
+impl Gate {
+    const OPEN: u8 = 0;
+    const WRITING: u8 = 1;
+    const IN: u8 = 2;
+    const CLOSED: u8 = 3;
+
+    pub(crate) const fn new() -> Self {
+        Self(std::sync::atomic::AtomicU8::new(Self::OPEN))
+    }
+
+    /// The patcher, before its first write: false once the gate is closed (write nothing).
+    pub(crate) fn begin(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        self.0
+            .compare_exchange(
+                Self::OPEN,
+                Self::WRITING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    /// The patcher, after its last write.
+    pub(crate) fn finish(&self) {
+        self.0.store(Self::IN, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn closed(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Acquire) == Self::CLOSED
+    }
+
+    /// The host: true when every patch of the list is in (waiting while they are being written); false, and the
+    /// gate closed for good, when none is.
+    pub(crate) fn settle(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        loop {
+            match self.0.compare_exchange(
+                Self::OPEN,
+                Self::CLOSED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return false,
+                Err(Self::WRITING) => std::thread::yield_now(),
+                Err(state) => return state == Self::IN,
+            }
+        }
+    }
+}
+
+/// The gate of this process's patcher.
+pub(crate) static GATE: Gate = Gate::new();
+
 pub fn memory_patcher(o: Options) {
     let start = std::time::Instant::now();
     // VODKA: built into vodka.exe, whose own image is large enough to look like a candidate; skip it.
@@ -1000,6 +1073,10 @@ pub fn memory_patcher(o: Options) {
     let mut bad: Vec<usize> = vec![]; // differing offsets
     // 30 min: a fork may prepare thousands of pipelines before it maps the game (VIctory-xmem: 8 min)
     while start.elapsed() < std::time::Duration::from_secs(1800) {
+        if GATE.closed() {
+            eprintln!("uw: the host went on without the patches; none made");
+            return;
+        }
         let mut addr = 0x10000usize;
         let mut m = Mbi { base: 0, alloc: 0, ap: 0, _p1: 0, size: 0, state: 0, protect: 0, ty: 0, _p2: 0 };
         while addr < 0x7fff_ffff_0000 && unsafe { VirtualQuery(addr as *const c_void, &mut m, size_of::<Mbi>()) } != 0 {
@@ -1023,7 +1100,8 @@ pub fn memory_patcher(o: Options) {
                     if hud_mem.is_none() { eprintln!("uw: no memory near the game for the HUD scale"); }
                 }
                 let hud_at = hud_mem.filter(|h| h.0 == base).map(|h| h.1 - base);
-                if !pages_tried && pool_px(&o).is_some() && read(0x1d488b1, 5) == Some(hex("be602c0000")) {
+                // VODKA (`hosted`) grows the page pool itself.
+                if !pages_tried && !o.hosted && pool_px(&o).is_some() && read(0x1d488b1, 5) == Some(hex("be602c0000")) {
                     pages_tried = true;
                     pages_mem = alloc_near(base, &read, PAGES_MEM).map(|m| (base, m));
                     if pages_mem.is_none() { eprintln!("uw: no memory near the game for the page pool"); }
@@ -1040,10 +1118,15 @@ pub fn memory_patcher(o: Options) {
                 });
                 if let Err(b) = &list && !b.is_empty() { bad = b.clone() }
                 if let Ok(list) = list {
-                    tiles::GAME.store(base, std::sync::atomic::Ordering::Relaxed);
                     if o.disable_upscaling == DisableUpscaling::Full && list.iter().any(|(at, _, _)| *at == 0x007e_9421 || *at == 0x028e_f69a) {
                         eprintln!("uw: disable_upscaling = full: disabled active FSR_4K/upscaler patch in memory");
                     }
+                    // VODKA: nothing between begin and finish but the writes (a host settling waits for finish).
+                    if !GATE.begin() {
+                        eprintln!("uw: the host went on without the patches; none made");
+                        return;
+                    }
+                    tiles::GAME.store(base, std::sync::atomic::Ordering::Relaxed);
                     for (at, _, new) in &list {
                         let mut old = 0u32;
                         unsafe {
@@ -1052,6 +1135,7 @@ pub fn memory_patcher(o: Options) {
                             VirtualProtect((base + at) as *mut c_void, new.len(), old, &mut old);
                         }
                     }
+                    GATE.finish();
                     eprintln!("uw: patched the game in memory at {base:#x} ({} patches)", list.len());
                     return;
                 }
@@ -1070,6 +1154,35 @@ pub fn memory_patcher(o: Options) {
 
 #[cfg(test)]
 mod tests {
+    use super::Gate;
+
+    #[test]
+    fn the_gate_answers_what_went_in_and_stops_late_patches() {
+        // Settled before the patcher wrote: no patches, and none later.
+        let g = Gate::new();
+        assert!(!g.settle());
+        assert!(g.closed());
+        assert!(!g.begin());
+        assert!(!g.settle());
+        // Settled after every write: in.
+        let g = Gate::new();
+        assert!(g.begin());
+        g.finish();
+        assert!(g.settle());
+        assert!(!g.closed());
+        // Settled mid-write: waits for the last write, then in.
+        let g = std::sync::Arc::new(Gate::new());
+        assert!(g.begin());
+        let host = std::thread::spawn({
+            let g = g.clone();
+            move || g.settle()
+        });
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(!host.is_finished());
+        g.finish();
+        assert!(host.join().unwrap());
+    }
+
     #[test]
     fn game_version_is_read_from_the_header_and_the_config() {
         let mut img = vec![0u8; 0x200];
@@ -1242,7 +1355,7 @@ mod pool_tests {
     fn pool_after(cur: &str) -> Option<Vec<u8>> {
         let cur = super::hex(cur);
         let read = |at: usize, n: usize| Some(if at == 0x247ad45 { cur.clone() } else { vec![0; n] });
-        let p = super::resolution((2560, 1080), (5120, 2160), None, &read)?;
+        let p = super::resolution((2560, 1080), (5120, 2160), None, false, &read)?;
         p.into_iter().find(|x| x.0 == 0x247ad45).map(|x| x.2)
     }
 
@@ -1255,6 +1368,28 @@ mod pool_tests {
         assert!(s > 0x5e00000 && x == s, "{s:#x} {x:#x}");
         // Stock Series X (64 MB, UI plane elsewhere) stays as it was.
         assert_eq!(pool_after("b800002005b900000004").unwrap()[6..], 0x4000000u32.to_le_bytes());
+    }
+
+    #[test]
+    fn hosted_leaves_the_capacities_to_vodka() {
+        // Stock bytes at every capacity site, so an unhosted run would patch them all.
+        let read = |at: usize, n: usize| {
+            Some(match at {
+                0x247ad45 => super::hex("b800002005b900000004"),
+                0x1d488ac => super::hex("b890120000"),
+                _ => vec![0; n],
+            })
+        };
+        let heaps = [0x6186250 + 8 + 16, 0x6186250 + 0x50 + 8 + 16];
+        let capacity = |at: usize| at == 0x247ad45 || at == 0x1d488ac || at == 0x193e1e3 || at == 0x193e202 || heaps.contains(&at);
+        // 3840x2400 at 2/3 is past 4K's pixels: pool_px is Some, as for the heaviest 16:10 choice.
+        let px = Some(3840 * 2400);
+        let unhosted = super::resolution((3840, 2400), (3840, 2400), px, false, &read).unwrap();
+        assert!(unhosted.iter().any(|p| capacity(p.0)));
+        let hosted = super::resolution((3840, 2400), (3840, 2400), px, true, &read).unwrap();
+        assert!(!hosted.iter().any(|p| capacity(p.0)), "{:x?}", hosted.iter().map(|p| p.0).collect::<Vec<_>>());
+        // The resolution and aspect patches are still made.
+        assert!(hosted.iter().any(|p| p.0 == 0x224352b) && hosted.iter().any(|p| p.0 == super::FALLBACK));
     }
 }
 

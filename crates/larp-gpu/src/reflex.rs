@@ -151,6 +151,13 @@ pub fn set(mode: Mode) {
 /// For the settings menu: how the mode stands now.
 pub fn status() -> String {
     let wanted = WANTED.load(Relaxed);
+    if crate::xefg::on() && !reflex_with_xefg() {
+        return if wanted != Mode::Off as u8 {
+            "Paused while XeSS frame generation uses Intel XeLL.".to_owned()
+        } else {
+            String::new()
+        };
+    }
     if GIVEN.load(Relaxed) != wanted {
         return "Given to the driver at the title's next frame.".to_owned();
     }
@@ -159,6 +166,14 @@ pub fn status() -> String {
         _ if wanted != Mode::Off as u8 && !ACTIVE.load(Relaxed) => "The driver refused the mode.".to_owned(),
         _ => String::new(),
     }
+}
+
+/// `LARP_REFLEX_WITH_XEFG=1` overrides the automatic pause of NVAPI Reflex while
+/// Intel XeSS Frame Generation (which runs its own XeLL pacer and doubles DXGI
+/// presents) is active.
+fn reflex_with_xefg() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_REFLEX_WITH_XEFG").is_some_and(|v| v == "1"))
 }
 
 /// Where the calls go: Streamline's where it is set up
@@ -170,11 +185,25 @@ enum Backend {
     Streamline,
 }
 
-/// Effective Reflex mode: NVIDIA DLSS Frame Generation through Streamline
-/// requires Reflex to be active, so promote `Off` to `On` while DLSS FG is
-/// enabled.
+/// Effective Reflex mode:
+/// - While Intel XeSS FG is active (running its own XeLL pacer on a proxy swap
+///   chain), pause raw NVAPI Reflex so the two sleepers do not fight over
+///   mismatched DXGI present counts (#224).
+/// - While NVIDIA DLSS Frame Generation through Streamline is enabled, promote
+///   `Off` to `On` because DLSS-G requires Reflex.
 fn wanted_now() -> u8 {
     let wanted = WANTED.load(Relaxed);
+    if crate::xefg::on() && !reflex_with_xefg() {
+        if wanted != Mode::Off as u8 {
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Relaxed) {
+                tracing::info!(
+                    "Reflex: paused while XeSS frame generation uses Intel XeLL (set LARP_REFLEX_WITH_XEFG=1 to force both)"
+                );
+            }
+        }
+        return Mode::Off as u8;
+    }
     if wanted == Mode::Off as u8 && crate::streamline::active() && crate::dlssfg::dlss_wanted() {
         Mode::On as u8
     } else {

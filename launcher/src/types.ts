@@ -1,4 +1,17 @@
 export type Values = Record<string, string>
+export type Language =
+  | 'en'
+  | 'zh-CN'
+  | 'zh-TW'
+  | 'es'
+  | 'pt-BR'
+  | 'fr'
+  | 'de'
+  | 'ru'
+  | 'it'
+  | 'pl'
+  | 'tr'
+  | 'ko'
 export type Tab = 'Play' | 'Setup' | 'Settings' | 'Runtimes' | 'Console'
 export type ProcessKind = 'play' | 'shaders' | 'profile'
 export type SettingsTab = 'graphics' | 'upscaling' | 'keybinds' | 'game' | 'advanced'
@@ -24,6 +37,7 @@ export interface LaunchOptions {
   skipIntro: boolean
   streamBudget: number | null
   cardBudget: number | null
+  keptMipsMb: number | null
   ultimateEdition: boolean
   viceCityPack: boolean
   dlssPreset: string
@@ -33,8 +47,14 @@ export interface LaunchOptions {
   subrenderWorkers: number
   lazyPipelines: boolean
   perfOverlay: boolean
+  hidePipelineBanner: boolean
+  autoMinimize: boolean
+  gameLanguage: string
   ultrawide: boolean
   allowTearing: boolean
+  vsync: boolean
+  asyncCompute: boolean
+  weatherFix: boolean
   dsTriggers: boolean
   dsTriggerStrength: string
   dsLightbar: string
@@ -53,6 +73,7 @@ export interface Config {
   paths: Paths
   launch: LaunchOptions
   theme: Theme
+  language: Language
 }
 
 export interface Definition {
