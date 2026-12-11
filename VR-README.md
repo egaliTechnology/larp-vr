@@ -9,7 +9,7 @@ A standalone PCVR (**OpenXR 1.0 + DirectX 12**) stereoscopic VR mod for GTA VI o
 ## Quick Start (Standalone — Only the GTA VI Dump Needed)
 
 1. Start your PCVR runtime (**SteamVR**, **Virtual Desktop / VDXR**, **Meta/Oculus**, etc.) and connect your headset.
-2. Download and extract **`larp-vr-v0.7.0-standalone-win64.zip`** from the [Releases](../../releases) page to any writable folder (you do **not** need to install LarpCity/VODKA or download DLSS DLLs separately).
+2. Download and extract **`larp-vr-v0.8.0-standalone-win64.zip`** from the [Releases](../../releases) page to any writable folder (you do **not** need to install LarpCity/VODKA or download DLSS DLLs separately).
 3. Double-click **`Launch-VR.cmd`** (or drag and drop your GTA VI `Game` folder onto it).
    - If placed next to your `Game\` folder, it launches immediately.
    - Otherwise, paste the path to your `Game` folder (or `game_scarlett_master.exe`) once — `Launch-VR.cmd` saves it automatically to `game_path.txt` and `%LOCALAPPDATA%\larp\game_path.txt` for 1-click launches going forward.
@@ -32,6 +32,9 @@ A standalone PCVR (**OpenXR 1.0 + DirectX 12**) stereoscopic VR mod for GTA VI o
 - **Smooth VR DLSS Frame Generation** — Per-eye GPU-fence-anchored pacing and bit-exact eye tagging; selecting DLSS-FG in `F10 → VR` automatically enables DLSS Frame Generation in the main Picture settings.
 - **Clean Ray Tracing Off Mode** — Skips BVH/TLAS builds and binds an empty TLAS with zero stale or overlaid textures.
 - **First-Person Head Tracking & Vehicle Turn Follow** — Direct 1:1 head tracking with horizon stabilization and vehicle-turn view following in first person.
+- **Per-Eye DLSS-SR & Pass-1 Stereo RT Reuse** — Independent per-eye DLSS-SR temporal histories with motion-vector reprojection in Synced Sequential Stereo, plus Pass-1 RT GI/shadow/reflection reuse to stop stereo shadow jumping and boost Full RT performance.
+- **OpenXR Controller Haptics & Configurable D-Pad Modifier** — Full stereo rumble forwarding to VR controllers (`F10 → VR → D-Pad Modifier` chooses between `Thumbrest`, `A + B Touch`, or `Both`).
+- **HMD-Matched 1.08:1 Resolutions & Console Profile Toggle** — Dedicated 1.08:1 headset aspect-ratio ladder (default `2688×2496`), adaptive One-Euro micro-jitter smoothing, and `Xbox Series X / Series S` profile toggle.
 - **VR Performance Overlay (`F9`) & Quality-of-Life** — Translucent centered VR performance HUD (with accurate Frame Gen FPS), **Time of Day** toggle (Morning / Afternoon / Evening / Night), persistent `vr_settings.ini`, and optional No-Nudity filter.
 
 ---

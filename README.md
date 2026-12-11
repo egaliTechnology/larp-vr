@@ -9,7 +9,7 @@ A standalone PCVR (**OpenXR 1.0 + DirectX 12**) stereoscopic VR mod for GTA VI o
 ## Quick Start (Standalone — Only the GTA VI Dump Needed)
 
 1. Start your PCVR runtime (**SteamVR**, **Virtual Desktop / VDXR**, **Meta/Oculus**, etc.) and connect your headset.
-2. Download and extract **`larp-vr-v0.7.0-standalone-win64.zip`** from the [Releases](https://github.com/egaliTechnology/larp-vr/releases) page to any writable folder.
+2. Download and extract **`larp-vr-v0.8.0-standalone-win64.zip`** from the [Releases](https://github.com/egaliTechnology/larp-vr/releases) page to any writable folder.
    - No separate LarpCity/VODKA install is required.
    - No manual DLSS DLL downloads are required — all DLSS / DLSS-FG / DLSS-RR / DLSS-NR files are pre-bundled.
 3. Double-click **`Launch-VR.cmd`** (or drag and drop your GTA VI `Game` folder onto it).
@@ -29,6 +29,9 @@ A standalone PCVR (**OpenXR 1.0 + DirectX 12**) stereoscopic VR mod for GTA VI o
   - **Post-Tonemap DLSS 5 Neural Rendering (DLSS-NR)** — runs on the display-referred, HUDless sRGB buffer for accurate colors, eye-tracked foveation, and sharp untouched UI.
 - **Smooth VR DLSS Frame Generation** — Per-eye GPU-fence-anchored pacing and bit-exact eye tagging; selecting DLSS-FG in `F10 → VR` automatically syncs the main Picture Frame Gen setting.
 - **Clean Ray Tracing Off Mode** — Skips BVH/TLAS builds and binds an empty TLAS with zero stale or overlaid textures.
+- **Per-Eye DLSS-SR & Pass-1 Stereo RT Reuse** — Independent per-eye DLSS-SR temporal histories with motion-vector reprojection in Synced Sequential Stereo, plus Pass-1 RT GI/shadow/reflection reuse to stop stereo shadow jumping and boost Full RT performance.
+- **OpenXR Controller Haptics & Configurable D-Pad Modifier** — Full stereo rumble forwarding to VR controllers (`F10 → VR → D-Pad Modifier` chooses between `Thumbrest`, `A + B Touch`, or `Both`).
+- **HMD-Matched 1.08:1 Resolutions & Console Profile Toggle** — Dedicated 1.08:1 headset aspect-ratio ladder (default `2688×2496`), adaptive One-Euro micro-jitter smoothing, and `Xbox Series X / Series S` profile toggle.
 - **VR Performance Overlay (`F9`) & Time of Day Toggle** — Translucent centered VR performance HUD (with accurate Frame Gen FPS), Morning/Afternoon/Evening/Night quick toggle, and persistent `F10 → VR` settings.
 
 ---
@@ -65,7 +68,7 @@ Requires Rust (`rust-toolchain.toml`), Visual Studio Build Tools, and Windows SD
 
 ```powershell
 cargo build --release -p larp
-powershell -NoProfile -ExecutionPolicy Bypass -File vr-package\Build-Standalone-Zip.ps1 -Version v0.7.0
+powershell -NoProfile -ExecutionPolicy Bypass -File vr-package\Build-Standalone-Zip.ps1 -Version v0.8.0
 ```
 
 See [VR-README.md](VR-README.md) for full details, logs, and drop-in update scripts.
