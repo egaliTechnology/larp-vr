@@ -326,6 +326,22 @@ static POSE_HISTORY: Mutex<std::collections::VecDeque<(u64, XrQuaternionf)>> =
     Mutex::new(std::collections::VecDeque::new());
 
 /// Latest polled OpenXR VR controller state (sticks, triggers, grips, face/menu buttons).
+/// Latest packed VR controller rumble amplitudes from `larp-hle` (`(left_u16 << 16) | right_u16`).
+static VR_RUMBLE_LEVELS: AtomicU64 = AtomicU64::new(0);
+/// Timestamp (`elapsed_ms()`) of the last rumble update so haptics auto-stop on pause/stall.
+static VR_RUMBLE_LAST_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Called from `gameinput::set_rumble` with GTA VI's 4 rumble motors (`[0.0..=1.0]`):
+/// `low` (heavy/bass), `high` (crisp/recoil), `left_trigger`, `right_trigger`.
+pub fn set_vr_rumble(low: f32, high: f32, left_trigger: f32, right_trigger: f32) {
+    let left = low.max(high * 0.65).max(left_trigger * 0.90).clamp(0.0, 1.0);
+    let right = high.max(low * 0.65).max(right_trigger * 0.90).clamp(0.0, 1.0);
+    let l = (left * f32::from(u16::MAX)) as u64;
+    let r = (right * f32::from(u16::MAX)) as u64;
+    VR_RUMBLE_LEVELS.store((l << 16) | r, Ordering::Relaxed);
+    VR_RUMBLE_LAST_MS.store(elapsed_ms(), Ordering::Relaxed);
+}
+
 static VR_CONTROLLER: Mutex<VrControllerState> = Mutex::new(VrControllerState {
     active: false,
     left_x: 0.0,
@@ -1900,9 +1916,24 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
             }
         };
 
-        // Poll OpenXR VR controllers (sticks, triggers, grips, buttons, and 6DoF hand poses).
+        // Poll OpenXR VR controllers (sticks, triggers, grips, buttons, and hand poses).
         let cs = xr.poll_controllers(frame.predicted_display_time);
         *VR_CONTROLLER.lock().unwrap_or_else(|e| e.into_inner()) = cs;
+        {
+            let rumble_now = elapsed_ms();
+            let last_ms = VR_RUMBLE_LAST_MS.load(Ordering::Relaxed);
+            let stale = rumble_now.saturating_sub(last_ms) > 500;
+            let (l_amp, r_amp) = if !cs.active || stale || crate::overlay::menu_shown() {
+                (0.0f32, 0.0f32)
+            } else {
+                let packed = VR_RUMBLE_LEVELS.load(Ordering::Relaxed);
+                (
+                    ((packed >> 16) & 0xFFFF) as f32 / f32::from(u16::MAX),
+                    (packed & 0xFFFF) as f32 / f32::from(u16::MAX),
+                )
+            };
+            xr.apply_haptics(l_amp, r_amp);
+        }
 
         let head_q = q_norm(frame.views[0].pose.orientation);
         *LATEST_HEAD_Q.lock().unwrap_or_else(|e| e.into_inner()) = head_q;

@@ -95,8 +95,10 @@ const XR_TYPE_ACTION_STATE_FLOAT: i32 = 24;
 const XR_TYPE_ACTION_STATE_VECTOR2F: i32 = 25;
 const XR_TYPE_ACTION_SET_CREATE_INFO: i32 = 28;
 const XR_TYPE_ACTION_CREATE_INFO: i32 = 29;
+const XR_TYPE_HAPTIC_VIBRATION: i32 = 30;
 const XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING: i32 = 51;
 const XR_TYPE_ACTION_STATE_GET_INFO: i32 = 58;
+const XR_TYPE_HAPTIC_ACTION_INFO: i32 = 59;
 const XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO: i32 = 60;
 const XR_TYPE_ACTIONS_SYNC_INFO: i32 = 61;
 
@@ -104,6 +106,8 @@ const XR_ACTION_TYPE_BOOLEAN_INPUT: i32 = 1;
 const XR_ACTION_TYPE_FLOAT_INPUT: i32 = 2;
 const XR_ACTION_TYPE_VECTOR2F_INPUT: i32 = 3;
 const XR_ACTION_TYPE_POSE_INPUT: i32 = 4;
+const XR_ACTION_TYPE_VIBRATION_OUTPUT: i32 = 100;
+const XR_FREQUENCY_UNSPECIFIED: f32 = 0.0;
 
 // XR_KHR_D3D12_enable structure types
 const XR_TYPE_GRAPHICS_BINDING_D3D12_KHR: i32 = 1000028000;
@@ -596,10 +600,37 @@ type PfnGetActionStateFloat =
     unsafe extern "system" fn(XrSession, *const XrActionStateGetInfo, *mut XrActionStateFloat) -> XrResult;
 type PfnGetActionStateVector2f =
     unsafe extern "system" fn(XrSession, *const XrActionStateGetInfo, *mut XrActionStateVector2f) -> XrResult;
+#[repr(C)]
+struct XrHapticActionInfo {
+    ty: i32,
+    next: *const c_void,
+    action: XrAction,
+    subactionPath: XrPath,
+}
+
+#[repr(C)]
+struct XrHapticBaseHeader {
+    ty: i32,
+    next: *const c_void,
+}
+
+#[repr(C)]
+struct XrHapticVibration {
+    ty: i32,
+    next: *const c_void,
+    duration: XrDuration,
+    frequency: f32,
+    amplitude: f32,
+}
+
 type PfnCreateActionSpace =
     unsafe extern "system" fn(XrSession, *const XrActionSpaceCreateInfo, *mut XrSpace) -> XrResult;
 type PfnLocateSpace =
     unsafe extern "system" fn(XrSpace, XrSpace, XrTime, *mut XrSpaceLocation) -> XrResult;
+type PfnApplyHapticFeedback =
+    unsafe extern "system" fn(XrSession, *const XrHapticActionInfo, *const XrHapticBaseHeader) -> XrResult;
+type PfnStopHapticFeedback =
+    unsafe extern "system" fn(XrSession, *const XrHapticActionInfo) -> XrResult;
 
 struct Functions {
     destroy_instance: PfnDestroyInstance,
@@ -636,6 +667,8 @@ struct Functions {
     get_vec2: PfnGetActionStateVector2f,
     create_action_space: PfnCreateActionSpace,
     locate_space: PfnLocateSpace,
+    apply_haptic: PfnApplyHapticFeedback,
+    stop_haptic: PfnStopHapticFeedback,
 }
 
 unsafe fn load_proc<T>(get_proc: PfnGetInstanceProcAddr, instance: XrInstance, name: &CStr) -> Result<T, String> {
@@ -775,6 +808,9 @@ struct ControllerActions {
     right_space: XrSpace,
     eye_gaze_pose: XrAction,
     eye_gaze_space: XrSpace,
+    left_haptic: XrAction,
+    right_haptic: XrAction,
+    haptic_active: [bool; 2],
 }
 
 /// Live OpenXR D3D12 session.
@@ -902,6 +938,8 @@ impl OpenXrSession {
                     get_vec2: load_proc(get_proc, instance, c"xrGetActionStateVector2f")?,
                     create_action_space: load_proc(get_proc, instance, c"xrCreateActionSpace")?,
                     locate_space: load_proc(get_proc, instance, c"xrLocateSpace")?,
+                    apply_haptic: load_proc(get_proc, instance, c"xrApplyHapticFeedback")?,
+                    stop_haptic: load_proc(get_proc, instance, c"xrStopHapticFeedback")?,
                 })
             }
         };
@@ -1627,6 +1665,53 @@ impl OpenXrSession {
             eye_gaze_valid,
         }
     }
+
+    /// Drives left & right VR controller haptics (`0.0..=1.0`).
+    /// Uses 100 ms continuous vibration pulses while active and immediately calls
+    /// `xrStopHapticFeedback` once when a hand drops to zero.
+    pub fn apply_haptics(&mut self, left: f32, right: f32) {
+        if !self.session_running || self.session_state != XR_SESSION_STATE_FOCUSED {
+            return;
+        }
+        let Some(ref mut a) = self.actions else { return };
+        let hands = [
+            (0usize, a.left_haptic, left.clamp(0.0, 1.0)),
+            (1usize, a.right_haptic, right.clamp(0.0, 1.0)),
+        ];
+        for (idx, action, amp) in hands {
+            if action == XR_NULL_HANDLE {
+                continue;
+            }
+            let info = XrHapticActionInfo {
+                ty: XR_TYPE_HAPTIC_ACTION_INFO,
+                next: ptr::null(),
+                action,
+                subactionPath: XR_NULL_PATH,
+            };
+            if amp > 0.01 {
+                let vib = XrHapticVibration {
+                    ty: XR_TYPE_HAPTIC_VIBRATION,
+                    next: ptr::null(),
+                    duration: 100_000_000, // 100 ms continuous pulse refreshed each XR frame
+                    frequency: XR_FREQUENCY_UNSPECIFIED,
+                    amplitude: amp,
+                };
+                unsafe {
+                    let _ = (self.fns.apply_haptic)(
+                        self.session,
+                        &info,
+                        (&vib as *const XrHapticVibration).cast::<XrHapticBaseHeader>(),
+                    );
+                }
+                a.haptic_active[idx] = true;
+            } else if a.haptic_active[idx] {
+                unsafe {
+                    let _ = (self.fns.stop_haptic)(self.session, &info);
+                }
+                a.haptic_active[idx] = false;
+            }
+        }
+    }
 }
 
 fn xr_path(fns: &Functions, instance: XrInstance, s: &str) -> Option<XrPath> {
@@ -1732,6 +1817,9 @@ fn init_controller_actions(
             right_space,
             eye_gaze_pose,
             eye_gaze_space,
+            left_haptic: make_action(b"left_haptic", b"Left Controller Haptics", XR_ACTION_TYPE_VIBRATION_OUTPUT)?,
+            right_haptic: make_action(b"right_haptic", b"Right Controller Haptics", XR_ACTION_TYPE_VIBRATION_OUTPUT)?,
+            haptic_active: [false; 2],
         };
 
         let suggest = |profile: &str, pairs: &[(XrAction, &str)]| {
@@ -1773,6 +1861,8 @@ fn init_controller_actions(
             (a.right_thumbrest, "/user/hand/right/input/thumbrest/touch"),
             (a.left_pose, "/user/hand/left/input/grip/pose"),
             (a.right_pose, "/user/hand/right/input/aim/pose"),
+            (a.left_haptic, "/user/hand/left/output/haptic"),
+            (a.right_haptic, "/user/hand/right/output/haptic"),
         ]);
 
         // Valve Index Controllers (Knuckles)
@@ -1794,6 +1884,8 @@ fn init_controller_actions(
             (a.right_thumbrest, "/user/hand/right/input/trackpad/touch"),
             (a.left_pose, "/user/hand/left/input/grip/pose"),
             (a.right_pose, "/user/hand/right/input/aim/pose"),
+            (a.left_haptic, "/user/hand/left/output/haptic"),
+            (a.right_haptic, "/user/hand/right/output/haptic"),
         ]);
 
         // Windows Mixed Reality / HP Reverb G2
@@ -1811,6 +1903,8 @@ fn init_controller_actions(
             (a.right_thumbrest, "/user/hand/right/input/trackpad/touch"),
             (a.left_pose, "/user/hand/left/input/grip/pose"),
             (a.right_pose, "/user/hand/right/input/aim/pose"),
+            (a.left_haptic, "/user/hand/left/output/haptic"),
+            (a.right_haptic, "/user/hand/right/output/haptic"),
         ]);
 
         // HTC Vive Wands
@@ -1828,6 +1922,8 @@ fn init_controller_actions(
             (a.right_thumbrest, "/user/hand/right/input/trackpad/touch"),
             (a.left_pose, "/user/hand/left/input/grip/pose"),
             (a.right_pose, "/user/hand/right/input/aim/pose"),
+            (a.left_haptic, "/user/hand/left/output/haptic"),
+            (a.right_haptic, "/user/hand/right/output/haptic"),
         ]);
 
         // Generic OpenXR Simple Controller fallback (poses + triggers/menu)
@@ -1837,6 +1933,8 @@ fn init_controller_actions(
             (a.btn_menu, "/user/hand/left/input/menu/click"),
             (a.left_pose, "/user/hand/left/input/grip/pose"),
             (a.right_pose, "/user/hand/right/input/aim/pose"),
+            (a.left_haptic, "/user/hand/left/output/haptic"),
+            (a.right_haptic, "/user/hand/right/output/haptic"),
         ]);
 
         if a.eye_gaze_pose != XR_NULL_HANDLE {
@@ -1877,6 +1975,17 @@ impl Drop for OpenXrSession {
                 }
             }
             if let Some(a) = self.actions.take() {
+                for (idx, action) in [(0usize, a.left_haptic), (1usize, a.right_haptic)] {
+                    if a.haptic_active[idx] && action != XR_NULL_HANDLE {
+                        let info = XrHapticActionInfo {
+                            ty: XR_TYPE_HAPTIC_ACTION_INFO,
+                            next: ptr::null(),
+                            action,
+                            subactionPath: XR_NULL_PATH,
+                        };
+                        let _ = (self.fns.stop_haptic)(self.session, &info);
+                    }
+                }
                 if a.left_space != XR_NULL_HANDLE {
                     let _ = (self.fns.destroy_space)(a.left_space);
                 }

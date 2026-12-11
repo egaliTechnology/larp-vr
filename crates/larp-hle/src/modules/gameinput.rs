@@ -217,6 +217,7 @@ pub fn shutdown() {
     {
         haptics::stop();
         playstation::stop_rumble();
+        larp_gpu::vr::set_vr_rumble(0.0, 0.0, 0.0, 0.0);
     }
 }
 
@@ -1527,6 +1528,9 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     };
     if playstation::enabled() {
         playstation::set_levels(left_trigger, right_trigger);
+    }
+    if larp_gpu::vr::active() {
+        larp_gpu::vr::set_vr_rumble(low, high, left_trigger, right_trigger);
     }
     let speed = |level: f32| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
     // The call returns at once, as the API's does: the levels are left for
