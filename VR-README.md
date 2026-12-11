@@ -1,6 +1,6 @@
 # LarpCity VR (`larp-vr`) — Standalone PCVR Mod for GTA VI on PC
 
-A standalone PCVR (**OpenXR 1.0 + DirectX 12**) stereoscopic VR mod for GTA VI on PC, rebased on **[VODKA (`skuza-oss/vodka` v0.5.0)](https://github.com/skuza-oss/vodka)** / **[LarpCity (`larp`)](https://github.com/larpcity/larp)** and inspired by **[VIVR (`thenayr/vivr`)](https://github.com/thenayr/vivr)**.
+A standalone PCVR (**OpenXR 1.0 + DirectX 12**) stereoscopic VR mod for GTA VI on PC, rebased on **[VODKA (`skuza-oss/vodka` v0.5.5)](https://github.com/skuza-oss/vodka)** / **[LarpCity (`larp`)](https://github.com/larpcity/larp)** and inspired by **[VIVR (`thenayr/vivr`)](https://github.com/thenayr/vivr)**.
 
 > **No game files are included.** Supply your own Xbox Series GTA VI dump (`game_scarlett_master.exe` + dump assets). Everything else — `larp.exe`, DirectX 12 Agility SDK, all 4 NVIDIA-signed DLSS DLLs (SR, RR, FG, DLSS 5 NR), AMD FSR 3.1.6, and replacement shaders — is bundled in the standalone release zip.
 
@@ -9,7 +9,7 @@ A standalone PCVR (**OpenXR 1.0 + DirectX 12**) stereoscopic VR mod for GTA VI o
 ## Quick Start (Standalone — Only the GTA VI Dump Needed)
 
 1. Start your PCVR runtime (**SteamVR**, **Virtual Desktop / VDXR**, **Meta/Oculus**, etc.) and connect your headset.
-2. Download and extract **`larp-vr-v0.8.0-standalone-win64.zip`** from the [Releases](../../releases) page to any writable folder (you do **not** need to install LarpCity/VODKA or download DLSS DLLs separately).
+2. Download and extract **`larp-vr-v0.9.0-standalone-win64.zip`** from the [Releases](../../releases) page to any writable folder (you do **not** need to install LarpCity/VODKA or download DLSS DLLs separately).
 3. Double-click **`Launch-VR.cmd`** (or drag and drop your GTA VI `Game` folder onto it).
    - If placed next to your `Game\` folder, it launches immediately.
    - Otherwise, paste the path to your `Game` folder (or `game_scarlett_master.exe`) once — `Launch-VR.cmd` saves it automatically to `game_path.txt` and `%LOCALAPPDATA%\larp\game_path.txt` for 1-click launches going forward.
@@ -23,7 +23,7 @@ A standalone PCVR (**OpenXR 1.0 + DirectX 12**) stereoscopic VR mod for GTA VI o
 ## Key Features
 
 - **All-in-One Standalone Package** — Bundles `larp.exe`, DirectX 12 Agility SDK, NVIDIA DLSS (Super Resolution, Ray Reconstruction, Frame Generation, and DLSS 5 Neural Rendering), AMD FSR 3.1.6, and DXIL replacement shaders.
-- **Rebased on VODKA v0.5.0** — Includes upstream CPU/GPU optimizations, VRAM stability improvements, and DX12 pipeline upgrades.
+- **Updated to VODKA v0.5.5** — Includes upstream CPU/GPU optimizations, audio/pacing fixes, water halo/red smoke/RR moire fixes, warm pipeline manifest, VRAM stability improvements, and DX12 pipeline upgrades.
 - **Stereoscopic PCVR (OpenXR 1.0 + D3D12)** — Supports **Synced Sequential**, **Alternating Eye (AER)**, **Depth 3D**, and **Virtual Screen** modes, with automatic live headset IPD from OpenXR and a single `FOV` slider (auto 1:1 horizontal FOV).
 - **Eye-Tracked Foveated Rendering**:
   - **CheekyFoveated DLSS** — Runs DLSS (or DLAA) strictly on the eye-tracked foveal subrect with fast peripheral fill & feathering.
