@@ -2268,7 +2268,14 @@ pub(crate) fn evaluate_dlss_nr(
     neural_rendering::try_evaluate(ngx, list, shown, &inputs, size, fov_rect, nr_mode)
 }
 
+/// Returns `true` if DLSS-NR currently holds a live NGX feature or scratch textures.
+pub(crate) fn dlss_nr_loaded() -> bool {
+    neural_rendering::is_loaded()
+}
+
 /// Frees DLSS-NR feature weights and scratch textures when DLSS-NR is turned off.
+/// Caller must drain the graphics queue (`settle_now`) first so `ngx.release` never frees
+/// weight buffers while an in-flight command list is still evaluating DLSS-NR.
 pub(crate) fn release_dlss_nr() {
     neural_rendering::release_resources();
 }
@@ -2337,6 +2344,11 @@ mod neural_rendering {
         buffers: None,
         logged_unavailable: false,
     });
+
+    pub(super) fn is_loaded() -> bool {
+        let st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        st.feature.is_some() || st.buffers.is_some()
+    }
 
     pub(super) fn release_resources() {
         let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
