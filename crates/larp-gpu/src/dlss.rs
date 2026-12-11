@@ -2251,11 +2251,9 @@ pub(crate) fn evaluate_dlss_nr(
     shown: &crate::resource::HostTexture,
     size: [u32; 2],
 ) -> bool {
-    if !crate::vr::active() {
-        return false;
-    }
-    let nr_mode = crate::vr::dlss_nr_mode();
+    let nr_mode = if crate::vr::active() { crate::vr::dlss_nr_mode() } else { 0 };
     if nr_mode == 0 {
+        neural_rendering::release_resources();
         return false;
     }
     let Some(ngx) = NGX.get() else {
@@ -2268,6 +2266,11 @@ pub(crate) fn evaluate_dlss_nr(
     let (gaze_uv, _) = crate::vr::eye_gaze_uv();
     let fov_rect = foveated::FoveatedRect::compute(inputs.render, size, fov_pct, gaze_uv);
     neural_rendering::try_evaluate(ngx, list, shown, &inputs, size, fov_rect, nr_mode)
+}
+
+/// Frees DLSS-NR feature weights and scratch textures when DLSS-NR is turned off.
+pub(crate) fn release_dlss_nr() {
+    neural_rendering::release_resources();
 }
 
 /// Experimental Foveated **DLSS-NR (DLSS 5 Neural Rendering — NGX Feature 18)** pass.
@@ -2334,6 +2337,16 @@ mod neural_rendering {
         buffers: None,
         logged_unavailable: false,
     });
+
+    pub(super) fn release_resources() {
+        let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        if st.feature.is_some() || st.buffers.is_some() {
+            st.feature = None;
+            st.buffers = None;
+            st.refused = None;
+            crate::vr::log_msg("vr: Post-tonemap DLSS-NR released (VRAM freed)");
+        }
+    }
 
     fn transition(res: &ID3D12Resource, before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES) -> D3D12_RESOURCE_BARRIER {
         D3D12_RESOURCE_BARRIER {

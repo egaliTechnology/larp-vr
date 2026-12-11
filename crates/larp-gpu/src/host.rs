@@ -14369,23 +14369,18 @@ impl Host {
         // Post-tonemap, HUDless DLSS-NR (DLSS 5 Neural Rendering) on the display-referred
         // scene buffer before UI compositing, DLSS-FG, and OpenXR submission.
         if crate::vr::active() && crate::vr::dlss_nr_mode() > 0 {
-            let finished = FINISHED.load(Ordering::Acquire);
-            let nr_slot = p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
-                let list = self.new_list().ok()?;
-                list.close();
-                p.ahead.push((list, 0));
-                Some(p.ahead.len() - 1)
-            });
-            if let Some(i) = nr_slot {
-                let nr_list = &p.ahead[i].0;
-                nr_list.reset();
-                nr_list.note_gpu_work();
-                let ran = crate::dlss::evaluate_dlss_nr(nr_list, shown, size);
-                nr_list.close();
-                if ran {
-                    p.ahead[i].1 = self.execute_own(nr_list);
-                }
+            let nr_list = &p.copy;
+            nr_list.reset();
+            nr_list.note_gpu_work();
+            let ran = crate::dlss::evaluate_dlss_nr(nr_list, shown, size);
+            nr_list.close();
+            if ran {
+                // Execute synchronously so shared DLSS-NR scratch/feature handles never race
+                // across overlapping `p.ahead` frames or drop while in flight on the GPU.
+                self.execute(&[nr_list]);
             }
+        } else {
+            crate::dlss::release_dlss_nr();
         }
         // Frame generation shows the frame itself, behind the frames it
         // generates before it, unless the frame is read back at once.
