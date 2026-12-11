@@ -305,6 +305,19 @@ pub const SETTINGS: &[Setting] = &[
         // buffers again for a changed size.
         target: Target::OutputSize { width_at: 0x654, height_at: 0x658 },
         choices: &[
+            // 1.08:1 HMD-matched VR presets (3840x3552 native panel ladder, 1.5x down to 0.5x)
+            c("5760x5312", size(5760, 5312)),
+            c("5376x4960", size(5376, 4960)),
+            c("4992x4608", size(4992, 4608)),
+            c("4608x4256", size(4608, 4256)),
+            c("4224x3904", size(4224, 3904)),
+            c("3840x3552", size(3840, 3552)),
+            c("3456x3200", size(3456, 3200)),
+            c("3072x2848", size(3072, 2848)),
+            c("2688x2496", size(2688, 2496)),
+            c("2304x2144", size(2304, 2144)),
+            c("1920x1776", size(1920, 1776)),
+            // 4:3 VR presets
             c("6144x4608", size(6144, 4608)),
             c("5632x4224", size(5632, 4224)),
             c("5120x3840", size(5120, 3840)),

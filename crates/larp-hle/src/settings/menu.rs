@@ -115,7 +115,8 @@ fn resolution_opt(s: &State) -> Option<usize> {
     s.opts.iter().position(|o| o.def.key == "resolution")
 }
 
-/// Indices into `resolution`'s `choices` that are 4:3 VR resolutions (`w * 3 == h * 4`).
+/// Indices into `resolution`'s `choices` that are VR resolutions:
+/// 1.08:1 HMD-matched presets (3840x3552 ladder) and 4:3 presets (`w * 3 == h * 4`).
 fn vr_resolution_indices(s: &State) -> Vec<usize> {
     let Some(o) = resolution_opt(s) else { return Vec::new() };
     s.opts[o]
@@ -127,7 +128,13 @@ fn vr_resolution_indices(s: &State) -> Vec<usize> {
             let (ws, hs) = c.text.split_once('x')?;
             let w: u64 = ws.parse().ok()?;
             let h: u64 = hs.parse().ok()?;
-            (w * 3 == h * 4).then_some(i)
+            if h == 0 {
+                return None;
+            }
+            let ratio_x100 = (w * 100) / h;
+            let is_hmd_108 = (106..=110).contains(&ratio_x100);
+            let is_4_3 = w * 3 == h * 4;
+            (is_hmd_108 || is_4_3).then_some(i)
         })
         .collect()
 }
