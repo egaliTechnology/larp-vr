@@ -759,27 +759,27 @@ pub(crate) fn is_skipped(this: This) -> bool {
         //   3 = Off (handled cleanly in `rt.rs` by skipping BVH/TLAS builds and binding an
         //       empty 0-triangle TLAS so every RT shader still writes clean miss/fallback
         //       outputs without leaving aliased VRAM textures overlaid on screen!).
+        const RT_REFL: [&str; 3] = [
+            "6d7fe7745ab9c6d8", // RaytraceVBuffer_RayBinning_ShaderBinning_Mixed_WithFar
+            "3592426e3e9142d8", // Primary_GatherVBuffer_WithFar
+            "36f04a4ed0ad1d9b", // GatherAlphaVBuffer_WithFar
+        ];
+        const RT_SHADOWS: [&str; 7] = [
+            "0873f80dd84a3c5c", // RaytraceShadows_Mixed
+            "17829ac71aab4e8d", // RTDistantShadowTraceTemporalUpsample4X32_Tiled
+            "32ed072b9f845048", // LaserLightShadowRaytracing
+            "559d9f0184e15fe3", // TraceShadowRays_Checkerboard
+            "a1b20bc47e3c9597", // RTDistantShadowTrace32_Tiled
+            "afeea48bbb9913ad", // RTDistantShadowTraceLeakPlugTemporalUpsample4X32_Tiled
+            "e8c962358d862e3f", // RTDistantShadowTraceLeakPlug32_Tiled
+        ];
+        const RT_GI: [&str; 3] = [
+            "b58eb3ca6ee46427", // IrradianceCache_GatherVBuffer_WithFar (world-space bounce lighting)
+            "f22a76fcb967ee59", // ScreenProbes_TraceRays (GI screen probes)
+            "f607780aa8e502d0", // IrradianceCache_ShadowTrace_WithFar (GI shadow trace)
+        ];
         let rt = crate::vr::rt_mode();
         if rt != 0 {
-            const RT_REFL: [&str; 3] = [
-                "6d7fe7745ab9c6d8", // RaytraceVBuffer_RayBinning_ShaderBinning_Mixed_WithFar
-                "3592426e3e9142d8", // Primary_GatherVBuffer_WithFar
-                "36f04a4ed0ad1d9b", // GatherAlphaVBuffer_WithFar
-            ];
-            const RT_SHADOWS: [&str; 7] = [
-                "0873f80dd84a3c5c", // RaytraceShadows_Mixed
-                "17829ac71aab4e8d", // RTDistantShadowTraceTemporalUpsample4X32_Tiled
-                "32ed072b9f845048", // LaserLightShadowRaytracing
-                "559d9f0184e15fe3", // TraceShadowRays_Checkerboard
-                "a1b20bc47e3c9597", // RTDistantShadowTrace32_Tiled
-                "afeea48bbb9913ad", // RTDistantShadowTraceLeakPlugTemporalUpsample4X32_Tiled
-                "e8c962358d862e3f", // RTDistantShadowTraceLeakPlug32_Tiled
-            ];
-            const RT_GI: [&str; 3] = [
-                "b58eb3ca6ee46427", // IrradianceCache_GatherVBuffer_WithFar (world-space bounce lighting)
-                "f22a76fcb967ee59", // ScreenProbes_TraceRays (GI screen probes)
-                "f607780aa8e502d0", // IrradianceCache_ShadowTrace_WithFar (GI shadow trace)
-            ];
             if shaders.iter().any(|s| {
                 let h = s.hash.as_str();
                 RT_REFL.contains(&h)
@@ -790,6 +790,8 @@ pub(crate) fn is_skipped(this: This) -> bool {
             }
         }
         // Safe Pass-1 Stereo Reuse (`dt = 0` Right eye in Synced Sequential Stereo).
+        // Reuses Pass 0's RT GI, RT Shadows, and RT Reflections on Pass 1 so the Right eye
+        // doesn't overwrite Left eye's temporal RT history buffers from 60 mm away.
         if crate::vr::pass1_reuse_safe_active() {
             const PASS1_WORLD_SHADERS: [&str; 7] = [
                 "b58eb3ca6ee46427", // IrradianceCache_GatherVBuffer_WithFar
@@ -800,7 +802,12 @@ pub(crate) fn is_skipped(this: This) -> bool {
                 "e07a678d3f79d4cd", // CS_IrradianceCache_RegisterAllocationRequests
                 "5b2ce592c3a5dd09", // CS_DensityShadowMapMips
             ];
-            if shaders.iter().any(|s| PASS1_WORLD_SHADERS.contains(&s.hash.as_str())) {
+            if shaders.iter().any(|s| {
+                let h = s.hash.as_str();
+                PASS1_WORLD_SHADERS.contains(&h)
+                    || RT_SHADOWS.contains(&h)
+                    || RT_REFL.contains(&h)
+            }) {
                 return true;
             }
         }
