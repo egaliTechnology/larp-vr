@@ -460,7 +460,7 @@ fn menu_input(pad: PadState, mut keys: Vec<KeyState>) -> (PadState, Vec<KeyState
         const CHORD_VR_MENU_ALT: u32 = VIEW | MENU; // DualSense Create+Options / Xbox View+Menu (never touches L1/LB!)
         const CHORD_VR_FIRST_PERSON: u32 = LEFT_SHOULDER | RIGHT_SHOULDER | X;
         let vr = larp_gpu::vr::controller_state();
-        let vr_mod = vr.active && (vr.right_thumbrest || (vr.a_touch && vr.b_touch));
+        let vr_mod = vr.active && larp_gpu::vr::dpad_mod_active(vr.right_thumbrest, vr.a_touch, vr.b_touch);
         let vr_both = vr.active && vr.left_grip && vr.right_grip;
         if (vr_mod && vr.x)
             || (vr_both && vr.x)
@@ -1800,7 +1800,7 @@ mod host {
         //   - Right Thumbrest + Y          -> Recenter VR View
         // Left Grip (LB) and Right Grip (RB) pass cleanly to GTA VI so Hold Left Grip + Tap Right Grip
         // switches GTA VI's radial menus (Weapons <-> Hats/Glasses/Clothes) natively!
-        let thumbrest_mod = vr.right_thumbrest || (vr.a_touch && vr.b_touch);
+        let thumbrest_mod = larp_gpu::vr::dpad_mod_active(vr.right_thumbrest, vr.a_touch, vr.b_touch);
         let both_grips = vr.left_grip && vr.right_grip;
         if vr.x && !thumbrest_mod && !both_grips {
             buttons |= X;

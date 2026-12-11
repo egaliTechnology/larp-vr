@@ -328,6 +328,8 @@ static POSE_HISTORY: Mutex<std::collections::VecDeque<(u64, XrQuaternionf)>> =
 /// Latest polled OpenXR VR controller state (sticks, triggers, grips, face/menu buttons).
 /// Emulated Xbox console profile (`0 = Xbox Series X`, `1 = Xbox Series S`; takes effect on next launch).
 static VR_CONSOLE_PROFILE: AtomicU32 = AtomicU32::new(0);
+/// VR D-Pad & Menu modifier choice (`0 = Thumbrest`, `1 = A + B Touch`, `2 = Both`).
+static VR_DPAD_MOD: AtomicU32 = AtomicU32::new(0);
 
 pub fn console_profile() -> u32 {
     VR_CONSOLE_PROFILE.load(Ordering::Relaxed)
@@ -335,6 +337,22 @@ pub fn console_profile() -> u32 {
 
 pub fn set_console_profile(v: u32) {
     VR_CONSOLE_PROFILE.store(v.min(1), Ordering::Relaxed);
+}
+
+pub fn dpad_mod_mode() -> u32 {
+    VR_DPAD_MOD.load(Ordering::Relaxed)
+}
+
+pub fn set_dpad_mod_mode(v: u32) {
+    VR_DPAD_MOD.store(v.min(2), Ordering::Relaxed);
+}
+
+pub fn dpad_mod_active(right_thumbrest: bool, a_touch: bool, b_touch: bool) -> bool {
+    match dpad_mod_mode() {
+        0 => right_thumbrest,
+        1 => a_touch && b_touch,
+        _ => right_thumbrest || (a_touch && b_touch),
+    }
 }
 
 /// Reads `console_profile` from `vr_settings.ini` at boot before the title starts.
@@ -561,7 +579,8 @@ pub fn save_settings() {
          rt_mode = {}\n\
          pass1_reuse_mode = {}\n\
          perf_overlay = {}\n\
-         console_profile = {}\n",
+         console_profile = {}\n\
+         dpad_mod = {}\n",
         stereo_mode(),
         ofxr_mode(),
         u8::from(aer_swap_eyes()),
@@ -591,6 +610,7 @@ pub fn save_settings() {
         pass1_reuse_mode(),
         crate::overlay::perf::size() as u32,
         console_profile(),
+        dpad_mod_mode(),
     );
     let _ = std::fs::write(&path, body);
 }
@@ -646,6 +666,10 @@ fn load_saved_settings() {
             },
             "console_profile" => if let Ok(n) = val.parse::<u32>() {
                 set_console_profile(n);
+                loaded += 1;
+            },
+            "dpad_mod" => if let Ok(n) = val.parse::<u32>() {
+                set_dpad_mod_mode(n);
                 loaded += 1;
             },
             _ => {}
