@@ -158,13 +158,12 @@ fn vr_choices(s: &State, r: VrRow) -> Vec<String> {
         }
         VrRow::Resolution => {
             if let Some(o) = resolution_opt(s) {
-                let mut v = vec!["default".into()];
-                for i in vr_resolution_indices(s) {
-                    v.push(s.opts[o].def.choices[i].text.to_owned());
-                }
-                v
+                vr_resolution_indices(s)
+                    .into_iter()
+                    .map(|i| s.opts[o].def.choices[i].text.to_owned())
+                    .collect()
             } else {
-                vec!["default".into()]
+                vec!["2688x2496".into()]
             }
         }
         VrRow::StereoMode => vec![
@@ -230,11 +229,13 @@ fn vr_current_idx(s: &State, r: VrRow) -> usize {
         VrRow::DisplayMode => (vr::display_mode() as usize).min(4),
         VrRow::ConsoleProfile => (vr::console_profile() as usize).min(1),
         VrRow::Resolution => resolution_opt(s).map_or(0, |o| {
-            let Some(real_idx) = s.opts[o].wanted else { return 0 };
-            vr_resolution_indices(s)
+            let indices = vr_resolution_indices(s);
+            let default_pos = indices
                 .iter()
-                .position(|&i| i == real_idx)
-                .map_or(0, |p| p + 1)
+                .position(|&i| s.opts[o].def.choices[i].text == "2688x2496")
+                .unwrap_or(0);
+            let Some(real_idx) = s.opts[o].wanted else { return default_pos };
+            indices.iter().position(|&i| i == real_idx).unwrap_or(default_pos)
         }),
         VrRow::StereoMode => (vr::stereo_mode() as usize).min(4),
         VrRow::OfxrMode => (vr::ofxr_mode() as usize).min(4),
@@ -268,11 +269,7 @@ fn vr_apply(s: &mut State, r: VrRow, idx: usize) {
         }
         VrRow::Resolution => {
             if let Some(o) = resolution_opt(s) {
-                let real_idx = if idx == 0 {
-                    None
-                } else {
-                    vr_resolution_indices(s).get(idx - 1).copied()
-                };
+                let real_idx = vr_resolution_indices(s).get(idx).copied();
                 change(s, o, real_idx);
                 s.menu.note = Some("Resolution saved — takes effect on next restart.".to_owned());
             }

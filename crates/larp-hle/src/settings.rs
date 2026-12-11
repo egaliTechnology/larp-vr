@@ -433,6 +433,18 @@ pub fn load(path: PathBuf) {
             format!("; fixed by the environment: {}", fixed.join(", "))
         }
     );
+    // In PCVR (`LARP_VR=1`), default fresh installs (no saved resolution and no LARP_RESOLUTION
+    // env override) to `2688x2496` (1.08:1 HMD-matched) instead of 16:9 3840x2160.
+    if larp_gpu::vr::active() {
+        if let Some(o) = opts.iter_mut().find(|o| matches!(o.def.target, Target::OutputSize { .. })) {
+            if o.env.is_none() && o.wanted.is_none() {
+                if let Some(idx) = o.def.choices.iter().position(|c| c.text == "2688x2496") {
+                    o.wanted = Some(idx);
+                    o.running = Some(idx);
+                }
+            }
+        }
+    }
     for o in opts.iter().filter(|o| matches!(o.def.target, Target::OutputSize { .. })) {
         let given = match &o.env {
             Some((_, v)) => format!("{} from {}", o.number(*v), o.def.env.unwrap_or_default()),
