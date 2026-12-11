@@ -905,6 +905,16 @@ struct Context {
 /// Since the start: features made and released, the detour's answers that
 /// were not the title's.
 static CREATED: AtomicU64 = AtomicU64::new(0);
+static STEREO_MVEC_ENABLED: OnceLock<bool> = OnceLock::new();
+static SR_DISPATCH_COUNT: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn sr_dispatches() -> u64 {
+    SR_DISPATCH_COUNT.load(Relaxed)
+}
+
+pub(crate) fn probe_stereo_mvec(host: &crate::host::Host) {
+    stereo_mvec::probe_pass0_cache(host);
+}
 static RELEASED: AtomicU64 = AtomicU64::new(0);
 static FORCED: AtomicU64 = AtomicU64::new(0);
 /// Since the last report: evaluations, failed evaluations or creations,
@@ -1603,6 +1613,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 &crate::dlssfg::Dispatched {
                     depth,
                     vectors,
+                    host_vectors: None,
                     render,
                     upscale,
                     vectors_scale: scale,
@@ -1663,7 +1674,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let planes = [read(desc, 0x19C), read(desc, 0x1A0)];
         let fov = read(desc, 0x1A4);
         let depth_inverted = ctx.flags & FFX_DEPTH_INVERTED != 0;
-        let (eye, sr_vectors, sr_vectors_hold) = if crate::vr::active() && crate::vr::stereo_synced() {
+        let stereo_mvec_on = *STEREO_MVEC_ENABLED.get_or_init(|| {
+            std::env::var("LARP_VR_STEREO_MVEC").map_or(true, |v| v.trim() != "0")
+        });
+        let (eye, sr_vectors, sr_vectors_hold) = if stereo_mvec_on && crate::vr::active() && crate::vr::stereo_synced() {
             if let (Some(dres), Some(mvres)) = (depth_res.as_ref(), vectors_res.as_ref()) {
                 if let Some((cam_eye, fixed_mv)) = stereo_mvec::fix(
                     &list.list,
@@ -1674,6 +1688,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     planes,
                     fov,
                     depth_inverted,
+                    reset,
                 ) {
                     let ptr = fixed_mv.as_raw();
                     (cam_eye, ptr, Some(fixed_mv))
@@ -1690,6 +1705,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             list.keep(hold);
         }
         let eye_dispatch = ctx.eye_dispatches[eye].fetch_add(1, Relaxed) + 1;
+        SR_DISPATCH_COUNT.fetch_add(1, Relaxed);
         let eval_frame_ms = if frame_ms.is_finite() && frame_ms > 0.5 { frame_ms } else { 16.667 };
         let wanted_render = [ctx.max_render[0].max(render[0]), ctx.max_render[1].max(render[1])];
         let auto_exposure = ctx.flags & FFX_AUTO_EXPOSURE != 0 || exposure.is_none();
@@ -1867,6 +1883,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 &crate::dlssfg::Dispatched {
                     depth: title_depth,
                     vectors: title_vectors,
+                    host_vectors: sr_vectors_hold.clone(),
                     render,
                     upscale,
                     vectors_scale: scale,
@@ -2719,7 +2736,7 @@ void CS_FixLeft(uint3 tid : SV_DispatchThreadID) {
         mv_obj_px = float2(0.0, 0.0);
     }
 
-    dst_cache[p] = float4(mv_obj_px.x, mv_obj_px.y, d, 1.0);
+    dst_cache[p] = float4(mv_obj_px.x, mv_obj_px.y, d, mv_game_px.x);
     float2 mv_fixed_px = mv_static_true_px + mv_obj_px;
     dst_mv[p] = mv_fixed_px / mv_scale;
 }
@@ -2743,11 +2760,22 @@ void CS_FixRight(uint3 tid : SV_DispatchThreadID) {
     float2 mv_obj_px = float2(0.0, 0.0);
     if (uv_left.x >= 0.0 && uv_left.x < 1.0 && uv_left.y >= 0.0 && uv_left.y < 1.0) {
         int2 lp = clamp(int2(uv_left * ren_sz), int2(0, 0), int2(ren_w - 1u, ren_h - 1u));
-        float4 cache = src_aux.Load(int3(lp, 0));
-        float d_diff = abs(cache.z - d_left_exp);
         float d_tol = max(0.002, abs(d_left_exp) * 0.08);
-        if (d_diff < d_tol && all(isfinite(cache.xy))) {
+        float4 cache = src_aux.Load(int3(lp, 0));
+        if (abs(cache.z - d_left_exp) < d_tol && all(isfinite(cache.xy))) {
             mv_obj_px = cache.xy;
+        } else {
+            // 3-tap horizontal rim fallback for moving foreground silhouettes occluded by 1-2 px in Left eye.
+            const int offsets[3] = { -1, 1, -2 };
+            [unroll]
+            for (int i = 0; i < 3; i++) {
+                int2 np = int2(clamp(lp.x + offsets[i], 0, (int)ren_w - 1), lp.y);
+                float4 nc = src_aux.Load(int3(np, 0));
+                if (abs(nc.z - d_left_exp) < d_tol && all(isfinite(nc.xy))) {
+                    mv_obj_px = nc.xy;
+                    break;
+                }
+            }
         }
     }
 
@@ -3002,6 +3030,7 @@ void CS_FixRight(uint3 tid : SV_DispatchThreadID) {
         planes: [f32; 2],
         fov: f32,
         depth_inverted: bool,
+        reset: bool,
     ) -> Option<(usize, ID3D12Resource)> {
         let cam = crate::dlssfg::current_camera()?;
         let curr_view = View::of(&cam, planes, fov, depth_inverted)?;
@@ -3019,6 +3048,19 @@ void CS_FixRight(uint3 tid : SV_DispatchThreadID) {
         }
 
         let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let jumped = st.last_any.is_some_and(|la| {
+            let dx = curr_view.to_world[3][0] - la.to_world[3][0];
+            let dy = curr_view.to_world[3][1] - la.to_world[3][1];
+            let dz = curr_view.to_world[3][2] - la.to_world[3][2];
+            dx * dx + dy * dy + dz * dz > 64.0 // > 8 m single-frame camera cut
+        });
+        if reset || jumped {
+            st.prev_eye = [None, None];
+            st.last_any = Some(curr_view);
+            st.prev_eye[eye] = Some(curr_view);
+            st.pass0_ready = false;
+            return None;
+        }
         let prev_same = st.prev_eye[eye];
         let last_any = st.last_any;
         let prev_left_curr = st.prev_eye[0];
@@ -3177,6 +3219,115 @@ void CS_FixRight(uint3 tid : SV_DispatchThreadID) {
         }
 
         Some((eye, dst_mv))
+    }
+
+    fn f16_to_f32(bits: u16) -> f32 {
+        let sign = ((bits >> 15) & 1) as u32;
+        let exp = ((bits >> 10) & 0x1F) as u32;
+        let mant = (bits & 0x3FF) as u32;
+        if exp == 0 {
+            if mant == 0 {
+                f32::from_bits(sign << 31)
+            } else {
+                let mut m = mant;
+                let mut e = 127 - 14;
+                while (m & 0x400) == 0 {
+                    m <<= 1;
+                    e -= 1;
+                }
+                m &= 0x3FF;
+                f32::from_bits((sign << 31) | (e << 23) | (m << 13))
+            }
+        } else if exp == 31 {
+            f32::from_bits((sign << 31) | (0xFF << 23) | (mant << 13))
+        } else {
+            f32::from_bits((sign << 31) | ((exp + 127 - 15) << 23) | (mant << 13))
+        }
+    }
+
+    /// One-shot diagnostic readback of `pass0_cache` (`mv_obj_px.xy, depth_L`) along the center row.
+    /// Only called when `LARP_VR_CAPTURE_DIR` is set.
+    pub(crate) fn probe_pass0_cache(host: &crate::host::Host) {
+        let (cache_res, size) = {
+            let st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(b) = st.bufs.as_ref() else { return };
+            (b.pass0_cache.clone(), b.size)
+        };
+        let desc = unsafe { cache_res.GetDesc() };
+        let mut fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let mut total_bytes = 0u64;
+        unsafe {
+            host.device.GetCopyableFootprints(&desc, 0, 1, 0, Some(&mut fp), None, None, Some(&mut total_bytes));
+        }
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+        let buf_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: total_bytes,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut rb: Option<ID3D12Resource> = None;
+        if unsafe { host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buf_desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut rb) }.is_err() {
+            return;
+        }
+        let Some(rb) = rb else { return };
+        let Ok(alloc) = (unsafe { host.device.CreateCommandAllocator::<ID3D12CommandAllocator>(D3D12_COMMAND_LIST_TYPE_DIRECT) }) else { return };
+        let Ok(list) = (unsafe { host.device.CreateCommandList::<_, _, ID3D12GraphicsCommandList>(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None) }) else { return };
+        let Ok(fence) = (unsafe { host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }) else { return };
+        let Ok(ev) = (unsafe { windows::Win32::System::Threading::CreateEventW(None, false, false, None) }) else { return };
+        unsafe {
+            let mut pre = [transition(&cache_res, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE)];
+            list.ResourceBarrier(&pre);
+            let mut dst_loc = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::ManuallyDrop::new(Some(rb.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: fp },
+            };
+            let mut src_loc = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::ManuallyDrop::new(Some(cache_res.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            list.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, None);
+            let mut post = [transition(&cache_res, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)];
+            list.ResourceBarrier(&post);
+            drop_barriers(&mut pre);
+            drop_barriers(&mut post);
+            std::mem::ManuallyDrop::drop(&mut dst_loc.pResource);
+            std::mem::ManuallyDrop::drop(&mut src_loc.pResource);
+            let _ = list.Close();
+        }
+        if host.run_own(&list, &fence, 1).is_ok() {
+            unsafe {
+                if fence.GetCompletedValue() < 1 {
+                    let _ = fence.SetEventOnCompletion(1, ev);
+                    let _ = windows::Win32::System::Threading::WaitForSingleObject(ev, 5000);
+                }
+            }
+            let mut mapped: *mut std::ffi::c_void = std::ptr::null_mut();
+            if unsafe { rb.Map(0, None, Some(&mut mapped)) }.is_ok() {
+                let pitch = fp.Footprint.RowPitch as usize;
+                let bytes = unsafe { std::slice::from_raw_parts(mapped as *const u8, total_bytes as usize) };
+                let y = (size[1] / 2) as usize;
+                let mut parts = Vec::new();
+                for i in 1..=8 {
+                    let x = ((size[0] as usize) * i) / 9;
+                    let off = y * pitch + x * 8;
+                    let h0 = u16::from_le_bytes([bytes[off], bytes[off + 1]]);
+                    let h1 = u16::from_le_bytes([bytes[off + 2], bytes[off + 3]]);
+                    let h2 = u16::from_le_bytes([bytes[off + 4], bytes[off + 5]]);
+                    let h3 = u16::from_le_bytes([bytes[off + 6], bytes[off + 7]]);
+                    parts.push(format!("x={x}(d={:.4},g={:.2},obj=[{:.2},{:.2}])", f16_to_f32(h2), f16_to_f32(h3), f16_to_f32(h0), f16_to_f32(h1)));
+                }
+                crate::vr::log_msg(&format!("vr: stereo_mvec probe y={y}: {}", parts.join(" ")));
+                unsafe { rb.Unmap(0, None) };
+            }
+        }
+        unsafe { let _ = windows::Win32::Foundation::CloseHandle(ev); }
     }
 
     #[cfg(test)]

@@ -466,6 +466,9 @@ pub(crate) struct Dispatched {
     /// The title's depth and motion vector textures.
     pub depth: This,
     pub vectors: This,
+    /// Optional host-owned per-eye reprojected motion vectors (e.g. `dlss::stereo_mvec` in
+    /// Synced Sequential Stereo), in `NON_PIXEL_SHADER_RESOURCE` state.
+    pub host_vectors: Option<ID3D12Resource>,
     pub render: [u32; 2],
     pub upscale: [u32; 2],
     pub vectors_scale: [f32; 2],
@@ -503,6 +506,7 @@ struct Inputs {
     depth_inverted: bool,
     vectors_jittered: bool,
     vectors_at_output: bool,
+    per_eye_vectors: bool,
     camera: Option<Camera>,
 }
 
@@ -674,27 +678,45 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     if !fg_active {
         return;
     }
-    let Some(copies) = input_copies(depth, vectors) else {
+    let vectors_src = d.host_vectors.as_ref().unwrap_or(vectors);
+    let Some(copies) = input_copies(depth, vectors_src) else {
         pending_input(title_list, None);
         return;
     };
     crate::list::uses(list, d.depth, COPY_SOURCE);
-    crate::list::uses(list, d.vectors, COPY_SOURCE);
+    if d.host_vectors.is_none() {
+        crate::list::uses(list, d.vectors, COPY_SOURCE);
+    }
     // SAFETY: an open host list; the title's two textures in the layouts
     // it hands them to its upscaler in, which shaders read and so a copy
     // may (`crate::barriers`); our two, which every list leaves in their
     // state of rest.
     unsafe {
-        list.list.ResourceBarrier(&[
-            transition(&copies.depth, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
-            transition(&copies.vectors, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
-        ]);
-        list.list.CopyResource(&copies.depth, depth);
-        list.list.CopyResource(&copies.vectors, vectors);
-        list.list.ResourceBarrier(&[
-            transition(&copies.depth, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
-            transition(&copies.vectors, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
-        ]);
+        if let Some(hv) = d.host_vectors.as_ref() {
+            list.list.ResourceBarrier(&[
+                transition(&copies.depth, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
+                transition(&copies.vectors, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
+                transition(hv, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE),
+            ]);
+            list.list.CopyResource(&copies.depth, depth);
+            list.list.CopyResource(&copies.vectors, hv);
+            list.list.ResourceBarrier(&[
+                transition(&copies.depth, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
+                transition(&copies.vectors, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
+                transition(hv, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+            ]);
+        } else {
+            list.list.ResourceBarrier(&[
+                transition(&copies.depth, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
+                transition(&copies.vectors, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
+            ]);
+            list.list.CopyResource(&copies.depth, depth);
+            list.list.CopyResource(&copies.vectors, vectors);
+            list.list.ResourceBarrier(&[
+                transition(&copies.depth, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
+                transition(&copies.vectors, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
+            ]);
+        }
     }
     list.hold(Box::new(copies.clone()));
     COPIED.fetch_add(1, Relaxed);
@@ -710,6 +732,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         depth_inverted: d.depth_inverted,
         vectors_jittered: d.vectors_jittered,
         vectors_at_output: d.vectors_at_output,
+        per_eye_vectors: d.host_vectors.is_some(),
         camera: CAMERA_SOURCE.get().and_then(|read| read()),
     };
     pending_input(title_list, Some(inputs));
@@ -1415,7 +1438,14 @@ fn evaluate_ngx_dlss(
     let [right, up, forward, at] = view.axes();
     let width = inputs.render[0].max(1) as f32;
     let height = inputs.render[1].max(1) as f32;
-    let vr_ofa = crate::vr::ofxr_use_optical_flow();
+    // When `stereo_mvec` provides exact per-eye reprojected motion vectors in Synced Sequential Stereo
+    // and OFXR is on `Auto` (`0`), feed them directly to DLSS-G instead of zeroing MVs to Optical-Flow-only,
+    // eliminating Optical Flow foreground edge halos on generated frames!
+    let vr_ofa = if inputs.per_eye_vectors && crate::vr::ofxr_mode() == 0 {
+        false
+    } else {
+        crate::vr::ofxr_use_optical_flow()
+    };
     let _held = crate::dlss::lock();
     let map = crate::dlss::Map { params: feature.params as *mut crate::dlss::Params, layout: ngx.layout };
     map.set_resource(c"DLSSG.Backbuffer", pictures.kept.as_raw());

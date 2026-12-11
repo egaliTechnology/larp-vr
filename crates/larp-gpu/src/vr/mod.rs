@@ -1049,8 +1049,214 @@ pub(crate) fn camera_hook_recently_live() -> bool {
     last != 0 && elapsed_ms().saturating_sub(last) < 1500
 }
 
+fn fake_head_enabled() -> bool {
+    static FAKE: OnceLock<bool> = OnceLock::new();
+    *FAKE.get_or_init(|| parse_bool_env("LARP_VR_FAKE_HEAD", false))
+}
+
 pub fn head_tracking_live() -> bool {
-    HEAD_LIVE.load(Ordering::Relaxed) && DISPLAY_MODE.load(Ordering::Relaxed) == 0 && !crate::overlay::menu_shown()
+    (HEAD_LIVE.load(Ordering::Relaxed) || fake_head_enabled()) && DISPLAY_MODE.load(Ordering::Relaxed) == 0 && !crate::overlay::menu_shown()
+}
+
+/// Optional automated frame capture (`LARP_VR_CAPTURE_DIR=<dir>`) for offline visual verification
+/// of Left/Right stereo frames directly from `shown.texture` (exact VR headset input).
+pub(crate) fn maybe_capture_frame_bracketed(
+    host: &crate::host::Host,
+    src: &ID3D12Resource,
+    pre_barriers: &[crate::barriers::Texture],
+    post_barriers: &[crate::barriers::Texture],
+) {
+    static CAP_DIR: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    let Some(dir) = CAP_DIR.get_or_init(|| {
+        std::env::var_os("LARP_VR_CAPTURE_DIR")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+    }) else {
+        return;
+    };
+    static SEEN_EYE1: AtomicBool = AtomicBool::new(false);
+    static GAME_FRAMES: AtomicU32 = AtomicU32::new(0);
+    static CAPTURED: AtomicU32 = AtomicU32::new(0);
+    let max_count: u32 = std::env::var("LARP_VR_CAPTURE_COUNT")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(6);
+    if CAPTURED.load(Ordering::Relaxed) >= max_count {
+        return;
+    }
+    let Some(cam) = crate::dlssfg::current_camera() else {
+        return;
+    };
+    if !head_tracking_live() {
+        return;
+    }
+    let eye = cam.near.to_bits() & 1;
+    if eye == 1 {
+        SEEN_EYE1.store(true, Ordering::Relaxed);
+    }
+    if stereo_true() && !SEEN_EYE1.load(Ordering::Relaxed) {
+        return;
+    }
+    let start_frame: u64 = std::env::var("LARP_VR_CAPTURE_START")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(200);
+    let sr_n = crate::dlss::sr_dispatches();
+    if sr_n < start_frame {
+        return;
+    }
+    let gf = GAME_FRAMES.fetch_add(1, Ordering::Relaxed);
+    let idx = CAPTURED.fetch_add(1, Ordering::Relaxed);
+    if idx >= max_count {
+        return;
+    }
+    if idx == 0 {
+        crate::dlss::probe_stereo_mvec(host);
+    }
+    let _ = std::fs::create_dir_all(dir);
+    let out_path = dir.join(format!("f{idx:03}_eye{eye}.bmp"));
+    if let Err(e) = dump_backbuffer_bmp(host, src, pre_barriers, post_barriers, &out_path) {
+        vr_log(&format!("vr: capture {out_path:?} failed: {e}"));
+    } else {
+        vr_log(&format!("vr: captured {out_path:?} (sr={sr_n}, gf={gf}, eye={eye})"));
+    }
+}
+
+fn dump_backbuffer_bmp(
+    host: &crate::host::Host,
+    back: &ID3D12Resource,
+    pre_barriers: &[crate::barriers::Texture],
+    post_barriers: &[crate::barriers::Texture],
+    path: &std::path::Path,
+) -> Result<(), String> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_FORMAT_R10G10B10A2_UNORM,
+        DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+    };
+    let desc = unsafe { back.GetDesc() };
+    let w = desc.Width as u32;
+    let h = desc.Height;
+    let fmt = desc.Format;
+    let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+    let mut num_rows = 0u32;
+    let mut row_bytes = 0u64;
+    let mut total_bytes = 0u64;
+    unsafe {
+        host.device.GetCopyableFootprints(
+            &desc,
+            0,
+            1,
+            0,
+            Some(&mut footprint),
+            Some(&mut num_rows),
+            Some(&mut row_bytes),
+            Some(&mut total_bytes),
+        );
+    }
+    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+    let buf_desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: total_bytes,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    };
+    let mut rb: Option<ID3D12Resource> = None;
+    unsafe {
+        host.device
+            .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buf_desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut rb)
+            .map_err(|e| format!("readback alloc: {e}"))?;
+    }
+    let rb = rb.ok_or_else(|| "readback none".to_owned())?;
+    let alloc: ID3D12CommandAllocator = unsafe { host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }
+        .map_err(|e| format!("alloc: {e}"))?;
+    let list: ID3D12GraphicsCommandList = unsafe { host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None) }
+        .map_err(|e| format!("list: {e}"))?;
+    unsafe {
+        crate::barriers::record_textures(&list, pre_barriers);
+        let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::ManuallyDrop::new(Some(rb.clone())),
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+        };
+        let src_loc = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::ManuallyDrop::new(Some(back.clone())),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        list.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, None);
+        crate::barriers::record_textures(&list, post_barriers);
+        let mut dl = dst_loc;
+        let mut sl = src_loc;
+        std::mem::ManuallyDrop::drop(&mut dl.pResource);
+        std::mem::ManuallyDrop::drop(&mut sl.pResource);
+        list.Close().map_err(|e| format!("close: {e}"))?;
+        let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(|e| format!("fence: {e}"))?;
+        let ev = windows::Win32::System::Threading::CreateEventW(None, false, false, None).map_err(|e| format!("event: {e}"))?;
+        host.run_own(&list, &fence, 1).map_err(|e| format!("run_own: {e}"))?;
+        if fence.GetCompletedValue() < 1 {
+            let _ = fence.SetEventOnCompletion(1, ev);
+            let _ = windows::Win32::System::Threading::WaitForSingleObject(ev, 5000);
+        }
+        let _ = windows::Win32::Foundation::CloseHandle(ev);
+    }
+
+    let mut mapped: *mut std::ffi::c_void = std::ptr::null_mut();
+    unsafe { rb.Map(0, None, Some(&mut mapped)).map_err(|e| format!("map: {e}"))? };
+    let pitch = footprint.Footprint.RowPitch as usize;
+    let src_bytes = unsafe { std::slice::from_raw_parts(mapped as *const u8, total_bytes as usize) };
+    let bmp_stride = ((w as usize) * 3 + 3) & !3;
+    let pixel_bytes = bmp_stride * (h as usize);
+    let file_size = 54 + pixel_bytes;
+    let mut out = vec![0u8; file_size];
+    out[0..2].copy_from_slice(b"BM");
+    out[2..6].copy_from_slice(&(file_size as u32).to_le_bytes());
+    out[10..14].copy_from_slice(&54u32.to_le_bytes());
+    out[14..18].copy_from_slice(&40u32.to_le_bytes());
+    out[18..22].copy_from_slice(&(w as i32).to_le_bytes());
+    out[22..26].copy_from_slice(&(-(h as i32)).to_le_bytes()); // top-down BMP
+    out[26..28].copy_from_slice(&1u16.to_le_bytes());
+    out[28..30].copy_from_slice(&24u16.to_le_bytes());
+    out[34..38].copy_from_slice(&(pixel_bytes as u32).to_le_bytes());
+
+    for y in 0..(h as usize) {
+        let srow = &src_bytes[y * pitch..y * pitch + (w as usize) * 4];
+        let drow = &mut out[54 + y * bmp_stride..54 + y * bmp_stride + (w as usize) * 3];
+        match fmt {
+            DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => {
+                for x in 0..(w as usize) {
+                    drow[x * 3] = srow[x * 4];
+                    drow[x * 3 + 1] = srow[x * 4 + 1];
+                    drow[x * 3 + 2] = srow[x * 4 + 2];
+                }
+            }
+            DXGI_FORMAT_R10G10B10A2_UNORM => {
+                for x in 0..(w as usize) {
+                    let v = u32::from_le_bytes([srow[x * 4], srow[x * 4 + 1], srow[x * 4 + 2], srow[x * 4 + 3]]);
+                    let r = ((v & 0x3FF) >> 2) as u8;
+                    let g = (((v >> 10) & 0x3FF) >> 2) as u8;
+                    let b = (((v >> 20) & 0x3FF) >> 2) as u8;
+                    drow[x * 3] = b;
+                    drow[x * 3 + 1] = g;
+                    drow[x * 3 + 2] = r;
+                }
+            }
+            DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB | _ => {
+                for x in 0..(w as usize) {
+                    drow[x * 3] = srow[x * 4 + 2];
+                    drow[x * 3 + 1] = srow[x * 4 + 1];
+                    drow[x * 3 + 2] = srow[x * 4];
+                }
+            }
+        }
+    }
+    unsafe { rb.Unmap(0, None) };
+    std::fs::write(path, &out).map_err(|e| format!("write: {e}"))?;
+    Ok(())
 }
 
 pub fn take_head_delta() -> (f32, f32) {
