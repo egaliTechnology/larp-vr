@@ -330,6 +330,11 @@ static POSE_HISTORY: Mutex<std::collections::VecDeque<(u64, XrQuaternionf)>> =
 static VR_CONSOLE_PROFILE: AtomicU32 = AtomicU32::new(0);
 /// VR D-Pad & Menu modifier choice (`0 = Thumbrest`, `1 = A + B Touch`, `2 = Both`).
 static VR_DPAD_MOD: AtomicU32 = AtomicU32::new(0);
+/// Lock real game frames to `refresh_rate / 2` (exact `2 * predictedDisplayPeriod`) when DLSS-FG
+/// is active in VR, matching external OXFR / ASW 1:1 cadence without 3:2 pulldown judder.
+static VR_FG_HALF_LOCK: AtomicBool = AtomicBool::new(true);
+/// Live OpenXR `predictedDisplayPeriod` in nanoseconds (e.g. `13_888_900` = 72 Hz, `11_111_111` = 90 Hz).
+static DISPLAY_PERIOD_NS: AtomicU64 = AtomicU64::new(0);
 
 pub fn console_profile() -> u32 {
     VR_CONSOLE_PROFILE.load(Ordering::Relaxed)
@@ -353,6 +358,26 @@ pub fn dpad_mod_active(right_thumbrest: bool, a_touch: bool, b_touch: bool) -> b
         1 => a_touch && b_touch,
         _ => right_thumbrest || (a_touch && b_touch),
     }
+}
+
+pub fn fg_half_refresh_lock() -> bool {
+    VR_FG_HALF_LOCK.load(Ordering::Relaxed)
+}
+
+pub fn set_fg_half_refresh_lock(on: bool) {
+    VR_FG_HALF_LOCK.store(on, Ordering::Relaxed);
+}
+
+pub(crate) fn display_period() -> Option<std::time::Duration> {
+    let ns = DISPLAY_PERIOD_NS.load(Ordering::Relaxed);
+    (ns >= 5_000_000 && ns <= 25_000_000).then(|| std::time::Duration::from_nanos(ns))
+}
+
+pub(crate) fn fg_half_refresh_period() -> Option<std::time::Duration> {
+    if !active() || !fg_half_refresh_lock() {
+        return None;
+    }
+    display_period().map(|p| p * 2)
 }
 
 /// Reads `console_profile` from `vr_settings.ini` at boot before the title starts.
@@ -580,7 +605,8 @@ pub fn save_settings() {
          pass1_reuse_mode = {}\n\
          perf_overlay = {}\n\
          console_profile = {}\n\
-         dpad_mod = {}\n",
+         dpad_mod = {}\n\
+         fg_half_lock = {}\n",
         stereo_mode(),
         ofxr_mode(),
         u8::from(aer_swap_eyes()),
@@ -611,6 +637,7 @@ pub fn save_settings() {
         crate::overlay::perf::size() as u32,
         console_profile(),
         dpad_mod_mode(),
+        u8::from(fg_half_refresh_lock()),
     );
     let _ = std::fs::write(&path, body);
 }
@@ -670,6 +697,10 @@ fn load_saved_settings() {
             },
             "dpad_mod" => if let Ok(n) = val.parse::<u32>() {
                 set_dpad_mod_mode(n);
+                loaded += 1;
+            },
+            "fg_half_lock" => {
+                set_fg_half_refresh_lock(b);
                 loaded += 1;
             },
             _ => {}
@@ -2373,6 +2404,10 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
         if ref_pos.is_none() && frame.position_valid {
             ref_pos = Some(head_pos);
             hold_pos = head_pos;
+        }
+        if frame.predicted_display_period > 0 {
+            let ns = (frame.predicted_display_period as u64).clamp(5_000_000, 25_000_000);
+            DISPLAY_PERIOD_NS.store(ns, Ordering::Relaxed);
         }
         // When the F10 overlay opens, anchor it directly in front of the user's current gaze
         // as a room-fixed panel; on close, resync so VR resumes immediately.

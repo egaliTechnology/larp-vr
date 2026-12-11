@@ -1692,6 +1692,44 @@ pub(crate) fn present(
     } else if crate::streamline::active() && let Some(side) = held(&SL_SIDE).as_mut() {
         side.reap();
     }
+    // VR Half-Refresh Lock (OXFR-style pacing): when DLSS-FG is active in VR and the game
+    // renders faster than `refresh_rate / 2`, pace real presents to exact `2 * display_period`
+    // BEFORE locking `PRESENTING` so `pacer()` can freely flip the previous frame's `Kept` at
+    // the exact midpoint (`1 * display_period`), eliminating 3:2 pulldown micro-judder!
+    static LAST_VR_FG_BEAT: Mutex<Option<Instant>> = Mutex::new(None);
+    if target.1 > 0
+        && let Some(half_period) = crate::vr::fg_half_refresh_period()
+    {
+        let deadline = {
+            let mut last = LAST_VR_FG_BEAT.lock().unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            match *last {
+                Some(prev) if now.duration_since(prev) < half_period => {
+                    let target_t = prev + half_period;
+                    *last = Some(target_t);
+                    Some(target_t)
+                }
+                _ => {
+                    *last = Some(now);
+                    None
+                }
+            }
+        };
+        if let Some(target_t) = deadline {
+            loop {
+                let now = Instant::now();
+                if now >= target_t {
+                    break;
+                }
+                let rem = target_t - now;
+                if rem > Duration::from_millis(2) {
+                    std::thread::sleep(rem - Duration::from_millis(2));
+                } else {
+                    std::hint::spin_loop();
+                }
+            }
+        }
+    }
     let mut presenting = held(&PRESENTING);
     if target.1 == 0 && generated_each() == 0 {
         drop_finished(&mut presenting);
@@ -1975,7 +2013,14 @@ pub(crate) fn present(
     // Anchor pacing to when the GPU finishes generating `Generated(0)` so
     // `Kept` follows by a full half-interval instead of bunching up!
     p.anchor = pace_from_made().then_some((p.sent, now));
-    let step = p.interval / (each + 1);
+    let step = if let (Some(dp), Some(hp)) = (crate::vr::display_period(), crate::vr::fg_half_refresh_period())
+        && each == 1
+        && p.interval <= hp + Duration::from_millis(4)
+    {
+        dp
+    } else {
+        p.interval / (each + 1)
+    };
     for k in 1..each {
         p.waiting.push_back((now + step * k, Shown::Generated(k as usize), eye_opt));
     }
