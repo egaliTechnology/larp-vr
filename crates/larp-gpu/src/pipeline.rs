@@ -775,9 +775,16 @@ pub(crate) fn is_skipped(this: This) -> bool {
                 "afeea48bbb9913ad", // RTDistantShadowTraceLeakPlugTemporalUpsample4X32_Tiled
                 "e8c962358d862e3f", // RTDistantShadowTraceLeakPlug32_Tiled
             ];
+            const RT_GI: [&str; 3] = [
+                "f22a76fcb967ee59", // ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning_WithFar
+                "b58eb3ca6ee46427", // IrradianceCache_GatherVBuffer_WithFar
+                "f607780aa8e502d0", // IrradianceCache_ShadowTrace_WithFar
+            ];
             if shaders.iter().any(|s| {
                 let h = s.hash.as_str();
-                RT_REFL.contains(&h) || (rt >= 2 && RT_SHADOWS.contains(&h))
+                RT_REFL.contains(&h)
+                    || (rt >= 2 && RT_SHADOWS.contains(&h))
+                    || (rt >= 3 && RT_GI.contains(&h))
             }) {
                 return true;
             }
