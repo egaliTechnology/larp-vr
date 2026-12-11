@@ -1153,7 +1153,15 @@ impl Presenting {
             if matches!(shown, Shown::Kept) {
                 qc
             } else {
-                crate::vr::nlerp_pose(qp, qc, fg_frac)
+                // When the head is nearly still (< 0.12 deg between real frames), lock the
+                // generated frame's ATW reference pose to `qc` so real and generated frames
+                // don't alternate poses every 14 ms while looking straight ahead.
+                let dot = (qp[0] * qc[0] + qp[1] * qc[1] + qp[2] * qc[2] + qp[3] * qc[3]).abs();
+                if dot > 0.999_999_4 {
+                    qc
+                } else {
+                    crate::vr::nlerp_pose(qp, qc, fg_frac)
+                }
             }
         });
         if crate::vr::active() && !crate::overlay::menu_shown() && crate::vr::should_skip_desktop_present() {

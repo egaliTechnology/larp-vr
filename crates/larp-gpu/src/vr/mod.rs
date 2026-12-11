@@ -1916,6 +1916,13 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
     let mut pitch_still_frames: u32 = 0;
     let mut recenter_was_down = false;
     let mut prev_raw_head: Option<(XrQuaternionf, [f32; 3], bool)> = None;
+    // Adaptive One-Euro micro-jitter filters for 6DoF head position & camera orientation
+    // (eliminates sub-mm / sub-0.05 deg tracker noise when looking straight at something,
+    // while scaling cutoff up immediately on real head movement for zero lag).
+    let mut filt_pos: Option<[f32; 3]> = None;
+    let mut filt_pos_ms: u64 = 0;
+    let mut filt_cam_q: Option<XrQuaternionf> = None;
+    let mut filt_cam_ms: u64 = 0;
     let mut last_atw_target_ms: u64 = 0;
     let mut last_warp_copy_val: u64 = 0;
     let mut last_warp_roll: f32 = 0.0;
@@ -1971,12 +1978,43 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
 
         let head_q = q_norm(frame.views[0].pose.orientation);
         *LATEST_HEAD_Q.lock().unwrap_or_else(|e| e.into_inner()) = head_q;
-        let head_pos = [
+        let raw_head_pos = [
             0.5 * (frame.views[0].pose.position.x + frame.views[1].pose.position.x),
             0.5 * (frame.views[0].pose.position.y + frame.views[1].pose.position.y),
             0.5 * (frame.views[0].pose.position.z + frame.views[1].pose.position.z),
         ];
         let now_ms = elapsed_ms();
+        let head_pos = if frame.position_valid {
+            if let Some(fp) = filt_pos {
+                let dt = (now_ms.saturating_sub(filt_pos_ms) as f32 * 0.001).clamp(0.002, 0.1);
+                let dx = raw_head_pos[0] - fp[0];
+                let dy = raw_head_pos[1] - fp[1];
+                let dz = raw_head_pos[2] - fp[2];
+                let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+                if dist > 0.35 {
+                    filt_pos = Some(raw_head_pos);
+                    filt_pos_ms = now_ms;
+                    raw_head_pos
+                } else {
+                    // One-Euro adaptive alpha: min_cutoff=1.5 Hz when still, beta=20.0 when moving.
+                    let speed = dist / dt;
+                    let cutoff = 1.5 + 20.0 * speed;
+                    let tau = 1.0 / (std::f32::consts::TAU * cutoff);
+                    let alpha = (dt / (dt + tau)).clamp(0.05, 1.0);
+                    let next = [fp[0] + dx * alpha, fp[1] + dy * alpha, fp[2] + dz * alpha];
+                    filt_pos = Some(next);
+                    filt_pos_ms = now_ms;
+                    next
+                }
+            } else {
+                filt_pos = Some(raw_head_pos);
+                filt_pos_ms = now_ms;
+                raw_head_pos
+            }
+        } else {
+            filt_pos = None;
+            raw_head_pos
+        };
         // Detect OpenXR runtime system recenter snaps directly (even if the runtime does not emit
         // `REFERENCE_SPACE_CHANGE_PENDING` or snaps `LOCAL` space after the event): a human head
         // cannot jump > 14 deg or > 25 cm in a single 11-14 ms tick.
@@ -2075,12 +2113,46 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
         } else {
             ref_quat.unwrap_or(XrQuaternionf::IDENTITY)
         };
-        let rel_q = q_norm(q_mul(q_conj(active_ref), head_q));
+        // Smooth tiny sub-0.05 deg IMU/optical micro-tremor on the quaternion driving GTA VI's
+        // camera (OpenXR ATW still uses raw `head_q` for 0-latency display warp).
+        let cam_head_q = if frame.orientation_valid && !pose_snapped {
+            if let Some(fq) = filt_cam_q {
+                let dt = (now_ms.saturating_sub(filt_cam_ms) as f32 * 0.001).clamp(0.002, 0.1);
+                let dot = (fq.x * head_q.x + fq.y * head_q.y + fq.z * head_q.z + fq.w * head_q.w)
+                    .abs()
+                    .min(1.0);
+                let ang = 2.0 * dot.acos();
+                if ang > 0.35 {
+                    filt_cam_q = Some(head_q);
+                    filt_cam_ms = now_ms;
+                    head_q
+                } else {
+                    let ang_vel = ang / dt; // rad/s
+                    let cutoff = 3.5 + 45.0 * ang_vel;
+                    let tau = 1.0 / (std::f32::consts::TAU * cutoff);
+                    let alpha = (dt / (dt + tau)).clamp(0.12, 1.0);
+                    let nq = nlerp_pose([fq.x, fq.y, fq.z, fq.w], [head_q.x, head_q.y, head_q.z, head_q.w], alpha);
+                    let next = XrQuaternionf { x: nq[0], y: nq[1], z: nq[2], w: nq[3] };
+                    filt_cam_q = Some(next);
+                    filt_cam_ms = now_ms;
+                    next
+                }
+            } else {
+                filt_cam_q = Some(head_q);
+                filt_cam_ms = now_ms;
+                head_q
+            }
+        } else {
+            filt_cam_q = Some(head_q);
+            filt_cam_ms = now_ms;
+            head_q
+        };
+        let rel_q = q_norm(q_mul(q_conj(active_ref), cam_head_q));
         let (yaw, pitch, roll) = quat_to_ypr(rel_q);
         let right_stick_active = GAMEPAD_RIGHT_STICK_ACTIVE.load(Ordering::Relaxed)
             || (cs.active && (cs.right_x.abs() > 0.08 || cs.right_y.abs() > 0.08));
         *HEAD_DRIVE_STATE.lock().unwrap_or_else(|e| e.into_inner()) = HeadDriveState {
-            head_q: [head_q.x, head_q.y, head_q.z, head_q.w],
+            head_q: [cam_head_q.x, cam_head_q.y, cam_head_q.z, cam_head_q.w],
             yaw,
             pitch,
             right_stick_active,
