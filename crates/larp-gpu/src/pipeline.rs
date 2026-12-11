@@ -790,24 +790,19 @@ pub(crate) fn is_skipped(this: This) -> bool {
             }
         }
         // Safe Pass-1 Stereo Reuse (`dt = 0` Right eye in Synced Sequential Stereo).
-        // Reuses Pass 0's RT GI, RT Shadows, and RT Reflections on Pass 1 so the Right eye
-        // doesn't overwrite Left eye's temporal RT history buffers from 60 mm away.
+        // ONLY truly world-space caches (IrradianceCache + DensityShadowMapMips) are safe to reuse
+        // on Pass 1; skipping screen-space RT_REFL / RT_SHADOWS / ScreenProbes_TraceRays causes
+        // 40-pixel stereo silhouette halos & reflection ghosting around foreground object edges!
         if crate::vr::pass1_reuse_safe_active() {
-            const PASS1_WORLD_SHADERS: [&str; 7] = [
+            const PASS1_WORLD_SHADERS: [&str; 6] = [
                 "b58eb3ca6ee46427", // IrradianceCache_GatherVBuffer_WithFar
                 "a74a0746279f960d", // IrradianceCache_GatherVBuffer
                 "f607780aa8e502d0", // IrradianceCache_ShadowTrace_WithFar
                 "5f13c9550dc4ab39", // IrradianceCache_ShadowTrace
-                "f22a76fcb967ee59", // ScreenProbes_TraceRays (prevent Right eye overwriting Left eye's temporal GI history)
                 "e07a678d3f79d4cd", // CS_IrradianceCache_RegisterAllocationRequests
                 "5b2ce592c3a5dd09", // CS_DensityShadowMapMips
             ];
-            if shaders.iter().any(|s| {
-                let h = s.hash.as_str();
-                PASS1_WORLD_SHADERS.contains(&h)
-                    || RT_SHADOWS.contains(&h)
-                    || RT_REFL.contains(&h)
-            }) {
+            if shaders.iter().any(|s| PASS1_WORLD_SHADERS.contains(&s.hash.as_str())) {
                 return true;
             }
         }

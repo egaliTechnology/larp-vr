@@ -14532,7 +14532,6 @@ impl Host {
                         &plane.0.texture
                     });
                     crate::vr::submit_frame_bracketed(self, texture, ui, &pre, &post, format);
-                    crate::vr::maybe_capture_frame_bracketed(self, texture, &pre, &post);
                 } else {
                     crate::vr::submit_frame(self, &back, D3D12_RESOURCE_STATE_PRESENT, None, format, 0);
                 }

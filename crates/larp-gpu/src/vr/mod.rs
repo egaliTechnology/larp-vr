@@ -722,7 +722,9 @@ pub fn set_pass1_reuse_mode(m: u32) {
 /// True when Hybrid Pass-1 Stereo Reuse is active on Pass 1 (`dt = 0`).
 #[inline]
 pub(crate) fn pass1_reuse_safe_active() -> bool {
-    active() && PASS1_REUSE_MODE.load(Ordering::Relaxed) >= 1 && stereo_synced() && synced_freeze_active()
+    static ENV_ALLOW: OnceLock<bool> = OnceLock::new();
+    let allow = *ENV_ALLOW.get_or_init(|| std::env::var("LARP_VR_TEST_PASS1_REUSE").map_or(true, |v| v.trim() != "0"));
+    allow && active() && PASS1_REUSE_MODE.load(Ordering::Relaxed) >= 1 && stereo_synced() && synced_freeze_active()
 }
 /// Returns `(gaze_uv, is_eye_tracked)` for CheekyFoveated DLSS (`[0.5, 0.5]` when fixed).
 pub(crate) fn eye_gaze_uv() -> ([f32; 2], bool) {
@@ -1059,12 +1061,14 @@ pub fn head_tracking_live() -> bool {
 }
 
 /// Optional automated frame capture (`LARP_VR_CAPTURE_DIR=<dir>`) for offline visual verification
-/// of Left/Right stereo frames directly from `shown.texture` (exact VR headset input).
-pub(crate) fn maybe_capture_frame_bracketed(
+/// of Left/Right stereo frames (both real and DLSS-FG generated) directly from the VR ring slot.
+fn maybe_capture_vr_slot(
     host: &crate::host::Host,
-    src: &ID3D12Resource,
-    pre_barriers: &[crate::barriers::Texture],
-    post_barriers: &[crate::barriers::Texture],
+    slot_tex: &ID3D12Resource,
+    copy_fence: &ID3D12Fence,
+    copy_fval: u64,
+    explicit_eye: Option<usize>,
+    fg_frac: f32,
 ) {
     static CAP_DIR: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
     let Some(dir) = CAP_DIR.get_or_init(|| {
@@ -1075,7 +1079,6 @@ pub(crate) fn maybe_capture_frame_bracketed(
         return;
     };
     static SEEN_EYE1: AtomicBool = AtomicBool::new(false);
-    static GAME_FRAMES: AtomicU32 = AtomicU32::new(0);
     static CAPTURED: AtomicU32 = AtomicU32::new(0);
     let max_count: u32 = std::env::var("LARP_VR_CAPTURE_COUNT")
         .ok()
@@ -1090,43 +1093,55 @@ pub(crate) fn maybe_capture_frame_bracketed(
     if !head_tracking_live() {
         return;
     }
-    let eye = cam.near.to_bits() & 1;
+    let eye = explicit_eye.map_or(cam.near.to_bits() & 1, |e| (e & 1) as u32);
     if eye == 1 {
         SEEN_EYE1.store(true, Ordering::Relaxed);
     }
     if stereo_true() && !SEEN_EYE1.load(Ordering::Relaxed) {
         return;
     }
+    // Wait until past the 27-deg intro cutscene so we capture live 90-deg gameplay!
+    if cam.fov_degrees < 70.0 {
+        return;
+    }
     let start_frame: u64 = std::env::var("LARP_VR_CAPTURE_START")
         .ok()
         .and_then(|s| s.parse().ok())
-        .unwrap_or(200);
+        .unwrap_or(400);
     let sr_n = crate::dlss::sr_dispatches();
     if sr_n < start_frame {
         return;
     }
-    let gf = GAME_FRAMES.fetch_add(1, Ordering::Relaxed);
     let idx = CAPTURED.fetch_add(1, Ordering::Relaxed);
     if idx >= max_count {
         return;
+    }
+    // Wait for the VR ring copy to finish first.
+    unsafe {
+        if copy_fence.GetCompletedValue() < copy_fval {
+            if let Ok(ev) = windows::Win32::System::Threading::CreateEventW(None, false, false, None) {
+                let _ = copy_fence.SetEventOnCompletion(copy_fval, ev);
+                let _ = windows::Win32::System::Threading::WaitForSingleObject(ev, 5000);
+                let _ = windows::Win32::Foundation::CloseHandle(ev);
+            }
+        }
     }
     if idx == 0 {
         crate::dlss::probe_stereo_mvec(host);
     }
     let _ = std::fs::create_dir_all(dir);
-    let out_path = dir.join(format!("f{idx:03}_eye{eye}.bmp"));
-    if let Err(e) = dump_backbuffer_bmp(host, src, pre_barriers, post_barriers, &out_path) {
+    let kind = if fg_frac < 0.999 { "gen" } else { "real" };
+    let out_path = dir.join(format!("f{idx:03}_eye{eye}_{kind}.bmp"));
+    if let Err(e) = dump_slot_bmp(host, slot_tex, &out_path) {
         vr_log(&format!("vr: capture {out_path:?} failed: {e}"));
     } else {
-        vr_log(&format!("vr: captured {out_path:?} (sr={sr_n}, gf={gf}, eye={eye})"));
+        vr_log(&format!("vr: captured {out_path:?} (sr={sr_n}, eye={eye}, kind={kind})"));
     }
 }
 
-fn dump_backbuffer_bmp(
+fn dump_slot_bmp(
     host: &crate::host::Host,
-    back: &ID3D12Resource,
-    pre_barriers: &[crate::barriers::Texture],
-    post_barriers: &[crate::barriers::Texture],
+    slot_tex: &ID3D12Resource,
     path: &std::path::Path,
 ) -> Result<(), String> {
     use windows::Win32::Graphics::Direct3D12::*;
@@ -1134,7 +1149,7 @@ fn dump_backbuffer_bmp(
         DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_FORMAT_R10G10B10A2_UNORM,
         DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
     };
-    let desc = unsafe { back.GetDesc() };
+    let desc = unsafe { slot_tex.GetDesc() };
     let w = desc.Width as u32;
     let h = desc.Height;
     let fmt = desc.Format;
@@ -1177,19 +1192,49 @@ fn dump_backbuffer_bmp(
     let list: ID3D12GraphicsCommandList = unsafe { host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None) }
         .map_err(|e| format!("list: {e}"))?;
     unsafe {
-        crate::barriers::record_textures(&list, pre_barriers);
+        let mut to_src = [D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                    pResource: std::mem::ManuallyDrop::new(Some(slot_tex.clone())),
+                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    StateBefore: D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    StateAfter: D3D12_RESOURCE_STATE_COPY_SOURCE,
+                }),
+            },
+        }];
+        list.ResourceBarrier(&to_src);
         let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
             pResource: std::mem::ManuallyDrop::new(Some(rb.clone())),
             Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
         };
         let src_loc = D3D12_TEXTURE_COPY_LOCATION {
-            pResource: std::mem::ManuallyDrop::new(Some(back.clone())),
+            pResource: std::mem::ManuallyDrop::new(Some(slot_tex.clone())),
             Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
         };
         list.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, None);
-        crate::barriers::record_textures(&list, post_barriers);
+        let mut to_psr = [D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                    pResource: std::mem::ManuallyDrop::new(Some(slot_tex.clone())),
+                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    StateBefore: D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    StateAfter: D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                }),
+            },
+        }];
+        list.ResourceBarrier(&to_psr);
+        let t0 = &mut *to_src[0].Anonymous.Transition;
+        std::mem::ManuallyDrop::drop(&mut t0.pResource);
+        std::mem::ManuallyDrop::drop(&mut to_src[0].Anonymous.Transition);
+        let t1 = &mut *to_psr[0].Anonymous.Transition;
+        std::mem::ManuallyDrop::drop(&mut t1.pResource);
+        std::mem::ManuallyDrop::drop(&mut to_psr[0].Anonymous.Transition);
         let mut dl = dst_loc;
         let mut sl = src_loc;
         std::mem::ManuallyDrop::drop(&mut dl.pResource);
@@ -1947,6 +1992,9 @@ fn submit_frame_inner(
     }
     if let Some((rb_buf, row_pitch, path)) = dump_req_out {
         finish_dump_readback(&ring.mailbox.copy_fence, fval, &rb_buf, row_pitch, fmt, w, h, &path);
+    }
+    if let Some(slot_tex) = ring.ring[slot].as_ref() {
+        maybe_capture_vr_slot(host, slot_tex, &ring.mailbox.copy_fence, fval, explicit_eye, fg_frac);
     }
 
     let now_submit_ms = elapsed_ms();
