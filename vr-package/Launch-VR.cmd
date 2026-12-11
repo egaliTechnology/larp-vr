@@ -109,22 +109,27 @@ if not defined LARP_VR_EDGE_FADE set "LARP_VR_EDGE_FADE=3.0"
 if not defined LARP_VR_GAMMA set "LARP_VR_GAMMA=1.0"
 if not defined LARP_VR_FOV set "LARP_VR_FOV=auto"
 
-:: Console profile & graphics defaults (Xbox Series X)
-if not defined LARP_CONSOLE set "LARP_CONSOLE=series-x"
+:: Console profile & graphics defaults (Console Profile is controlled via F10 -> VR -> Console Profile;
+:: defaults to Xbox Series X unless overridden here with LARP_CONSOLE=series-s / series-x)
+set "CONSOLE_ARG="
+if defined LARP_CONSOLE set "CONSOLE_ARG=--console %LARP_CONSOLE%"
 if not defined LARP_TEXTURE_DETAIL set "LARP_TEXTURE_DETAIL=full"
-if not defined LARP_FRAME_RATE set "LARP_FRAME_RATE=60"
+if not defined LARP_FRAME_RATE set "LARP_FRAME_RATE=120"
 
 echo ============================================================
 echo  GTA VI PCVR (larp-vr / VIVR baseline + OpenXR D3D12)
 echo ============================================================
 echo  Larp Dir  : %LARP_DIR%
 echo  Game Dir  : %GAME_DIR%
-echo  Console   : %LARP_CONSOLE%
-echo  IPD       : %LARP_VR_IPD% mm (0 = flat 2D)
-echo  Zoom      : %LARP_VR_FOV_SCALE%x  ^|  Turn: %LARP_VR_HEAD_GAIN%x  ^|  ATW: %LARP_VR_ATW_MS% ms
-echo  D-Pad     : Right Thumbrest + Left Stick
-echo  Recenter  : F8 or LB+RB+Y (VR: Right Thumbrest + Y)
-echo  VR Menu   : F10 or View+Menu (VR: Right Thumbrest + X)
+if defined LARP_CONSOLE (
+    echo  Console   : %LARP_CONSOLE% ^(env override^)
+) else (
+    echo  Console   : Auto ^(F10 -^> VR -^> Console Profile, default Series X^)
+)
+echo  FPS Cap   : %LARP_FRAME_RATE% fps
+echo  D-Pad     : Right Thumbrest ^(or A+B Touch^) + Left Stick
+echo  Recenter  : F8 or LB+RB+Y ^(VR: Left Grip + Right Grip + Y^)
+echo  VR Menu   : F10 or View+Menu ^(VR: Left Grip + Right Grip + X^)
 echo  FirstPers : F7
 echo ============================================================
 echo.
@@ -132,7 +137,7 @@ echo.
 if not defined RUST_LOG set "RUST_LOG=warn,larp_gpu::vr=info"
 
 pushd "%LARP_DIR%"
-"%LARP_EXE%" run "%GAME_DIR%\game_scarlett_master.exe" --console %LARP_CONSOLE% --execute
+"%LARP_EXE%" run "%GAME_DIR%\game_scarlett_master.exe" %CONSOLE_ARG% --execute
 set "RC=%ERRORLEVEL%"
 popd
 if not "%RC%"=="0" (
