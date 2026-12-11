@@ -766,7 +766,7 @@ pub(crate) fn is_skipped(this: This) -> bool {
                 "3592426e3e9142d8", // Primary_GatherVBuffer_WithFar
                 "36f04a4ed0ad1d9b", // GatherAlphaVBuffer_WithFar
             ];
-            const RT_SHADOWS: [&str; 9] = [
+            const RT_SHADOWS: [&str; 7] = [
                 "0873f80dd84a3c5c", // RaytraceShadows_Mixed
                 "17829ac71aab4e8d", // RTDistantShadowTraceTemporalUpsample4X32_Tiled
                 "32ed072b9f845048", // LaserLightShadowRaytracing
@@ -774,11 +774,11 @@ pub(crate) fn is_skipped(this: This) -> bool {
                 "a1b20bc47e3c9597", // RTDistantShadowTrace32_Tiled
                 "afeea48bbb9913ad", // RTDistantShadowTraceLeakPlugTemporalUpsample4X32_Tiled
                 "e8c962358d862e3f", // RTDistantShadowTraceLeakPlug32_Tiled
-                "f22a76fcb967ee59", // ScreenProbes_TraceRays (screen-space; jumps between eyes in stereo)
-                "f607780aa8e502d0", // IrradianceCache_ShadowTrace_WithFar (GI shadow trace; jumps between eyes)
             ];
-            const RT_GI: [&str; 1] = [
+            const RT_GI: [&str; 3] = [
                 "b58eb3ca6ee46427", // IrradianceCache_GatherVBuffer_WithFar (world-space bounce lighting)
+                "f22a76fcb967ee59", // ScreenProbes_TraceRays (GI screen probes)
+                "f607780aa8e502d0", // IrradianceCache_ShadowTrace_WithFar (GI shadow trace)
             ];
             if shaders.iter().any(|s| {
                 let h = s.hash.as_str();
@@ -791,11 +791,12 @@ pub(crate) fn is_skipped(this: This) -> bool {
         }
         // Safe Pass-1 Stereo Reuse (`dt = 0` Right eye in Synced Sequential Stereo).
         if crate::vr::pass1_reuse_safe_active() {
-            const PASS1_WORLD_SHADERS: [&str; 6] = [
+            const PASS1_WORLD_SHADERS: [&str; 7] = [
                 "b58eb3ca6ee46427", // IrradianceCache_GatherVBuffer_WithFar
                 "a74a0746279f960d", // IrradianceCache_GatherVBuffer
                 "f607780aa8e502d0", // IrradianceCache_ShadowTrace_WithFar
                 "5f13c9550dc4ab39", // IrradianceCache_ShadowTrace
+                "f22a76fcb967ee59", // ScreenProbes_TraceRays (prevent Right eye overwriting Left eye's temporal GI history)
                 "e07a678d3f79d4cd", // CS_IrradianceCache_RegisterAllocationRequests
                 "5b2ce592c3a5dd09", // CS_DensityShadowMapMips
             ];
