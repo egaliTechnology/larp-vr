@@ -115,6 +115,23 @@ fn resolution_opt(s: &State) -> Option<usize> {
     s.opts.iter().position(|o| o.def.key == "resolution")
 }
 
+/// Indices into `resolution`'s `choices` that are 4:3 VR resolutions (`w * 3 == h * 4`).
+fn vr_resolution_indices(s: &State) -> Vec<usize> {
+    let Some(o) = resolution_opt(s) else { return Vec::new() };
+    s.opts[o]
+        .def
+        .choices
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| {
+            let (ws, hs) = c.text.split_once('x')?;
+            let w: u64 = ws.parse().ok()?;
+            let h: u64 = hs.parse().ok()?;
+            (w * 3 == h * 4).then_some(i)
+        })
+        .collect()
+}
+
 fn vr_choices(s: &State, r: VrRow) -> Vec<String> {
     match r {
         VrRow::FirstPerson => vec!["Third Person".into(), "First Person".into()],
@@ -135,7 +152,9 @@ fn vr_choices(s: &State, r: VrRow) -> Vec<String> {
         VrRow::Resolution => {
             if let Some(o) = resolution_opt(s) {
                 let mut v = vec!["default".into()];
-                v.extend(s.opts[o].def.choices.iter().map(|c| c.text.to_owned()));
+                for i in vr_resolution_indices(s) {
+                    v.push(s.opts[o].def.choices[i].text.to_owned());
+                }
                 v
             } else {
                 vec!["default".into()]
@@ -203,7 +222,13 @@ fn vr_current_idx(s: &State, r: VrRow) -> usize {
         VrRow::FirstPerson => usize::from(crate::firstperson::on()),
         VrRow::DisplayMode => (vr::display_mode() as usize).min(4),
         VrRow::ConsoleProfile => (vr::console_profile() as usize).min(1),
-        VrRow::Resolution => resolution_opt(s).map_or(0, |o| index(s.opts[o].wanted)),
+        VrRow::Resolution => resolution_opt(s).map_or(0, |o| {
+            let Some(real_idx) = s.opts[o].wanted else { return 0 };
+            vr_resolution_indices(s)
+                .iter()
+                .position(|&i| i == real_idx)
+                .map_or(0, |p| p + 1)
+        }),
         VrRow::StereoMode => (vr::stereo_mode() as usize).min(4),
         VrRow::OfxrMode => (vr::ofxr_mode() as usize).min(4),
         VrRow::FoveatedDlss => nearest_u32(VR_FOV_DLSS_STEPS, vr::foveated_dlss_pct()),
@@ -230,10 +255,19 @@ fn vr_apply(s: &mut State, r: VrRow, idx: usize) {
     match r {
         VrRow::FirstPerson => crate::firstperson::set(idx != 0),
         VrRow::DisplayMode => vr::set_display_mode(idx as u32),
-        VrRow::ConsoleProfile => vr::set_console_profile(idx as u32),
+        VrRow::ConsoleProfile => {
+            vr::set_console_profile(idx as u32);
+            s.menu.note = Some("Console Profile saved — takes effect on next restart.".to_owned());
+        }
         VrRow::Resolution => {
             if let Some(o) = resolution_opt(s) {
-                change(s, o, pick(idx));
+                let real_idx = if idx == 0 {
+                    None
+                } else {
+                    vr_resolution_indices(s).get(idx - 1).copied()
+                };
+                change(s, o, real_idx);
+                s.menu.note = Some("Resolution saved — takes effect on next restart.".to_owned());
             }
             return;
         }
@@ -1205,7 +1239,11 @@ fn show_vr(s: &State) {
             let txt = choices.get(cur).map(String::as_str).unwrap_or("");
             spans.push(span(VALUE_AT, txt.to_owned(), Tone::Value));
         }
-        spans.push(span(WHEN_AT, "now", Tone::Now));
+        let (when_txt, when_tone) = match item {
+            VrRow::Resolution | VrRow::ConsoleProfile => ("restart", Tone::Dim),
+            _ => ("now", Tone::Now),
+        };
+        spans.push(span(WHEN_AT, when_txt, when_tone));
         rows.push(row(if selected { Band::Selected } else { Band::Plain }, spans));
     }
     rows.push(rule());
