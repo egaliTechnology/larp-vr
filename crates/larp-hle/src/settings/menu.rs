@@ -296,7 +296,28 @@ fn vr_apply(s: &mut State, r: VrRow, idx: usize) {
         VrRow::FoveatedDlss => vr::set_foveated_dlss_pct(VR_FOV_DLSS_STEPS[idx.min(VR_FOV_DLSS_STEPS.len() - 1)]),
         VrRow::DlssNr => vr::set_dlss_nr_mode(idx as u32),
         VrRow::Vrs => vr::set_vrs_mode(idx as u32),
-        VrRow::RayTracing => vr::set_rt_mode(idx as u32),
+        VrRow::RayTracing => {
+            vr::set_rt_mode(idx as u32);
+            // Sync GTA VI's live (`When::Now`) native RT/screen-space shadow and water SSR
+            // toggles so `GI Only` / `Off` cleanly fall back to world-space raster shadows
+            // (eliminating eye-to-eye shadow jumping indoors/outdoors) and world-space reflections.
+            let shadow_val = if idx >= 2 { Some(0) } else { None };
+            let ssr_val = if idx >= 1 { Some(0) } else { None };
+            for (key, val) in [
+                ("rt_local_shadows", shadow_val),
+                ("rt_directional_shadows", shadow_val),
+                ("rt_lod_light_shadows", shadow_val),
+                ("rt_dynamic_shadows", shadow_val),
+                ("directional_screen_space_shadow_quality", shadow_val),
+                ("water_reflection_ssr", ssr_val),
+            ] {
+                if let Some(o) = s.opts.iter().position(|opt| opt.def.key == key) {
+                    if s.opts[o].wanted != val {
+                        change(s, o, val);
+                    }
+                }
+            }
+        }
         VrRow::TimeOfDay => vr::set_time_of_day_mode(idx as u32),
         VrRow::PerfOverlay => {
             use larp_gpu::overlay::perf::{Size, set_size};
