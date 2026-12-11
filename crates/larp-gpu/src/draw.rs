@@ -3322,7 +3322,7 @@ impl State {
             // Only allow VRS on single-RTV HDR scene color passes (skip MRT G-Buffer passes where
             // RTV 0 is color while RTV 1..N are Normals, Material IDs, Visibility, or Motion Vectors).
             let single_rtv = rtvs.len() == 1;
-            crate::vr::vrs::apply_for_targets(&list.list, tw, th, tfmt, single_rtv, &mut self.vrs_bound);
+            crate::vr::vrs::apply_for_targets(list, tw, th, tfmt, single_rtv, &mut self.vrs_bound);
         }
         self.scratch.rtvs = rtvs;
     }

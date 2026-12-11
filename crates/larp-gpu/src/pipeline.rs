@@ -760,7 +760,7 @@ pub(crate) fn is_skipped(this: This) -> bool {
         //       empty 0-triangle TLAS so every RT shader still writes clean miss/fallback
         //       outputs without leaving aliased VRAM textures overlaid on screen!).
         let rt = crate::vr::rt_mode();
-        if rt == 1 || rt == 2 {
+        if rt != 0 {
             const RT_REFL: [&str; 3] = [
                 "6d7fe7745ab9c6d8", // RaytraceVBuffer_RayBinning_ShaderBinning_Mixed_WithFar
                 "3592426e3e9142d8", // Primary_GatherVBuffer_WithFar

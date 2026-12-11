@@ -62,10 +62,17 @@ fn caps(device: &ID3D12Device) -> &'static VrsCaps {
     })
 }
 
-struct VrsImage {
+const VRS_RING_SLOTS: usize = 6;
+
+struct VrsSlot {
     tex: ID3D12Resource,
     upload: ID3D12Resource,
     upload_ptr: usize,
+}
+
+struct VrsImage {
+    slots: Vec<VrsSlot>,
+    cursor: usize,
     tw: u32,
     th: u32,
     row_pitch: u32,
@@ -148,20 +155,6 @@ fn create_image(device: &ID3D12Device, tw: u32, th: u32) -> Option<VrsImage> {
         Flags: D3D12_RESOURCE_FLAG_NONE,
     };
     let heap_def = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-    let mut tex: Option<ID3D12Resource> = None;
-    unsafe {
-        device
-            .CreateCommittedResource(
-                &heap_def,
-                D3D12_HEAP_FLAG_NONE,
-                &tex_desc,
-                D3D12_RESOURCE_STATE_SHADING_RATE_SOURCE,
-                None,
-                &mut tex,
-            )
-            .ok()?;
-    }
-    let tex = tex?;
     let buf_desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Alignment: 0,
@@ -175,26 +168,43 @@ fn create_image(device: &ID3D12Device, tw: u32, th: u32) -> Option<VrsImage> {
         Flags: D3D12_RESOURCE_FLAG_NONE,
     };
     let heap_up = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
-    let mut upload: Option<ID3D12Resource> = None;
-    unsafe {
-        device
-            .CreateCommittedResource(
-                &heap_up,
-                D3D12_HEAP_FLAG_NONE,
-                &buf_desc,
-                D3D12_RESOURCE_STATE_GENERIC_READ,
-                None,
-                &mut upload,
-            )
-            .ok()?;
+    let mut slots = Vec::with_capacity(VRS_RING_SLOTS);
+    for _ in 0..VRS_RING_SLOTS {
+        let mut tex: Option<ID3D12Resource> = None;
+        unsafe {
+            device
+                .CreateCommittedResource(
+                    &heap_def,
+                    D3D12_HEAP_FLAG_NONE,
+                    &tex_desc,
+                    D3D12_RESOURCE_STATE_SHADING_RATE_SOURCE,
+                    None,
+                    &mut tex,
+                )
+                .ok()?;
+        }
+        let tex = tex?;
+        let mut upload: Option<ID3D12Resource> = None;
+        unsafe {
+            device
+                .CreateCommittedResource(
+                    &heap_up,
+                    D3D12_HEAP_FLAG_NONE,
+                    &buf_desc,
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                    None,
+                    &mut upload,
+                )
+                .ok()?;
+        }
+        let upload = upload?;
+        let mut ptr = std::ptr::null_mut();
+        unsafe { upload.Map(0, None, Some(&mut ptr)).ok()? };
+        slots.push(VrsSlot { tex, upload, upload_ptr: ptr as usize });
     }
-    let upload = upload?;
-    let mut ptr = std::ptr::null_mut();
-    unsafe { upload.Map(0, None, Some(&mut ptr)).ok()? };
     Some(VrsImage {
-        tex,
-        upload,
-        upload_ptr: ptr as usize,
+        slots,
+        cursor: 0,
         tw,
         th,
         row_pitch,
@@ -222,13 +232,14 @@ fn is_vrs_safe_color_format(dxgi_fmt: i32) -> bool {
 /// color format (`R11G11B10_FLOAT`, `R16G16B16A16_FLOAT`, `R8G8B8A8_UNORM*`, `R10G10B10A2_UNORM`),
 /// leaving Visibility Buffers (`R32_UINT` / `R32G32_UINT`), shadow maps, and HUD untouched at `1×1`.
 pub(crate) fn apply_for_targets(
-    list: &ID3D12GraphicsCommandList,
+    host_list: &crate::host::HostList,
     target_w: u32,
     target_h: u32,
     target_fmt: i32,
     has_color: bool,
     was_bound: &mut bool,
 ) {
+    let list = &host_list.list;
     let mode = if super::active() { super::vrs_mode() } else { 0 };
     // Only apply VRS on rectangular scene color targets with safe color formats (never integer
     // Visibility Buffers, motion vectors, square cubemap/shadow atlases, or 3840x2160 HUD!).
@@ -263,9 +274,9 @@ pub(crate) fn apply_for_targets(
     let tw = target_w.div_ceil(c.tile_size).max(1);
     let th = target_h.div_ceil(c.tile_size).max(1);
     let (gaze_uv, eye_tracked) = super::eye_gaze_uv();
-    // Quantize gaze to 2% grid so fixations require zero upload copies.
-    let qu = (gaze_uv[0] * 50.0).round() as u32;
-    let qv = (gaze_uv[1] * 50.0).round() as u32;
+    // Quantize gaze to 4% grid so fixations and micro-saccades require zero upload copies.
+    let qu = (gaze_uv[0] * 25.0).round() as u32;
+    let qv = (gaze_uv[1] * 25.0).round() as u32;
     let key = (mode, qu, qv);
 
     let (tex, need_upload, upload_info) = {
@@ -283,14 +294,19 @@ pub(crate) fn apply_for_targets(
         let img = &mut g[pos];
         let dirty = img.last_key != key;
         if dirty {
+            img.cursor = (img.cursor + 1) % img.slots.len();
+            let slot = &img.slots[img.cursor];
             let slice = unsafe {
-                std::slice::from_raw_parts_mut(img.upload_ptr as *mut u8, (img.row_pitch * img.th) as usize)
+                std::slice::from_raw_parts_mut(slot.upload_ptr as *mut u8, (img.row_pitch * img.th) as usize)
             };
             fill_rates(slice, img.tw, img.th, img.row_pitch, gaze_uv, mode);
             img.last_key = key;
         }
-        (img.tex.clone(), dirty, (img.upload.clone(), img.tw, img.th, img.row_pitch))
+        let slot = &img.slots[img.cursor];
+        (slot.tex.clone(), dirty, (slot.upload.clone(), img.tw, img.th, img.row_pitch))
     };
+
+    host_list.hold(Box::new((tex.clone(), upload_info.0.clone())));
 
     unsafe {
         if need_upload {
@@ -379,7 +395,7 @@ mod tests {
         let th = 2448u32.div_ceil(c.tile_size);
         let img = create_image(&dev, tw, th).expect("VRS image create");
         let slice = unsafe {
-            std::slice::from_raw_parts_mut(img.upload_ptr as *mut u8, (img.row_pitch * img.th) as usize)
+            std::slice::from_raw_parts_mut(img.slots[0].upload_ptr as *mut u8, (img.row_pitch * img.th) as usize)
         };
         fill_rates(slice, img.tw, img.th, img.row_pitch, [0.5, 0.5], 2);
         let alloc: ID3D12CommandAllocator =
@@ -389,7 +405,7 @@ mod tests {
         let combiners = [D3D12_SHADING_RATE_COMBINER_PASSTHROUGH, D3D12_SHADING_RATE_COMBINER_OVERRIDE];
         unsafe {
             list.RSSetShadingRate(D3D12_SHADING_RATE_1X1, Some(combiners.as_ptr()));
-            list.RSSetShadingRateImage(&img.tex);
+            list.RSSetShadingRateImage(&img.slots[0].tex);
             list.RSSetShadingRateImage(None);
             list.Close().expect("close");
         }
