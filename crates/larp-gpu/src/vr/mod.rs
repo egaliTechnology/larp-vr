@@ -1966,7 +1966,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
                     (packed & 0xFFFF) as f32 / f32::from(u16::MAX),
                 )
             };
-            xr.apply_haptics(l_amp, r_amp);
+            xr.apply_haptics(l_amp, r_amp, rumble_now);
         }
 
         let head_q = q_norm(frame.views[0].pose.orientation);

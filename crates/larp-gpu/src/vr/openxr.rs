@@ -811,6 +811,8 @@ struct ControllerActions {
     left_haptic: XrAction,
     right_haptic: XrAction,
     haptic_active: [bool; 2],
+    haptic_last_amp: [f32; 2],
+    haptic_last_ms: [u64; 2],
 }
 
 /// Live OpenXR D3D12 session.
@@ -1667,9 +1669,9 @@ impl OpenXrSession {
     }
 
     /// Drives left & right VR controller haptics (`0.0..=1.0`).
-    /// Uses 100 ms continuous vibration pulses while active and immediately calls
-    /// `xrStopHapticFeedback` once when a hand drops to zero.
-    pub fn apply_haptics(&mut self, left: f32, right: f32) {
+    /// Rate-limits OpenXR haptic IPC to ~22 Hz (unless amplitude jumps sharply) so ambient
+    /// rumble never stalls the OpenXR render thread, and stops immediately when zero.
+    pub fn apply_haptics(&mut self, left: f32, right: f32, now_ms: u64) {
         if !self.session_running || self.session_state != XR_SESSION_STATE_FOCUSED {
             return;
         }
@@ -1689,26 +1691,35 @@ impl OpenXrSession {
                 subactionPath: XR_NULL_PATH,
             };
             if amp > 0.01 {
-                let vib = XrHapticVibration {
-                    ty: XR_TYPE_HAPTIC_VIBRATION,
-                    next: ptr::null(),
-                    duration: 100_000_000, // 100 ms continuous pulse refreshed each XR frame
-                    frequency: XR_FREQUENCY_UNSPECIFIED,
-                    amplitude: amp,
-                };
-                unsafe {
-                    let _ = (self.fns.apply_haptic)(
-                        self.session,
-                        &info,
-                        (&vib as *const XrHapticVibration).cast::<XrHapticBaseHeader>(),
-                    );
+                let due = !a.haptic_active[idx]
+                    || now_ms.saturating_sub(a.haptic_last_ms[idx]) >= 45
+                    || (amp - a.haptic_last_amp[idx]).abs() >= 0.10;
+                if due {
+                    let vib = XrHapticVibration {
+                        ty: XR_TYPE_HAPTIC_VIBRATION,
+                        next: ptr::null(),
+                        duration: 100_000_000, // 100 ms continuous pulse refreshed every ~45 ms
+                        frequency: XR_FREQUENCY_UNSPECIFIED,
+                        amplitude: amp,
+                    };
+                    unsafe {
+                        let _ = (self.fns.apply_haptic)(
+                            self.session,
+                            &info,
+                            (&vib as *const XrHapticVibration).cast::<XrHapticBaseHeader>(),
+                        );
+                    }
+                    a.haptic_active[idx] = true;
+                    a.haptic_last_amp[idx] = amp;
+                    a.haptic_last_ms[idx] = now_ms;
                 }
-                a.haptic_active[idx] = true;
             } else if a.haptic_active[idx] {
                 unsafe {
                     let _ = (self.fns.stop_haptic)(self.session, &info);
                 }
                 a.haptic_active[idx] = false;
+                a.haptic_last_amp[idx] = 0.0;
+                a.haptic_last_ms[idx] = now_ms;
             }
         }
     }
@@ -1820,6 +1831,8 @@ fn init_controller_actions(
             left_haptic: make_action(b"left_haptic", b"Left Controller Haptics", XR_ACTION_TYPE_VIBRATION_OUTPUT)?,
             right_haptic: make_action(b"right_haptic", b"Right Controller Haptics", XR_ACTION_TYPE_VIBRATION_OUTPUT)?,
             haptic_active: [false; 2],
+            haptic_last_amp: [0.0; 2],
+            haptic_last_ms: [0; 2],
         };
 
         let suggest = |profile: &str, pairs: &[(XrAction, &str)]| {

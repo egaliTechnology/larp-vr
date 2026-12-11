@@ -208,13 +208,12 @@ fn create_image(device: &ID3D12Device, tw: u32, th: u32) -> Option<VrsImage> {
 /// and depth/stencil/material-ID formats.
 #[inline]
 fn is_vrs_safe_color_format(dxgi_fmt: i32) -> bool {
+    // Only single-RTV HDR scene lighting/shading formats (excludes MRT G-Buffers,
+    // integer Visibility Buffers, motion vectors, depth, and 8-bit post-process/UI).
     matches!(
         dxgi_fmt,
-        10  // DXGI_FORMAT_R16G16B16A16_FLOAT
-        | 24 // DXGI_FORMAT_R10G10B10A2_UNORM
+        10   // DXGI_FORMAT_R16G16B16A16_FLOAT
         | 26 // DXGI_FORMAT_R11G11B10_FLOAT
-        | 28 // DXGI_FORMAT_R8G8B8A8_UNORM
-        | 29 // DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
     )
 }
 

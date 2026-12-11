@@ -114,7 +114,7 @@ if not defined LARP_VR_FOV set "LARP_VR_FOV=auto"
 set "CONSOLE_ARG="
 if defined LARP_CONSOLE set "CONSOLE_ARG=--console %LARP_CONSOLE%"
 if not defined LARP_TEXTURE_DETAIL set "LARP_TEXTURE_DETAIL=full"
-if not defined LARP_FRAME_RATE set "LARP_FRAME_RATE=120"
+if not defined LARP_FRAME_RATE set "LARP_FRAME_RATE=60"
 
 echo ============================================================
 echo  GTA VI PCVR (larp-vr / VIVR baseline + OpenXR D3D12)
