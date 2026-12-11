@@ -666,8 +666,6 @@ void CS_Warp(uint3 tid : SV_DispatchThreadID)
                 if (left_blk && right_blk && mid.a < 0.50)
                     h = 0.0;
             }
-            if ((flags & (F_RETICLE | F_HIDE_UI_CENTER)) != 0u && length(ui_uv - float2(0.5, 0.5)) < 0.075)
-                h = 0.0;
             c.rgb = c.rgb * (1.0 - h.a) + h.rgb;
         }
     }
