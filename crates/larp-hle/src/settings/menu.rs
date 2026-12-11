@@ -64,6 +64,7 @@ fn nearest_u32(steps: &[u32], val: u32) -> usize {
 enum VrRow {
     FirstPerson,
     DisplayMode,
+    ConsoleProfile,
     Resolution,
     StereoMode,
     OfxrMode,
@@ -88,6 +89,7 @@ enum VrRow {
 const VR_ROWS: &[VrRow] = &[
     VrRow::FirstPerson,
     VrRow::DisplayMode,
+    VrRow::ConsoleProfile,
     VrRow::Resolution,
     VrRow::StereoMode,
     VrRow::OfxrMode,
@@ -123,6 +125,13 @@ fn vr_choices(s: &State, r: VrRow) -> Vec<String> {
             "3D Screen (Large)".into(),
             "3D Screen (IMAX)".into(),
         ],
+        VrRow::ConsoleProfile => {
+            let booted_s = larp_gpu::console::current() == larp_gpu::console::Console::SeriesS;
+            vec![
+                if booted_s { "Xbox Series X (Restart)".into() } else { "Xbox Series X".into() },
+                if booted_s { "Xbox Series S".into() } else { "Xbox Series S (Restart)".into() },
+            ]
+        }
         VrRow::Resolution => {
             if let Some(o) = resolution_opt(s) {
                 let mut v = vec!["default".into()];
@@ -193,6 +202,7 @@ fn vr_current_idx(s: &State, r: VrRow) -> usize {
     match r {
         VrRow::FirstPerson => usize::from(crate::firstperson::on()),
         VrRow::DisplayMode => (vr::display_mode() as usize).min(4),
+        VrRow::ConsoleProfile => (vr::console_profile() as usize).min(1),
         VrRow::Resolution => resolution_opt(s).map_or(0, |o| index(s.opts[o].wanted)),
         VrRow::StereoMode => (vr::stereo_mode() as usize).min(4),
         VrRow::OfxrMode => (vr::ofxr_mode() as usize).min(4),
@@ -220,6 +230,7 @@ fn vr_apply(s: &mut State, r: VrRow, idx: usize) {
     match r {
         VrRow::FirstPerson => crate::firstperson::set(idx != 0),
         VrRow::DisplayMode => vr::set_display_mode(idx as u32),
+        VrRow::ConsoleProfile => vr::set_console_profile(idx as u32),
         VrRow::Resolution => {
             if let Some(o) = resolution_opt(s) {
                 change(s, o, pick(idx));
@@ -288,6 +299,7 @@ fn vr_row_meta(r: VrRow) -> (&'static str, &'static str) {
     match r {
         VrRow::FirstPerson => ("Camera Perspective", "Toggle First Person and Third Person live (or press F7)."),
         VrRow::DisplayMode => ("VR Display Mode", "VR (Head Tracked) is default, or choose a room-fixed 3D Screen (Small/Med/Large/IMAX)."),
+        VrRow::ConsoleProfile => ("Console Profile", "Switch between Xbox Series X and Xbox Series S (lighter graphics/LODs for higher FPS). Takes effect on next launch."),
         VrRow::Resolution => ("Resolution", "Output render resolution (takes effect on next start; saved to settings.ini)."),
         VrRow::StereoMode => ("Stereo Projection", "Parallel/Converged Depth 3D, True Stereo (AER), Synced Stereo (Non-AER), or Mono 2D VR."),
         VrRow::OfxrMode => ("Frame Gen / OFXR", "Auto/DLSS-FG modes also enable DLSS Frame Generation in Picture settings; Depth ASW / ATW Only disable FG."),

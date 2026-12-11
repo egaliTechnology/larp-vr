@@ -9,7 +9,7 @@ pub fn run(
     unimplemented: Unimplemented,
     strict: bool,
     execute: bool,
-    console: Console,
+    console: Option<Console>,
     stream_budget: Option<u64>,
     card_budget: Option<u64>,
     title_args: &[String],
@@ -78,6 +78,14 @@ pub fn run(
     let temp = cfg.data_subdir(&format!("{:08X}/temp", title.id))?;
     larp_hle::modules::files::mount_at('T', &temp);
     larp_hle::runtime::set_title(larp_hle::runtime::Title { storage, ..title });
+    let console = console.unwrap_or_else(|| {
+        if larp_gpu::vr::saved_console_is_series_s() {
+            Console::SeriesS
+        } else {
+            Console::SeriesX
+        }
+    });
+    larp_gpu::vr::set_console_profile(u32::from(matches!(console, Console::SeriesS)));
     larp_hle::console::set(match console {
         Console::SeriesX => larp_hle::console::Console::SeriesX,
         Console::SeriesS => larp_hle::console::Console::SeriesS,

@@ -326,6 +326,34 @@ static POSE_HISTORY: Mutex<std::collections::VecDeque<(u64, XrQuaternionf)>> =
     Mutex::new(std::collections::VecDeque::new());
 
 /// Latest polled OpenXR VR controller state (sticks, triggers, grips, face/menu buttons).
+/// Emulated Xbox console profile (`0 = Xbox Series X`, `1 = Xbox Series S`; takes effect on next launch).
+static VR_CONSOLE_PROFILE: AtomicU32 = AtomicU32::new(0);
+
+pub fn console_profile() -> u32 {
+    VR_CONSOLE_PROFILE.load(Ordering::Relaxed)
+}
+
+pub fn set_console_profile(v: u32) {
+    VR_CONSOLE_PROFILE.store(v.min(1), Ordering::Relaxed);
+}
+
+/// Reads `console_profile` from `vr_settings.ini` at boot before the title starts.
+pub fn saved_console_is_series_s() -> bool {
+    let Ok(text) = std::fs::read_to_string(vr_settings_path()) else {
+        return false;
+    };
+    for raw in text.lines() {
+        let line = raw.trim();
+        if let Some((k, v)) = line.split_once('=') {
+            if k.trim() == "console_profile" {
+                let val = v.trim().to_ascii_lowercase();
+                return matches!(val.as_str(), "1" | "series-s" | "seriess" | "s" | "true");
+            }
+        }
+    }
+    false
+}
+
 /// Latest packed VR controller rumble amplitudes from `larp-hle` (`(left_u16 << 16) | right_u16`).
 static VR_RUMBLE_LEVELS: AtomicU64 = AtomicU64::new(0);
 /// Timestamp (`elapsed_ms()`) of the last rumble update so haptics auto-stop on pause/stall.
@@ -532,7 +560,8 @@ pub fn save_settings() {
          vrs_mode = {}\n\
          rt_mode = {}\n\
          pass1_reuse_mode = {}\n\
-         perf_overlay = {}\n",
+         perf_overlay = {}\n\
+         console_profile = {}\n",
         stereo_mode(),
         ofxr_mode(),
         u8::from(aer_swap_eyes()),
@@ -561,6 +590,7 @@ pub fn save_settings() {
         rt_mode(),
         pass1_reuse_mode(),
         crate::overlay::perf::size() as u32,
+        console_profile(),
     );
     let _ = std::fs::write(&path, body);
 }
@@ -612,6 +642,10 @@ fn load_saved_settings() {
             "pass1_reuse_mode" => { /* always kept at high-performance mode (1) */ }
             "perf_overlay" => if let Ok(n) = val.parse::<u32>() {
                 crate::overlay::perf::set_size(crate::overlay::perf::Size::of(n));
+                loaded += 1;
+            },
+            "console_profile" => if let Ok(n) = val.parse::<u32>() {
+                set_console_profile(n);
                 loaded += 1;
             },
             _ => {}
