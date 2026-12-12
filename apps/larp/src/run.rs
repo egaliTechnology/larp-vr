@@ -456,15 +456,15 @@ fn apply_denoiser_patches(hash: &str, base: usize, _rr_active: bool) {
         ("LARP_TITLE_DENOISERS=0", &[build.denoiser_filters, build.denoiser_histories])
     } else if setting.eq_ignore_ascii_case("reflections") {
         ("LARP_TITLE_DENOISERS=reflections", &[build.denoiser_filters])
-    } else if setting.eq_ignore_ascii_case("histories")
-        || (setting.is_empty() && larp_gpu::vr::active())
-    {
-        // In PCVR (Synced Sequential / AER), alternating Left/Right eye cameras 63 mm apart
-        // pollutes GTA VI's single-history RT Reflection & RTGI temporal denoisers (causing
-        // indoor shadow jumping and silhouette edge ghosting). Patching `denoiser_histories`
-        // alone keeps spatial filters intact while letting per-eye DLSS-SR/FG handle temporal
-        // stability cleanly per eye!
-        ("VR stereo (denoiser_histories)", &[build.denoiser_histories])
+    } else if setting.eq_ignore_ascii_case("histories") {
+        ("LARP_TITLE_DENOISERS=histories", &[build.denoiser_histories])
+    } else if setting.is_empty() && larp_gpu::vr::active() {
+        // In PCVR, apply ONLY the 3 reflection-history patches (`..3`, stopping cross-eye
+        // reflection ghosting on water/glass/edges) and keep GTA VI's GI temporal denoiser
+        // intact (patching `GI: camera cut each frame` [3] resets 1-spp RTGI every frame,
+        // causing indoor shadows to boil and jump wildly!).
+        let refl_hist = &build.denoiser_histories[..build.denoiser_histories.len().min(3)];
+        ("VR stereo (reflection denoiser_histories)", &[refl_hist])
     } else {
         ("", &[])
     };

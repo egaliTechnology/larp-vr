@@ -113,7 +113,8 @@ if not defined LARP_VR_FOV set "LARP_VR_FOV=auto"
 :: defaults to Xbox Series X unless overridden here with LARP_CONSOLE=series-s / series-x)
 set "CONSOLE_ARG="
 if defined LARP_CONSOLE set "CONSOLE_ARG=--console %LARP_CONSOLE%"
-if not defined LARP_TEXTURE_DETAIL set "LARP_TEXTURE_DETAIL=full"
+:: Texture detail is controlled via settings.ini / F10 -> Picture -> Texture detail
+:: (override here with LARP_TEXTURE_DETAIL=full / 1 level down / 2 levels down if desired)
 if not defined LARP_FRAME_RATE set "LARP_FRAME_RATE=60"
 
 echo ============================================================
