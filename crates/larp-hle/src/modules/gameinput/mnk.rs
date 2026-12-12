@@ -1334,7 +1334,7 @@ fn eval_pad(
     mouse_stick: [f32; 2],
 ) -> PadState {
     let in_world = ui == UiMode::None;
-    // Holding D-Pad Down opens GTA VI's Quick Navigation / Camera overlay
+    // Holding D-Pad Down opens the title's Quick Navigation / Camera overlay
     // (`CINEMATIC [Esc]`, `MARKERS [Tab][Q]`, `CAMERA 1/2/3 [Space]`); yield
     // Space handbrake and aircraft yaw/shoot overrides so overlay buttons work
     // natively in cars and aircraft while keeping W/S/A/D driving intact.
@@ -1679,10 +1679,10 @@ const SPRINT_TAP_OFF: Duration = Duration::from_millis(90);
 /// How the optional dedicated `Sprint` key behaves while moving (`SprintMode` in bindings.ini).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum SprintMode {
-    /// A tapped over and over while moving (GTA Standard layout full sprint).
+    /// A tapped over and over while moving (Standard layout full sprint).
     #[default]
     TapA,
-    /// A held while moving (GTA Standard layout jog / Hold-to-Sprint).
+    /// A held while moving (Standard layout jog / Hold-to-Sprint).
     HoldA,
     /// Left stick clicked once as the player starts moving (Standard FPS preset; crouches on default layout).
     Click,

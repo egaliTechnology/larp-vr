@@ -2684,7 +2684,7 @@ mod neural_rendering {
 
 /// Per-eye Motion Vector reprojection for Synced Sequential Stereo (`LARP_VR_STEREO=synced`).
 ///
-/// In Synced Sequential Stereo, GTA VI alternates Pass 0 (Left eye) and Pass 1 (Right eye, `dt = 0`),
+/// In Synced Sequential Stereo, the title alternates Pass 0 (Left eye) and Pass 1 (Right eye, `dt = 0`),
 /// so its native motion vectors jump 63 mm horizontally between eyes on every frame, causing classic
 /// silhouette disocclusion ghosting in single-history DLSS-SR.
 ///

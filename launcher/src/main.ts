@@ -654,7 +654,7 @@ function ingestLogMetrics(line: LogLine): void {
 function getPageTitleHtml(): string {
   if (tab === 'Setup') return esc(t('PC Setup'))
   if (tab !== 'Play') return esc(t(tab))
-  if (process?.active && process.kind === 'play') return 'Playing <b>GTA VI</b>'
+  if (process?.active && process.kind === 'play') return 'Playing <b>the game</b>'
   if (process?.active && process.kind === 'shaders') return esc(t('Prepare Shaders'))
   if (!ready) return 'Set up <b>VODKA</b>'
   return esc(t('Ready to play'))
@@ -1990,7 +1990,7 @@ function renderKeybindsTab(): string {
     <div class="callout">
       <div class="callout-body">
         <span class="callout-icon">${icons.info}</span>
-        <span class="callout-text"><strong>In-game preset: Classic.</strong> Make sure GTA VI's in-game controller scheme (<strong>Pause → Settings → Controls</strong>) is set to <strong>Classic</strong> so <strong>Shift</strong> sprints, <strong>Ctrl</strong> crouches, <strong>Space</strong> jumps, and PC key prompts match your bindings.</span>
+        <span class="callout-text"><strong>In-game preset: Classic.</strong> Make sure the title's in-game controller scheme (<strong>Pause → Settings → Controls</strong>) is set to <strong>Classic</strong> so <strong>Shift</strong> sprints, <strong>Ctrl</strong> crouches, <strong>Space</strong> jumps, and PC key prompts match your bindings.</span>
       </div>
     </div>
 
@@ -2089,7 +2089,7 @@ function renderKeybindsTab(): string {
         <div class="setting-row">
           <div class="setting-info">
             <div class="setting-label-row"><span class="setting-label">Native PC Actions</span></div>
-            <p class="setting-desc">Hooks GTA VI's native control system for H headlights, G quick-throw, X shoulder swap, Ctrl dive, RMB drive-by aim, and 0 ms minigame detection.</p>
+            <p class="setting-desc">Hooks the title's native control system for H headlights, G quick-throw, X shoulder swap, Ctrl dive, RMB drive-by aim, and 0 ms minigame detection.</p>
           </div>
           <div class="setting-control-cell">
             <label class="switch">
@@ -2128,7 +2128,7 @@ function renderKeybindsTab(): string {
         <div class="setting-row">
           <div class="setting-info">
             <div class="setting-label-row"><span class="setting-label">Vehicle Camera Auto-Center</span></div>
-            <p class="setting-desc">Auto holds the camera free for 1.5s after mouse motion (GTA V PC feel). F8 cycles live in-game.</p>
+            <p class="setting-desc">Auto holds the camera free for 1.5s after mouse motion (PC free-look feel). F8 cycles live in-game.</p>
           </div>
           <div class="setting-control-cell">
             <div class="segmented" role="radiogroup" aria-label="Vehicle Camera Auto-Center">${autoCenterOptions

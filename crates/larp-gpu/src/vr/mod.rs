@@ -92,7 +92,7 @@ static STEREO_MODE: AtomicU32 = AtomicU32::new(0);
 /// OFXR / VR Frame Reprojection mode:
 ///   0 = Auto (Depth3D Game-MV FG, Synced/AER DLSS-FG Optical Flow)
 ///   1 = DLSS-FG Optical Flow (OFA) — zero cross-eye MVs, pure per-eye RTX Optical Flow
-///   2 = DLSS-FG (Game MVs) — Dual Per-Eye DLSS-FG using GTA VI Motion Vectors
+///   2 = DLSS-FG (Game MVs) — Dual Per-Eye DLSS-FG using the title Motion Vectors
 ///   3 = Depth ASW (PureDark) — 3D depth-based translational ASW (FG off in True Stereo)
 ///   4 = ATW Only (Off) — pure OpenXR hardware rotational ATW (FG & ASW off in True Stereo)
 static OFXR_MODE: AtomicU32 = AtomicU32::new(0);
@@ -101,7 +101,7 @@ static AER_EYE_SEQ: AtomicU32 = AtomicU32::new(0);
 /// Synced Sequential Stereo (Non-AER): `0` = Left eye (live sim tick), `1` = Right eye (frozen sim tick `dt = 0`).
 static SYNCED_PASS: AtomicU32 = AtomicU32::new(0);
 static SYNCED_FREEZE_ACTIVE: AtomicBool = AtomicBool::new(false);
-static HEAD_GAIN_X100: AtomicU32 = AtomicU32::new(150);   // 1.50x head-tracking rotation gain for 1:1 GTA camera match
+static HEAD_GAIN_X100: AtomicU32 = AtomicU32::new(150);   // 1.50x head-tracking rotation gain for 1:1 game camera match
 static ATW_DELAY_MS: AtomicU32 = AtomicU32::new(35);      // OpenXR ATW render-pose latency compensation (ms)
 static FIXED_TW_X1000: AtomicU32 = AtomicU32::new(0);     // 0 = auto
 static SIX_DOF: AtomicBool = AtomicBool::new(true);       // true = in-engine 6DoF head position
@@ -161,7 +161,7 @@ static HEAD_DYAW_URAD: AtomicI32 = AtomicI32::new(0);
 static HEAD_DPITCH_URAD: AtomicI32 = AtomicI32::new(0);
 static HEAD_LIVE: AtomicBool = AtomicBool::new(false);
 /// Signed residual `(target_yaw - cam_yaw, target_pitch - cam_pitch)` in micro-radians published by
-/// `vrcam::propagate_cam_frame_hook` so `mousehook` converges GTA's body/camera to exact 1:1 without overshoot.
+/// `vrcam::propagate_cam_frame_hook` so `mousehook` converges the title's body/camera to exact 1:1 without overshoot.
 static CAM_REM_YAW_URAD: AtomicI32 = AtomicI32::new(0);
 static CAM_REM_PITCH_URAD: AtomicI32 = AtomicI32::new(0);
 static GAMEPAD_RIGHT_STICK_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -215,7 +215,7 @@ static SIX_DOF_OFFSET_01MM: [AtomicI32; 3] = [AtomicI32::new(0), AtomicI32::new(
 static GUN_AIM_DECOUPLED: AtomicBool = AtomicBool::new(false);
 static VIEW_DECOUPLE_YAW_URAD: AtomicI32 = AtomicI32::new(0);
 static VIEW_DECOUPLE_PITCH_URAD: AtomicI32 = AtomicI32::new(0);
-/// Projected `(tx, ty)` tangent coordinates (`* 1e6`) of GTA VI's real weapon aim ray inside the
+/// Projected `(tx, ty)` tangent coordinates (`* 1e6`) of the title's real weapon aim ray inside the
 /// decoupled head view, rendered as a 3D holographic aiming reticle in `vrstereo.hlsl`.
 static AIM_RETICLE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static AIM_RETICLE_TX_1E6: AtomicI32 = AtomicI32::new(0);
@@ -237,7 +237,7 @@ pub fn set_aim_reticle(pos: Option<(f32, f32)>) {
 static PUNCH_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
 
 /// Latest OpenXR head orientation quaternion (published every VR tick so `vrcam::propagate_cam_frame_hook`
-/// can stamp each rendered GTA frame with its exact bit-exact render pose in `CAM_POSE_RING`!).
+/// can stamp each rendered game frame with its exact bit-exact render pose in `CAM_POSE_RING`!).
 static LATEST_HEAD_Q: Mutex<XrQuaternionf> = Mutex::new(XrQuaternionf::IDENTITY);
 /// 64-slot ring of exact head orientations stamped into `camFrame.near` bits `1..6` (matching VIVR's
 /// near-plane pose tag), eliminating ATW latency guessing at any framerate (18/30/60/120 FPS)!
@@ -251,7 +251,7 @@ static LAST_AER_DEPTH_SEQ: AtomicU64 = AtomicU64::new(0);
 static AER_FALLBACK_EYE: AtomicU32 = AtomicU32::new(0);
 
 /// Snapshot of the headset's exact orientation published every 72/90Hz OpenXR tick so
-/// `vrcam::propagate_cam_frame_hook` can lock GTA VI's rendered camera 1:1 to `head_q`
+/// `vrcam::propagate_cam_frame_hook` can lock the title's rendered camera 1:1 to `head_q`
 /// (Luke Ross-style zero-lag exact head orientation) and stamp the exact same `head_q`.
 #[derive(Clone, Copy)]
 pub struct HeadDriveState {
@@ -402,7 +402,7 @@ static VR_RUMBLE_LEVELS: AtomicU64 = AtomicU64::new(0);
 /// Timestamp (`elapsed_ms()`) of the last rumble update so haptics auto-stop on pause/stall.
 static VR_RUMBLE_LAST_MS: AtomicU64 = AtomicU64::new(0);
 
-/// Called from `gameinput::set_rumble` with GTA VI's 4 rumble motors (`[0.0..=1.0]`):
+/// Called from `gameinput::set_rumble` with the title's 4 rumble motors (`[0.0..=1.0]`):
 /// `low` (heavy/bass), `high` (crisp/recoil), `left_trigger`, `right_trigger`.
 pub fn set_vr_rumble(low: f32, high: f32, left_trigger: f32, right_trigger: f32) {
     let left = low.max(high * 0.65).max(left_trigger * 0.90).clamp(0.0, 1.0);
@@ -575,7 +575,7 @@ pub fn save_settings() {
         let _ = std::fs::create_dir_all(parent);
     }
     let body = format!(
-        "# GTA VI PCVR (larp-vr) saved menu settings\n\
+        "# LarpCity PCVR (larp-vr) saved menu settings\n\
          stereo_mode = {}\n\
          ofxr_mode = {}\n\
          swap_aer_eyes = {}\n\
@@ -787,7 +787,7 @@ pub(crate) fn should_skip_desktop_present() -> bool {
     false
 }
 /// Returns `true` only when the current VR mode actually reads the depth texture on `vr_queue`.
-/// Skips the full-res ~32 MB `CopyResource` on GTA VI's main GPU queue in Mono mode and in
+/// Skips the full-res ~32 MB `CopyResource` on the title's main GPU queue in Mono mode and in
 /// True Stereo (Synced Sequential / AER) when DLSS-FG is active or Depth ASW is off!
 pub(crate) fn needs_depth_copy() -> bool {
     if !active() || stereo_mono() {
@@ -963,7 +963,7 @@ pub fn set_stereo_converged(on: bool) {
 }
 /// Called once per game frame from `larp-hle::vrcam::propagate_cam_frame_hook`.
 /// When True Stereo (AER or Synced Sequential) is active, returns `Some((eye_0_or_1, signed_half_ipd_metres))`
-/// so GTA VI renders alternating Left (`-IPD/2`) and Right (`+IPD/2`) geometric eye cameras!
+/// so the title renders alternating Left (`-IPD/2`) and Right (`+IPD/2`) geometric eye cameras!
 pub fn aer_next_eye_shift() -> Option<(u32, f32)> {
     if !stereo_true() || !head_tracking_live() {
         return None;
@@ -1072,7 +1072,7 @@ fn elapsed_ms() -> u64 {
     START_INSTANT.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
 }
 
-/// Called by `larp-hle::mousehook` whenever GTA VI's look camera polls input.
+/// Called by `larp-hle::mousehook` whenever the title's look camera polls input.
 pub fn mark_camera_hook_live() {
     LAST_CAM_HOOK_MS.store(elapsed_ms(), Ordering::Relaxed);
 }
@@ -1414,7 +1414,7 @@ pub(crate) struct DepthSnapshot {
     pub far: f32,
     pub fov_rad: f32,
     pub depth_inverted: bool,
-    /// Actual in-game camera pitch (radians, +up / -down) read from GTA VI's live Camera matrix,
+    /// Actual in-game camera pitch (radians, +up / -down) read from the title's live Camera matrix,
     /// used for closed-loop absolute horizon locking so pitch never drifts after fights/animations.
     pub game_pitch_rad: Option<f32>,
     /// Live 4x4 `grcViewport` camera matrix (rows: right, up, back, world pos) for AER ASW motion reprojection.
@@ -1436,7 +1436,7 @@ unsafe impl Send for VrDepthRing {}
 static VR_DEPTH_RING: Mutex<Option<VrDepthRing>> = Mutex::new(None);
 static LATEST_DEPTH: Mutex<Option<DepthSnapshot>> = Mutex::new(None);
 
-/// Copies GTA VI's depth buffer directly into VR's own private 4-slot depth ring right inside
+/// Copies the title's depth buffer directly into VR's own private 4-slot depth ring right inside
 /// `dlssfg::dispatched` (where `src_depth` is ALREADY in `COPY_SOURCE`), so VR NEVER touches
 /// `dlssfg`'s `copies.depth` (preventing DLSS-FG shadow flicker AND cross-queue GPU crashes!).
 pub(crate) fn record_depth_copy(
@@ -1609,7 +1609,7 @@ unsafe impl Send for SharedFrame {}
 struct VrMailbox {
     copy_fence: ID3D12Fence,
     /// Queue of recently copied frames (newest at back). `vr_worker_thread` ONLY picks frames whose
-    /// `copy_fence` has ALREADY completed on GPU so `vr_queue` NEVER stalls on GTA VI's 30-40 ms frames!
+    /// `copy_fence` has ALREADY completed on GPU so `vr_queue` NEVER stalls on the title's 30-40 ms frames!
     latest: Mutex<std::collections::VecDeque<SharedFrame>>,
     /// Per-eye queues of recently copied frames for True Stereo (AER) mode (newest at back).
     aer_eyes: Mutex<[std::collections::VecDeque<SharedFrame>; 2]>,
@@ -1874,12 +1874,12 @@ fn submit_frame_inner(
         }
     }
 
-    // Deduplicate 33 MB `3840x2160` UI copies on GTA VI's main GPU queue:
+    // Deduplicate 33 MB `3840x2160` UI copies on the title's main GPU queue:
     // - In Synced Sequential, Pass 1 (Right eye) never reads its own UI (`aer_pair` locks to Pass 0).
     // - With DLSS-FG, `Kept` shares the exact same `pictures.over` as its preceding `Generated` frame.
     let ui_eye = explicit_eye.unwrap_or(0) & 1;
     // Only skip Pass-1 (Right eye) UI copy during live 3D stereo gameplay (`camera_hook_recently_live()`);
-    // in GTA VI's pause/settings menus, `vr_worker_thread` displays `mailbox.latest` directly so
+    // in the title's pause/settings menus, `vr_worker_thread` displays `mailbox.latest` directly so
     // every frame MUST keep its UI plane or menus will flash at 30-60 Hz!
     let skip_right_synced_ui = stereo_synced() && explicit_eye == Some(1) && camera_hook_recently_live() && !crate::overlay::menu_shown();
     let mut reused_ui: Option<ID3D12Resource> = None;
@@ -2426,7 +2426,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
         } else {
             ref_quat.unwrap_or(XrQuaternionf::IDENTITY)
         };
-        // Smooth tiny sub-0.05 deg IMU/optical micro-tremor on the quaternion driving GTA VI's
+        // Smooth tiny sub-0.05 deg IMU/optical micro-tremor on the quaternion driving the title's
         // camera (OpenXR ATW still uses raw `head_q` for 0-latency display warp).
         let cam_head_q = if frame.orientation_valid && !pose_snapped {
             if let Some(fq) = filt_cam_q {
@@ -2514,7 +2514,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
             let (dy_add, mut dp_add) = if gun_aiming {
                 // Closed-loop 6DoF decoupled VR gun aiming:
                 // - Right hand 3D orientation (`right_aim_quat`) + 6DoF physical hand translation
-                //   (`right_pos - head_pos` in head-local space) steer GTA's weapon aim via `look_pull`.
+                //   (`right_pos - head_pos` in head-local space) steer the title's weapon aim via `look_pull`.
                 // - Drawn camera in `PropagateFromCamFrame` is locked to its entry anchor rotated
                 //   ONLY by `(yaw - anchor_y, pitch - anchor_p)` so aiming the gun NEVER moves your head,
                 //   while `vrstereo.hlsl` draws a 3D holographic reticle at the exact bullet ray!
@@ -2566,7 +2566,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
                 // orbits the camera on a boom arm like stick rotation). Instead, `vrcam` rotates
                 // the camera IN PLACE by exact 1:1 head `(yaw, pitch)`, keeping the right stick
                 // free to orbit. When aiming (`tp_aiming`), we fall through to direct aim-aligned
-                // camera tracking so GTA's reticle and bullet trajectory match 100%!
+                // camera tracking so the title's reticle and bullet trajectory match 100%!
                 last_aim_ypr = None;
                 last_aim_hand_local = None;
                 aim_anchor_head_yp = None;
@@ -2717,7 +2717,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
         }
 
         // Snapshot latest ALREADY-COMPLETED game frame(s) so `vr_queue` NEVER stalls waiting on
-        // GTA VI's 25-40 ms main graphics queue! Every 72/90Hz OpenXR frame finishes in < 0.5 ms!
+        // the title's 25-40 ms main graphics queue! Every 72/90Hz OpenXR frame finishes in < 0.5 ms!
         let copy_done = unsafe { mailbox.copy_fence.GetCompletedValue() };
         let pick_ready = |q: &mut std::collections::VecDeque<SharedFrame>| -> Option<SharedFrame> {
             // Trim older completed frames so at most one completed frame remains ahead of in-flight ones.
@@ -2868,7 +2868,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
             aer_pair
         } else {
             // Use `pick_ready` (already-completed GPU copy) for Depth 3D & Mono too, so `vr_queue`
-            // NEVER stalls on GTA VI's 25-55 ms main GPU queue and misses OpenXR's display deadline!
+            // NEVER stalls on the title's 25-55 ms main GPU queue and misses OpenXR's display deadline!
             let mut g = mailbox.latest.lock().unwrap_or_else(|e| e.into_inner());
             pick_ready(&mut g).map(|f| {
                 mailbox.active_slot.store(f.slot as u32, Ordering::Release);
@@ -3037,7 +3037,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
             } else if fixed_tw > 0.1 {
                 (fixed_tw, fixed_tw / aspect)
             } else {
-                // Exact 1:1 pinhole match to GTA VI's rendered Vertical FOV (`th = tan(vfov/2)`),
+                // Exact 1:1 pinhole match to the title's rendered Vertical FOV (`th = tan(vfov/2)`),
                 // with optional direct Horizontal FOV override (`hfov_clamp_deg`).
                 let th = ((vfov * 0.5).tan() * fscale.max(0.5)).clamp(0.25, 2.5);
                 let hfov_deg = hfov_clamp_deg();
@@ -3185,7 +3185,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
                 reticle_ty,
                 clamp_tw,
                 clamp_th,
-                // HUD centering is now applied directly on GTA VI's 3840x2160 HUD render pass in
+                // HUD centering is now applied directly on the title's 3840x2160 HUD render pass in
                 // `draw.rs::hud_viewport()` (covers both SDR & HDR without double-shrinking).
                 ui_scale: 1.0,
             };

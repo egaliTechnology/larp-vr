@@ -109,7 +109,7 @@ int2 texel_at(float2 q)
     return clamp(int2(q / float2(sx, sy)), int2(0, 0), int2((int)rw - 1, (int)rh - 1));
 }
 
-// Reversed-Z (GTA6 default): z = near / d, so k / z = k * d / near.
+// Reversed-Z (the title default): z = near / d, so k / z = k * d / near.
 // Standard-Z fallback: linearize from [0, 1] using near_z, far_z.
 float texel_disparity(int2 r)
 {
@@ -485,7 +485,7 @@ void CS_Warp(uint3 tid : SV_DispatchThreadID)
     float2 q = q0 + (mm - ex) * dv;
     // PureDark-style 72/90Hz translational ASW for True Stereo (AER):
     // Extrapolate BOTH eyes forward by 3D depth-based camera velocity so walking/driving glides
-    // smoothly at full headset refresh rate even when GTA runs at 30 FPS!
+    // smoothly at full headset refresh rate even when the game runs at 30 FPS!
     // (Rotational 3-axis TimeWarp for both eyes is already applied above via `rot` + `asw_qr`.)
     if ((flags & F_AER) != 0u)
     {
@@ -639,7 +639,7 @@ void CS_Warp(uint3 tid : SV_DispatchThreadID)
 
     // Composite separate UI plane (if larp captured one) at zero disparity, scaled inward toward
     // the center of the FOV by `ui_scale` so minimap, health, subtitles, and prompts sit inside
-    // the headset's sweet spot. When VR motion-control aiming is active, mask out GTA VI's
+    // the headset's sweet spot. When VR motion-control aiming is active, mask out the title's
     // built-in white center-screen aim dot so only our 3D holographic reticle is shown.
     if ((flags & F_HAS_UI) != 0u)
     {

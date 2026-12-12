@@ -79,7 +79,7 @@ echo  Installation complete!
 echo ============================================================
 echo  To play in VR:
 echo    1. Start SteamVR (or your OpenXR runtime) with your headset connected.
-echo    2. Drag your GTA VI "Game" folder onto:
+echo    2. Drag your "Game" files folder onto:
 echo         "%TARGET%\Launch-VR.cmd"
 echo       or run:
 echo         "%TARGET%\Launch-VR.cmd" "D:\Path\To\Game"

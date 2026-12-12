@@ -307,7 +307,7 @@ fn vr_apply(s: &mut State, r: VrRow, idx: usize) {
         VrRow::Vrs => vr::set_vrs_mode(idx as u32),
         VrRow::RayTracing => {
             vr::set_rt_mode(idx as u32);
-            // Sync GTA VI's live (`When::Now`) native RT/screen-space shadow and water SSR toggles:
+            // Sync the title's live (`When::Now`) native RT/screen-space shadow and water SSR toggles:
             // - Mode 0 (Full): all native RT shadows & water SSR at game defaults
             // - Mode 1 (VR Clean): native raster shadows (stops indoor/outdoor shadow jumping!)
             //   while keeping full RT GI + full RT & water reflections!
@@ -379,19 +379,19 @@ fn vr_row_meta(r: VrRow) -> (&'static str, &'static str) {
         VrRow::DlssNr => ("Cheeky DLSS-NR", "Optional NGX Neural Rendering sharpening/denoising pass inside the fovea."),
         VrRow::Vrs => ("VR Variable Rate Shading", "D3D12 Tier 2 radial eye-tracked foveated shading rate on color passes."),
         VrRow::RayTracing => ("VR Ray Tracing", "Live RT toggle (Off uses an empty TLAS and skips BVH builds for max FPS with zero stale textures)."),
-        VrRow::TimeOfDay => ("Time of Day", "Instantly jumps GTA VI's world clock to Morning, Afternoon, Evening (sunset), or Night."),
+        VrRow::TimeOfDay => ("Time of Day", "Instantly jumps the title's world clock to Morning, Afternoon, Evening (sunset), or Night."),
         VrRow::PerfOverlay => ("Performance Overlay (F9)", "Shows FPS, post-FG FPS, ET-FOV status, and frame times directly inside VR."),
         VrRow::Fov => ("FOV", "Controls VR camera FOV (horizontal FOV auto-matches 1:1; 95 deg fills headset, lower = sharper)."),
         VrRow::MotionControls => ("Motion Controls (Guns/Fists)", "Point your right VR controller to aim while holding LT/RT, and swing to punch."),
         VrRow::DpadMod => ("D-Pad Modifier", "Choose whether resting on the Right Thumbrest, A+B Touch, or Both activates Left Stick D-Pad + Menu/Recenter."),
         VrRow::Recenter => ("Recenter VR View", "Resets forward orientation (also D-Pad Modifier + Y or LB+RB+Y)."),
         VrRow::WorldScale => ("World Scale", "Scales stereo IPD separation (1.00x = real-world scale)."),
-        VrRow::HudScale => ("VR HUD Scale", "Pulls GTA VI's HUD and F9 overlay inward into the headset sweet spot."),
+        VrRow::HudScale => ("VR HUD Scale", "Pulls the title's HUD and F9 overlay inward into the headset sweet spot."),
         VrRow::Sharpening => ("VR Sharpening", "Post-warp contrast-adaptive sharpening strength inside the headset."),
         VrRow::EdgeFade => ("VR Edge Vignette", "Softens outer FOV edges (in degrees) during rapid head movement."),
         VrRow::ThrottleMirror => ("Desktop Mirror", "Throttles the desktop mirror window to ~2 Hz for higher VR FPS."),
         VrRow::ContentFilter => ("Profanity Filter", "Mutes profane dialogue audio lines in real time."),
-        VrRow::NoNudity => ("No Nudity (CERO)", "Enables GTA VI's built-in CERO modesty filter while keeping English."),
+        VrRow::NoNudity => ("No Nudity (CERO)", "Enables the title's built-in CERO modesty filter while keeping English."),
     }
 }
 
@@ -1123,7 +1123,7 @@ fn control_row_view(r: ControlRow) -> (&'static str, String, &'static str, &'sta
             "Native PC actions",
             if mnk::native_actions_enabled() { "on" } else { "off" }.to_owned(),
             "now",
-            "Surgical GTA VI native controls: wheel weapon switch, H headlights, G quick-throw, X shoulder, Ctrl dive, RMB car aim.",
+            "Surgical the title native controls: wheel weapon switch, H headlights, G quick-throw, X shoulder, Ctrl dive, RMB car aim.",
         ),
         ControlRow::WheelWeaponSwitch => (
             "Wheel weapon switch",

@@ -11,7 +11,7 @@
 - On the Xbox Series S profile, the pause map's 3D terrain was drawn far off-screen and its icons/cursor were shifted horizontally (#8). Series S renders its UI and pause map into a separate UI plane using a `(2/3840, -2/2160)` ortho projection that already spans the plane; the UI projection hook (`ui_cave`) now skips Series S, and `pause_map` maps the scaled UI size to `3840x2160` on Series S so both terrain and icons align across ultrawide resolutions.
 
 ### Added
-- Support for more forks: CNF (larp), PengVIn (`lobomfz/pengvin`) and Mandy (Leonida). CNF and PengVIn load the DLL through VI-DLL-Loader like the VIctory forks and are patched (128 patches) with no code change; CNF, Mandy, gamingwithhomie's larp fork and PengVIn's `fast` branch are checked in game at 3440x1440 (world, pause menu, map). On PengVIn the pause menu's highlight bar looks see-through until the menu has input focus; identical settings gave both looks, so it is not the mod. See the README table and install notes.
+- Support for more forks: CNF (larp), PengVIn (`lobomfz/pengvin`) and Mandy (alt fork). CNF and PengVIn load the DLL through VI-DLL-Loader like the VIctory forks and are patched (128 patches) with no code change; CNF, Mandy, gamingwithhomie's larp fork and PengVIn's `fast` branch are checked in game at 3440x1440 (world, pause menu, map). On PengVIn the pause menu's highlight bar looks see-through until the menu has input focus; identical settings gave both looks, so it is not the mod. See the README table and install notes.
 
 ## v0.1.7
 
@@ -63,7 +63,7 @@
 ## v0.1.3
 
 ### Added
-- **Game version check**: on anything but GTA VI v1.0.2.1 the mod logs `uw: invalid game version ...` and leaves the game alone. `ignore_gamever = true` patches anyway (every changed byte is still checked first).
+- **Game version check**: on anything but the title v1.0.2.1 the mod logs `uw: invalid game version ...` and leaves the game alone. `ignore_gamever = true` patches anyway (every changed byte is still checked first).
 
 ### Fixed
 - **Pause-menu map under UI scaling**: the cursor circle, icons and player marker are where they belong, follow panning, and markers are placed under the cursor.
@@ -78,7 +78,7 @@
 - On 4:3, the first tile on the pause menu's Progress tab is cut off at the left edge.
 - Some title cards and the intro cutscene are stretched on ultrawide.
 - At 7680x1080, a lighting seam shows near the right edge in some outdoor cutscenes.
-- GTA VI v1.0.2.1 only.
+- the title v1.0.2.1 only.
 
 ## v0.1.2
 
@@ -103,7 +103,7 @@
 - Pause-menu map below 2160p: the cursor circle and icons are drawn offset and don't follow panning. A fix is in progress.
 - Some title cards and the intro cutscene are stretched on ultrawide.
 - At 7680x1080, a lighting seam shows near the right edge in some outdoor cutscenes.
-- GTA VI v1.0.2.1 only.
+- the title v1.0.2.1 only.
 
 ## v0.1.1
 

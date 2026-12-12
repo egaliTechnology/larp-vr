@@ -1,18 +1,18 @@
-# LarpCity VR (`larp-vr`) — Standalone PCVR Mod for GTA VI on PC
+# LarpCity VR (`larp-vr`) — Standalone PCVR Mod
 
-A standalone PCVR (**OpenXR 1.0 + DirectX 12**) stereoscopic VR mod for GTA VI on PC, rebased on **[VODKA (`skuza-oss/vodka` v0.5.5)](https://github.com/skuza-oss/vodka)** / **[LarpCity (`larp`)](https://github.com/larpcity/larp)** and inspired by **[VIVR (`thenayr/vivr`)](https://github.com/thenayr/vivr)**.
+A standalone PCVR (**OpenXR 1.0 + DirectX 12**) stereoscopic VR mod, rebased on **[VODKA (`skuza-oss/vodka` v0.5.5)](https://github.com/skuza-oss/vodka)** / **[LarpCity (`larp`)](https://github.com/larpcity/larp)** and inspired by **[VIVR (`thenayr/vivr`)](https://github.com/thenayr/vivr)**.
 
-> **No game files are included.** Supply your own Xbox Series GTA VI dump (`game_scarlett_master.exe` + dump assets). Everything else — `larp.exe`, DirectX 12 Agility SDK, all 4 NVIDIA-signed DLSS DLLs (SR, RR, FG, DLSS 5 NR), AMD FSR 3.1.6, and replacement shaders — is bundled in the standalone release zip.
+> **No game files are included.** Supply your own game files (`Game` folder). Everything else — `larp.exe`, DirectX 12 Agility SDK, all 4 NVIDIA-signed DLSS DLLs (SR, RR, FG, DLSS 5 NR), AMD FSR 3.1.6, and replacement shaders — is bundled in the standalone release zip.
 
 ---
 
-## Quick Start (Standalone — Only the GTA VI Dump Needed)
+## Quick Start (Standalone — Only the Game Files Needed)
 
 1. Start your PCVR runtime (**SteamVR**, **Virtual Desktop / VDXR**, **Meta/Oculus**, etc.) and connect your headset.
 2. Download and extract **`larp-vr-v0.9.0-standalone-win64.zip`** from the [Releases](../../releases) page to any writable folder (you do **not** need to install LarpCity/VODKA or download DLSS DLLs separately).
-3. Double-click **`Launch-VR.cmd`** (or drag and drop your GTA VI `Game` folder onto it).
+3. Double-click **`Launch-VR.cmd`** (or drag and drop your `Game` folder onto it).
    - If placed next to your `Game\` folder, it launches immediately.
-   - Otherwise, paste the path to your `Game` folder (or `game_scarlett_master.exe`) once — `Launch-VR.cmd` saves it automatically to `game_path.txt` and `%LOCALAPPDATA%\larp\game_path.txt` for 1-click launches going forward.
+   - Otherwise, paste the path to your `Game` folder (or the game executable) once — `Launch-VR.cmd` saves it automatically to `game_path.txt` and `%LOCALAPPDATA%\larp\game_path.txt` for 1-click launches going forward.
 
 ### Optional: Updating an Existing LarpCity/VODKA Folder
 - Double-click **`Install-Over-LarpCity.cmd`** (or drag your existing folder onto it) to update `larp.exe`, `Launch-VR.cmd`, `D3D12\`, `dlss\`, `fsr\`, and `shader-replace\` (your original `larp.exe` is backed up to `larp.exe.bak`).

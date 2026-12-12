@@ -1,4 +1,4 @@
-//! True in-engine 6DoF VR camera + decoupled aim-vs-head view hook for GTA VI (build 1.0.2.1).
+//! True in-engine 6DoF VR camera + decoupled aim-vs-head view hook for the title (build 1.0.2.1).
 //!
 //! Hooks `CViewportGame::PropagateFromCamFrame` (`RVA 0x04A2_47E0`), which has a single caller
 //! (`0x00A81B24`) that copies the global published `camFrame` (`0x14A02CF40`) onto the stack,
@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 const PROPAGATE_CAM_FRAME_RVA: usize = 0x04A2_47E0;
 /// `41 56 56 57 53 48 83 EC 48` = `push r14; push rsi; push rdi; push rbx; sub rsp, 48h` (9 bytes, zero RIP-rel).
 const PROPAGATE_CAM_FRAME_PROLOGUE: [u8; 9] = [0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x48];
-/// RVA of GTA VI's global published `camFrame` (`0x14A02CF40`, read by hair/cloth/groom & camera-to-viewport).
+/// RVA of the title's global published `camFrame` (`0x14A02CF40`, read by hair/cloth/groom & camera-to-viewport).
 const GLOBAL_CAM_FRAME_RVA: usize = 0x0A02_CF40;
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
@@ -76,8 +76,8 @@ unsafe extern "C" fn propagate_cam_frame_hook(
     if !frame.is_null() && larp_gpu::vr::head_tracking_live() {
         let f = unsafe { &mut *frame };
 
-        // 0. Disable GTA VI's near-field camera Depth of Field (`[camFrame + 0xA0]`) AND set
-        //    true native VR vertical FOV (`[camFrame + 0x50]`, default 92 deg) so GTA VI renders
+        // 0. Disable the title's near-field camera Depth of Field (`[camFrame + 0xA0]`) AND set
+        //    true native VR vertical FOV (`[camFrame + 0x50]`, default 92 deg) so the title renders
         //    full distortion-free VR proportions natively!
         let dof_ptr = unsafe { (frame as *mut u8).add(0xA0).cast::<f32>() };
         unsafe { dof_ptr.write_unaligned(0.0) };
@@ -94,7 +94,7 @@ unsafe extern "C" fn propagate_cam_frame_hook(
         // 1. Closed-loop decoupled head-vs-gun-aim view lock:
         //    While aiming/firing with motion controls (`view_decouple_state`), latch the entry basis
         //    and drive the drawn camera ONLY from head `(dyaw, dpitch)` so gun aim never moves the head.
-        //    (During normal play, `mousehook` drives GTA's camera natively so motion vectors, TAA,
+        //    (During normal play, `mousehook` drives the title's camera natively so motion vectors, TAA,
         //    RTGI, and DLSS-FG stay 100% consistent!)
         let is_third_person = !crate::firstperson::on();
         let in_vehicle = crate::vehicle::seat() != crate::vehicle::Seat::None;
@@ -148,7 +148,7 @@ unsafe extern "C" fn propagate_cam_frame_hook(
         if let Some((dyaw, dpitch)) = larp_gpu::vr::view_decouple_state() {
             *FP_ANCHOR.lock().unwrap_or_else(|e| e.into_inner()) = None;
             larp_gpu::vr::set_cam_residual(0.0, 0.0);
-            // Capture GTA VI's real weapon-aim forward vector BEFORE locking `f[0..3]` to the
+            // Capture the title's real weapon-aim forward vector BEFORE locking `f[0..3]` to the
             // decoupled head view, so our 3D VR aiming reticle tracks the exact bullet ray!
             let aim_fwd = f[1];
             let anchor = {
@@ -182,7 +182,7 @@ unsafe extern "C" fn propagate_cam_frame_hook(
             f[1] = rot_z(fwd1, cy, sy);
             f[2] = rot_z(up1, cy, sy);
 
-            // Project GTA VI's real aim ray into the head view's `(right, up, fwd)` tangent space.
+            // Project the title's real aim ray into the head view's `(right, up, fwd)` tangent space.
             let dot3 = |a: [f32; 4], b: [f32; 4]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
             let ax = dot3(aim_fwd, f[0]);
             let ay = dot3(aim_fwd, f[2]);
@@ -205,13 +205,13 @@ unsafe extern "C" fn propagate_cam_frame_hook(
                 *FP_ANCHOR.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 larp_gpu::vr::set_cam_residual(0.0, 0.0);
                 // In Third-Person VR (when NOT aiming) OR First-Person inside a vehicle:
-                // rotate GTA's camera basis IN PLACE around its own vantage point `f[3]` by exact
-                // 1:1 head `(yaw, pitch)`. In vehicles, GTA's native cockpit camera turns with the
+                // rotate the title's camera basis IN PLACE around its own vantage point `f[3]` by exact
+                // 1:1 head `(yaw, pitch)`. In vehicles, the title's native cockpit camera turns with the
                 // car, so rotating relative to `f[0..3]` turns your view automatically with the
                 // car while still allowing full 1:1 VR head look around the cabin (and without
                 // `mousehook` fighting the vehicle's heading).
                 // While aiming in third-person (`third_person_aiming()`), keep `f[0..3]` aligned
-                // with GTA's real aim camera so the aiming reticle and bullet trajectory match 100%!
+                // with the title's real aim camera so the aiming reticle and bullet trajectory match 100%!
                 if in_vehicle || !larp_gpu::vr::third_person_aiming() {
                     if let Some(basis) = tp_in_place_basis(f) {
                         f[0] = basis[0];
@@ -222,7 +222,7 @@ unsafe extern "C" fn propagate_cam_frame_hook(
             } else {
                 // First-Person VR: lock `camFrame[0..3]` directly to exact 1:1 OpenXR head
                 // orientation (`anchor_yaw + hd.yaw`, `hd.pitch`) for true zero-lag native-VR
-                // head turning (no GTA camera damping or `HEAD_GAIN` mismatch!). Right-stick
+                // head turning (no game camera damping or `HEAD_GAIN` mismatch!). Right-stick
                 // turns advance `anchor_yaw` seamlessly, while `mousehook` receives the closed-loop
                 // residual so the player's body & walking direction smoothly match where you look.
                 let gta_yaw = f[1][1].atan2(f[1][0]);
@@ -331,7 +331,7 @@ unsafe extern "C" fn propagate_cam_frame_hook(
             unsafe { near_ptr.write_unaligned(tagged) };
         }
 
-        // 4. Keep GTA VI's global published `camFrame` (`0x14A02CF40`) position in sync with our
+        // 4. Keep the title's global published `camFrame` (`0x14A02CF40`) position in sync with our
         //    6DoF + AER eye offset so NPC & player hair/groom (which read the published frame)
         //    render at the exact same eye position as the world (fixes VIVR's hair-offset bug!).
         let base = BASE.load(Ordering::Relaxed);
@@ -340,7 +340,7 @@ unsafe extern "C" fn propagate_cam_frame_hook(
             let mut gpos = unsafe { gpos_ptr.read_unaligned() };
             let mut last = LAST_GLOBAL_SHIFT.lock().unwrap_or_else(|e| e.into_inner());
             if let Some((prev_written, prev_delta)) = *last {
-                // If GTA did not overwrite the published frame since last call, remove our previous delta first.
+                // If the title did not overwrite the published frame since last call, remove our previous delta first.
                 let err = (gpos[0] - prev_written[0]).abs()
                     + (gpos[1] - prev_written[1]).abs()
                     + (gpos[2] - prev_written[2]).abs();

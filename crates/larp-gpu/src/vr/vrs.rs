@@ -1,7 +1,7 @@
 //! D3D12 Hardware Variable Rate Shading (VRS Tier 2) with live OpenXR Eye Tracking.
 //!
 //! Binds a tiny `R8_UINT` shading-rate image (~31 KB at `3264×2448` with `16×16` tiles) centered
-//! on the user's live OpenXR eye gaze (`vr::eye_gaze_uv()`) during GTA VI's full-resolution scene
+//! on the user's live OpenXR eye gaze (`vr::eye_gaze_uv()`) during the title's full-resolution scene
 //! raster passes (`OMSetRenderTargets` in `draw.rs`), cutting peripheral pixel-shader workload by
 //! 35–55% while keeping the foveal gaze region at full `1×1` native shading rate and leaving
 //! shadow maps, depth-only passes, and the `3840×2160` HUD untouched at `1×1`.

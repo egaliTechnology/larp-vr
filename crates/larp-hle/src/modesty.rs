@@ -1,6 +1,6 @@
-//! In-engine No-Nudity / Modesty filter for GTA VI (build 1.0.2.1).
+//! In-engine No-Nudity / Modesty filter for the title (build 1.0.2.1).
 //!
-//! Activates Rockstar's built-in CERO (Japan) / regional modesty content restrictions
+//! Activates the title's built-in CERO (Japan) / regional modesty content restrictions
 //! without changing the game's language or region away from English:
 //! - Hooks `HasContentTag(const char* tag)` (`RVA 0x052D_D220`) to report `"cero"` as active
 //!   when the No-Nudity filter is enabled (activating CERO checks at `0x004F2FD0`, `0x0274B9A0`,

@@ -412,7 +412,7 @@ fn backbuffer_budget_for(w: u32, h: u32) -> Option<u32> {
     u32::try_from((ui_plane + 2 * surface(w, h)).next_multiple_of(0x20_0000)).ok()
 }
 
-/// Patches GTA VI's SDR display mode table (`+0x615C100`) and `SETTINGS_COPY` (`+0x1D70B98`
+/// Patches the title's SDR display mode table (`+0x615C100`) and `SETTINGS_COPY` (`+0x1D70B98`
 /// -> `+0x55FF285` cave) so custom >4K VR resolutions (e.g. `6144x4608`, `5120x3840`, `4096x3072`)
 /// are accepted by the title's mode picker without clamping back to 4K and tripping `+0x247AF2D`.
 unsafe fn patch_custom_vr_output_mode(base: usize, w: u32, h: u32) {

@@ -1,7 +1,7 @@
 @echo off
 setlocal EnableExtensions
 
-:: GTA VI PCVR Launcher (larp-vr — OpenXR + D3D12 Stereoscopic VR)
+:: LarpCity VR PCVR Launcher (larp-vr — OpenXR + D3D12 Stereoscopic VR)
 :: Make sure SteamVR (or your active OpenXR runtime) is running and your headset is connected!
 
 set "LARP_DIR=%~dp0"
@@ -33,7 +33,7 @@ if "%GAME_DIR%"=="" if exist "%SAVED_GLOBAL%" (
     for /f "usebackq delims=" %%I in ("%SAVED_GLOBAL%") do if not defined GAME_DIR set "GAME_DIR=%%I"
 )
 if "%GAME_DIR%"=="" (
-    echo Drag and drop your GTA VI "Game" dump folder ^(or game_scarlett_master.exe^) onto Launch-VR.cmd,
+    echo Drag and drop your "Game" files folder ^(or game_scarlett_master.exe^) onto Launch-VR.cmd,
     echo or paste its path below. Your path will be saved automatically for future 1-click launches.
     set /p "GAME_DIR=Path to Game folder or game_scarlett_master.exe: "
 )
@@ -53,7 +53,7 @@ for %%F in ("%GAME_DIR%") do (
 )
 if not "%GAME_DIR%"=="" if "%GAME_DIR:~-1%"=="\" set "GAME_DIR=%GAME_DIR:~0,-1%"
 
-:: If user dropped the outer GTA folder containing a "Game" subfolder, descend automatically
+:: If user dropped the outer game folder containing a "Game" subfolder, descend automatically
 if not exist "%GAME_DIR%\game_scarlett_master.exe" (
     if exist "%GAME_DIR%\Game\game_scarlett_master.exe" (
         set "GAME_DIR=%GAME_DIR%\Game"
@@ -89,7 +89,7 @@ if not defined LARP_FSR_PATH (
     if exist "%LARP_DIR%\fsr" set "LARP_FSR_PATH=%LARP_DIR%\fsr"
 )
 
-:: Prevent GTA's 30s hang watchdog from killing first-time shader compilation
+:: Prevent the title's 30s hang watchdog from killing first-time shader compilation
 if not defined LARP_TITLE_WATCHDOG set "LARP_TITLE_WATCHDOG=0"
 
 :: Core VR settings (all live-tunable in F10 -> VR)
@@ -118,7 +118,7 @@ if defined LARP_CONSOLE set "CONSOLE_ARG=--console %LARP_CONSOLE%"
 if not defined LARP_FRAME_RATE set "LARP_FRAME_RATE=60"
 
 echo ============================================================
-echo  GTA VI PCVR (larp-vr / VIVR baseline + OpenXR D3D12)
+echo  LarpCity PCVR (larp-vr / VIVR baseline + OpenXR D3D12)
 echo ============================================================
 echo  Larp Dir  : %LARP_DIR%
 echo  Game Dir  : %GAME_DIR%

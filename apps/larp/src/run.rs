@@ -460,7 +460,7 @@ fn apply_denoiser_patches(hash: &str, base: usize, _rr_active: bool) {
         ("LARP_TITLE_DENOISERS=histories", &[build.denoiser_histories])
     } else if setting.is_empty() && larp_gpu::vr::active() {
         // In PCVR, apply ONLY the 3 reflection-history patches (`..3`, stopping cross-eye
-        // reflection ghosting on water/glass/edges) and keep GTA VI's GI temporal denoiser
+        // reflection ghosting on water/glass/edges) and keep the title's GI temporal denoiser
         // intact (patching `GI: camera cut each frame` [3] resets 1-spp RTGI every frame,
         // causing indoor shadows to boil and jump wildly!).
         let refl_hist = &build.denoiser_histories[..build.denoiser_histories.len().min(3)];

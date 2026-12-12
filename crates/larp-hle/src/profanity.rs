@@ -1,4 +1,4 @@
-//! Real-time spoken profanity & content filter for GTA VI (`larp-hle`).
+//! Real-time spoken profanity & content filter for the title (`larp-hle`).
 //!
 //! Supports two complementary paths:
 //! 1. **Zero-delay subtitle path** (`on_subtitle_text` / `censor_text`): censors subtitle text
@@ -531,7 +531,7 @@ fn pin_worker_to_unused_cores() {
             .unwrap_or(1)
             .min(usize::BITS as usize);
         // Pin to the upper/last 2-4 logical CPUs on >= 6-core CPUs so Vosk stays completely
-        // off GTA VI's main simulation, render, and OpenXR threads.
+        // off the title's main simulation, render, and OpenXR threads.
         if n_cpus >= 6 {
             let reserved = if n_cpus >= 12 { 4 } else { 2 };
             let start = n_cpus - reserved;
@@ -954,7 +954,7 @@ mod tests {
         assert_eq!(censor_text("What the fuck is this shit?"), "**** **** **** is this ****");
         assert_eq!(censor_text("Oh my God, Jesus Christ!"), "**** **** **** **** ****");
         assert_eq!(censor_text("Goddamn bullshit"), "**** ****");
-        assert_eq!(censor_text("Nice weather in Vice City"), "Nice weather in Vice City");
+        assert_eq!(censor_text("Nice weather in the city"), "Nice weather in the city");
     }
 
     #[test]

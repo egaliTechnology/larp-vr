@@ -500,8 +500,8 @@ fn menu_input(pad: PadState, mut keys: Vec<KeyState>) -> (PadState, Vec<KeyState
 
 /// Guards gamepad VR chord presses so pressing `Create + Options` (`VIEW + MENU`) or
 /// `L1 + R1 + Create/X/Y` (`LB + RB + VIEW/X/Y`) never leaks `L1` (drawing the gun /
-/// opening the weapon wheel) or `Create`/`Options` into GTA VI, while STILL allowing
-/// holding `L1` (>95 ms) and tapping `R1` to switch GTA VI's radial menus
+/// opening the weapon wheel) or `Create`/`Options` into the title, while STILL allowing
+/// holding `L1` (>95 ms) and tapping `R1` to switch the title's radial menus
 /// (Weapons <-> Hats/Glasses/Clothes) natively!
 fn filter_vr_chord_pad(mut pad: PadState) -> PadState {
     if !larp_gpu::vr::active() {
@@ -1798,8 +1798,8 @@ mod host {
         //   - Right Thumbrest + Left Stick -> D-Pad Up/Down/Left/Right (Phone, Radio, Character Switch)
         //   - Right Thumbrest + X          -> F10 VR Settings Menu (never touches Left Grip!)
         //   - Right Thumbrest + Y          -> Recenter VR View
-        // Left Grip (LB) and Right Grip (RB) pass cleanly to GTA VI so Hold Left Grip + Tap Right Grip
-        // switches GTA VI's radial menus (Weapons <-> Hats/Glasses/Clothes) natively!
+        // Left Grip (LB) and Right Grip (RB) pass cleanly to the title so Hold Left Grip + Tap Right Grip
+        // switches the title's radial menus (Weapons <-> Hats/Glasses/Clothes) natively!
         let thumbrest_mod = larp_gpu::vr::dpad_mod_active(vr.right_thumbrest, vr.a_touch, vr.b_touch);
         let both_grips = vr.left_grip && vr.right_grip;
         if vr.x && !thumbrest_mod && !both_grips {
