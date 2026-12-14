@@ -786,6 +786,15 @@ pub struct VrControllerState {
     pub eye_gaze_valid: bool,
 }
 
+/// Grip and aim poses of both controllers: (pose, position valid, orientation valid).
+#[derive(Clone, Copy, Debug)]
+pub struct HandPoses {
+    pub left_grip: (XrPosef, bool, bool),
+    pub left_aim: (XrPosef, bool, bool),
+    pub right_grip: (XrPosef, bool, bool),
+    pub right_aim: (XrPosef, bool, bool),
+}
+
 struct ControllerActions {
     set: XrActionSet,
     left_stick: XrAction,
@@ -1683,6 +1692,42 @@ impl OpenXrSession {
             right_aim_valid,
             eye_gaze_tan,
             eye_gaze_valid,
+        }
+    }
+
+    /// Raw grip and aim poses of both controllers at `display_time`, for the optional pose
+    /// export (`pose_export.rs`). Call after [`Self::poll_controllers`] in the same frame, which
+    /// has already synced the actions. Each entry is (pose, position valid, orientation valid).
+    pub fn locate_hands(&self, display_time: XrTime) -> HandPoses {
+        let none = (XrPosef::IDENTITY, false, false);
+        let Some(ref a) = self.actions else {
+            return HandPoses { left_grip: none, left_aim: none, right_grip: none, right_aim: none };
+        };
+        let locate = |space: XrSpace| -> (XrPosef, bool, bool) {
+            if space == XR_NULL_HANDLE || display_time == 0 || !self.session_running {
+                return none;
+            }
+            let mut loc = XrSpaceLocation {
+                ty: XR_TYPE_SPACE_LOCATION,
+                next: ptr::null_mut(),
+                locationFlags: 0,
+                pose: XrPosef::IDENTITY,
+            };
+            if xr_succeeded(unsafe { (self.fns.locate_space)(space, self.space, display_time, &mut loc) }) {
+                (
+                    loc.pose,
+                    (loc.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) != 0,
+                    (loc.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) != 0,
+                )
+            } else {
+                none
+            }
+        };
+        HandPoses {
+            left_grip: locate(a.left_space),
+            left_aim: locate(a.left_pointer_space),
+            right_grip: locate(a.glove_space),
+            right_aim: locate(a.right_space),
         }
     }
 
