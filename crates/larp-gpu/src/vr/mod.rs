@@ -14,11 +14,14 @@
 pub mod openxr;
 mod stereo;
 mod comfort;
+pub mod proton;
 pub use comfort::{adaptive_tier, adaptive_lod, set_adaptive_lod, pacing_trace, set_pacing_trace, hud_follow, set_hud_follow, hybrid_fill, set_hybrid_fill, tracked_hands, set_tracked_hands};
 mod pd;
 pub(crate) mod cadence;
 #[cfg(test)]
 mod afw_fg_test;
+#[cfg(test)]
+mod session_test;
 pub(crate) mod vrs;
 
 use std::io::Write;
@@ -2416,7 +2419,9 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>) {
     vr_log("vr: dedicated D3D12 queue created");
 
     let eye_scale = EYE_SCALE_X100.load(Ordering::Relaxed) as f32 * 0.01;
-    let mut xr = match OpenXrSession::new(&device, &vr_queue, eye_scale) {
+    let session = OpenXrSession::new(&device, &vr_queue, eye_scale);
+    proton::forget_keys();
+    let mut xr = match session {
         Ok(s) => s,
         Err(e) => {
             vr_log(&format!("vr: OpenXR init failed: {e}"));

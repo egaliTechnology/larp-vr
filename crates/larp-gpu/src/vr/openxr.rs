@@ -4,7 +4,8 @@
 //! (from `LARP_OPENXR_LOADER`, beside `larp.exe`, the system search path, or SteamVR's
 //! default install directory), mirroring how `crate::dlss` and `crate::ffx` load their
 //! vendor runtimes. When `LARP_VR` is off or no headset is connected, the rest of `larp`
-//! is completely unaffected.
+//! is completely unaffected. Under Proton the runtime is its bridge to the headset's software
+//! (`super::proton`), used without the loader.
 
 #![allow(non_camel_case_types, non_snake_case, dead_code)]
 
@@ -559,7 +560,7 @@ struct XrSpaceLocation {
 
 // Function pointer typedefs
 type PfnVoid = unsafe extern "system" fn();
-type PfnGetInstanceProcAddr = unsafe extern "system" fn(XrInstance, *const c_char, *mut Option<PfnVoid>) -> XrResult;
+pub(super) type PfnGetInstanceProcAddr = unsafe extern "system" fn(XrInstance, *const c_char, *mut Option<PfnVoid>) -> XrResult;
 type PfnCreateInstance = unsafe extern "system" fn(*const XrInstanceCreateInfo, *mut XrInstance) -> XrResult;
 type PfnDestroyInstance = unsafe extern "system" fn(XrInstance) -> XrResult;
 type PfnGetSystem = unsafe extern "system" fn(XrInstance, *const XrSystemGetInfo, *mut XrSystemId) -> XrResult;
@@ -697,13 +698,35 @@ fn exe_dir() -> Option<PathBuf> {
     path.parent().map(PathBuf::from)
 }
 
+/// The loader `LARP_OPENXR_LOADER` names.
+fn named_loader() -> Option<PathBuf> {
+    let path = std::env::var("LARP_OPENXR_LOADER").ok()?;
+    let trimmed = path.trim();
+    (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+}
+
+/// What serves the OpenXR calls, and its `xrGetInstanceProcAddr`.
+fn load_openxr() -> Result<(HMODULE, PfnGetInstanceProcAddr), String> {
+    if crate::host::on_wine() && named_loader().is_none() {
+        let runtime = super::proton::runtime()?;
+        tracing::info!("vr: using Proton's {}", super::proton::BRIDGE);
+        return Ok(runtime);
+    }
+    let (module, path) = load_openxr_library()?;
+    tracing::info!(path = %path.display(), "vr: loaded OpenXR loader");
+    unsafe {
+        let Some(f) = GetProcAddress(module, b"xrGetInstanceProcAddr\0".as_ptr()) else {
+            FreeLibrary(module);
+            return Err("openxr_loader.dll does not export xrGetInstanceProcAddr".into());
+        };
+        Ok((module, std::mem::transmute(f)))
+    }
+}
+
 fn load_openxr_library() -> Result<(HMODULE, PathBuf), String> {
     let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Ok(p) = std::env::var("LARP_OPENXR_LOADER") {
-        let trimmed = p.trim();
-        if !trimmed.is_empty() {
-            candidates.push(PathBuf::from(trimmed));
-        }
+    if let Some(path) = named_loader() {
+        candidates.push(path);
     }
     if let Some(dir) = exe_dir() {
         candidates.push(dir.join("openxr_loader.dll"));
@@ -842,17 +865,7 @@ unsafe impl Send for OpenXrSession {}
 
 impl OpenXrSession {
     pub fn new(device: &ID3D12Device, queue: &ID3D12CommandQueue, eye_scale: f32) -> Result<Self, String> {
-        let (module, loaded_path) = load_openxr_library()?;
-        tracing::info!(path = %loaded_path.display(), "vr: loaded OpenXR loader");
-
-        let get_proc: PfnGetInstanceProcAddr = unsafe {
-            let sym = GetProcAddress(module, b"xrGetInstanceProcAddr\0".as_ptr());
-            let Some(f) = sym else {
-                FreeLibrary(module);
-                return Err("openxr_loader.dll does not export xrGetInstanceProcAddr".into());
-            };
-            std::mem::transmute(f)
-        };
+        let (module, get_proc) = load_openxr()?;
 
         let create_instance: PfnCreateInstance =
             unsafe { load_proc(get_proc, XR_NULL_HANDLE, c"xrCreateInstance") }.inspect_err(|_| unsafe {

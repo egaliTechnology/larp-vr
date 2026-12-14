@@ -152,6 +152,7 @@ These features draw on ideas from [Kestrel Next v0.20.1](https://github.com/nian
 - **Saved VR settings:** `%LOCALAPPDATA%\larp\vr_settings.ini`
 - **Saved game dump path:** `game_path.txt` (next to `Launch-VR.cmd`) and `%LOCALAPPDATA%\larp\game_path.txt`
 - **Custom OpenXR loader:** Set `LARP_OPENXR_LOADER` if your OpenXR runtime is not auto-detected.
+- **Linux (experimental):** See [VR headset](linux/README.md#vr-headset) in the Linux guide.
 
 ---
 

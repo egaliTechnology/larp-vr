@@ -5,7 +5,7 @@ source "$(dirname -- "${BASH_SOURCE[0]}")/common.sh"
 
 usage() {
     echo 'Usage: bash linux/setup.sh [--check | --install-compiler]'
-    echo 'Only --install-compiler downloads files. It adds the verified SDK DLL beside vodka.exe.'
+    echo 'Only --install-compiler downloads files. It adds the verified SDK DLL beside larp.exe.'
 }
 
 [[ $# -le 1 ]] || die 'Pass only one setup option. See --help.'

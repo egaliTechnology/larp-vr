@@ -8,7 +8,7 @@ You need an x86-64-v3 CPU with AVX2, a current 64-bit Vulkan driver, a supported
 
 1. Download `vodka-win64.zip` and `SHA256SUMS.txt` from the same release. Compare `sha256sum vodka-win64.zip` with the ZIP entry. Extract into a new, writable folder on a Linux filesystem, separate from the game. Open a terminal there.
 2. Install Bash, coreutils, curl, cabextract and umu-launcher through your distribution or trusted upstream packages. Install a recent [GE-Proton](https://github.com/GloriousEggroll/proton-ge-custom) or Proton Experimental. The scripts look in common Steam locations. To pick a specific install, set `PROTONPATH` to its directory, for example `export PROTONPATH="$HOME/.local/share/Steam/steamapps/common/Proton - Experimental"`.
-3. Review the Microsoft Windows SDK license for your use. To download its x64 shader compiler from Microsoft, run the first command below. It verifies the SHA-256 of both the cabinet and DLL, then places `d3dcompiler_47.dll` beside `vodka.exe`. It leaves existing files and links alone. Skip this step if the same verified compiler is already installed in your prefix.
+3. Review the Microsoft Windows SDK license for your use. To download its x64 shader compiler from Microsoft, run the first command below. It verifies the SHA-256 of both the cabinet and DLL, then places `d3dcompiler_47.dll` beside `larp.exe`. It leaves existing files and links alone. Skip this step if the same verified compiler is already installed in your prefix.
 4. Run the checks and substitute your game path below. The folder can contain `game_scarlett_master.exe` directly or in a `game/` subfolder. An explicit executable path also works.
 
 ```bash
@@ -23,7 +23,7 @@ bash linux/run.sh "/path/to/title" -- --console series-s
 
 ## Existing Wine installation
 
-Use a dedicated, initialized 64-bit prefix with the standard `Z:` mapping to `/`. Configure x64 **vkd3d-proton** (`d3d12.dll`, `d3d12core.dll`) and **[DXVK](https://github.com/doitsujin/dxvk)** (`dxgi.dll`) in the prefix's `drive_c/windows/system32`, or put the three trusted x64 DLLs next to `vodka.exe`. Wine's built-ins alone are insufficient. Do not mix the same prefix between plain Wine and Proton.
+Use a dedicated, initialized 64-bit prefix with the standard `Z:` mapping to `/`. Configure x64 **vkd3d-proton** (`d3d12.dll`, `d3d12core.dll`) and **[DXVK](https://github.com/doitsujin/dxvk)** (`dxgi.dll`) in the prefix's `drive_c/windows/system32`, or put the three trusted x64 DLLs next to `larp.exe`. Wine's built-ins alone are insufficient. Do not mix the same prefix between plain Wine and Proton.
 
 ```bash
 export VODKA_RUNNER=wine
@@ -46,6 +46,23 @@ The preview shows the translated path. Check the runtime log for the actual upsc
 
 The graphics driver must expose Shader Model 6.6 and enhanced barriers through vkd3d-proton. Steam Deck and other integrated GPUs are unverified. For a game on removable storage, use its full path under `/run/media/` and confirm the drive is mounted before launching.
 
+## VR headset
+
+VR needs GE-Proton or Proton, whose `wineopenxr.dll` connects the game to the headset's software on Linux. It was developed with GE-Proton 10-34 and Monado's simulated headset. Other combinations, including WiVRn with a real headset, still need testers.
+
+The release ZIP does not contain these Linux scripts. Build from a checkout, as described [below](#build-from-a-source-checkout).
+
+1. Start the headset's software (WiVRn or Monado) and connect the headset **before** the game. The graphics device has to be made for it.
+2. Start the game as above with `LARP_VR=1`. With umu-launcher, also set `PRESSURE_VESSEL_IMPORT_OPENXR_1_RUNTIMES=1`, so that its container can see the headset's software.
+
+```bash
+LARP_VR=1 PRESSURE_VESSEL_IMPORT_OPENXR_1_RUNTIMES=1 bash linux/run.sh "/path/to/title" -- --console series-s
+```
+
+With `VODKA_RUNNER=wine`, `WINE` must be the `files/bin/wine` of GE-Proton or Proton, and `LD_LIBRARY_PATH` must include a folder with its `libopenxr_loader.so.1` (from `files/lib/x86_64-linux-gnu/`).
+
+The lines starting with `vr: Proton:` in `AppData/Local/larp/vr.log`, below the prefix's user folder, say whether the headset was found. Without one the game starts flat.
+
 ## Paths, options and troubleshooting
 
 - Saves default to `$XDG_DATA_HOME/vodka/data` (usually `~/.local/share/vodka/data`). The default prefix is a sibling named `proton` or `wine`. Cache defaults to `$XDG_CACHE_HOME/vodka` (usually `~/.cache/vodka`). Keep saves, prefix and cache separate and outside the source tree. Back up saves before changing builds or runners.
@@ -64,6 +81,6 @@ bash linux/build.sh --check-deps
 bash linux/build.sh
 ```
 
-The dependency check reports the required Rust toolchain and target if missing. The executable goes to `target/x86_64-pc-windows-msvc/release/vodka.exe`. Keep the same `CARGO_TARGET_DIR` if you override the Cargo output path. The build always puts compiled shaders in `target/shader-replace/`. Run the same setup and launch commands from the checkout root. Run `bash linux/tests/launcher.sh` for offline wrapper tests.
+The dependency check reports the required Rust toolchain and target if missing. The executable goes to `target/x86_64-pc-windows-msvc/release/larp.exe`. Keep the same `CARGO_TARGET_DIR` if you override the Cargo output path. The build always puts compiled shaders in `target/shader-replace/`. Run the same setup and launch commands from the checkout root. Run `bash linux/tests/launcher.sh` for offline wrapper tests.
 
 Thanks to [XiRIseven](https://github.com/skuza-oss/vodka/pull/204) for the Proton launch flow, compiler source, Opus cross-build fixes and NVIDIA testing, [LarpCity](https://github.com/larpcity/larp) for the original Linux scripts, portastorta for independent build testing and theolindqvistcode for the Wine GPU and shader investigations ([#745](https://github.com/skuza-oss/vodka/pull/745), [#746](https://github.com/skuza-oss/vodka/pull/746)).
