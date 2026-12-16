@@ -16,7 +16,7 @@ mod stereo;
 mod prediction;
 pub use prediction::{camera_prediction,set_camera_prediction,observe_camera};
 mod comfort;
-pub use comfort::{adaptive_tier, adaptive_lod, set_adaptive_lod, pacing_trace, set_pacing_trace, hud_follow, set_hud_follow, afw_near, set_afw_near, hybrid_fill, set_hybrid_fill, tracked_hands, set_tracked_hands};
+pub use comfort::{larp_arms, external_arms, adaptive_tier, adaptive_lod, set_adaptive_lod, pacing_trace, set_pacing_trace, hud_follow, set_hud_follow, afw_near, set_afw_near, hybrid_fill, set_hybrid_fill, tracked_hands, set_tracked_hands};
 mod pd;
 mod ahead;
 pub(crate) mod cadence;
@@ -655,7 +655,7 @@ pub fn swing_melee_active() -> bool {
 pub fn unarmed_fist_mode() -> bool {
     active()
         && motion_controls()
-        && tracked_hands() != 0
+        && larp_arms()
         && !in_vehicle()
         && !crate::overlay::menu_shown()
         && camera_hook_recently_live()
@@ -3147,7 +3147,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
             ref_pos = Some(head_pos);
             hold_pos = head_pos;
         }
-        if tracked_hands()!=0 || IK_LIVE.load(Ordering::Relaxed) {
+        if larp_arms() || IK_LIVE.load(Ordering::Relaxed) {
             update_grips(&cs,raw_head_pos,head_q,head_on && frame.position_valid && frame.orientation_valid && cs.active);
         }
         let period_ns = DISPLAY_PERIOD_NS.load(Ordering::Relaxed);
@@ -3162,7 +3162,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
             let gain = head_gain();
             let in_veh = in_vehicle();
             // Motion aim only while LT (left trigger) is held.
-            let gun_aiming = !in_veh && motion_controls() && cs.right_aim_valid && cs.left_trigger > 0.15;
+            let gun_aiming = !in_veh && motion_controls() && !external_arms() && cs.right_aim_valid && cs.left_trigger > 0.15;
             let mut dy_head = 0.0f32;
             let mut dp_head = 0.0f32;
             if let Some((ly, lp)) = last_ypr {
@@ -3216,7 +3216,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                         hand[1] + dir[1] * AIM_DIST_M,
                         hand[2] + dir[2] * AIM_DIST_M,
                     ];
-                    let axis = if tracked_hands()!=0 && !third_person_active() && cs.active {
+                    let axis = if larp_arms() && !third_person_active() && cs.active {
                         attachment_axis()
                     } else { None };
                     if let Some([want_r,want_u]) = look_target(axis,target) {
@@ -3892,7 +3892,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
             // as the image. Preserve the measured position during camera movement.
             let show = head_on && !overlay_open && !in_veh_now && motion_controls();
             let sampled = AIM_RETICLE_ACTIVE.load(Ordering::Acquire);
-            let attached = tracked_hands() != 0 && !third_person_active() && cs.active
+            let attached = larp_arms() && !third_person_active() && cs.active
                 && attachment_axis().is_some();
             flags |= marker_flags(show,sampled,attached);
             let (reticle_tx,reticle_ty) = if flags & F_RETICLE != 0 {
@@ -4637,7 +4637,7 @@ fn wrist_tilt() -> XrQuaternionf {
 }
 
 fn update_grips(cs:&VrControllerState,center:[f32;3],head:XrQuaternionf,live:bool){
-    let active=live && tracked_hands()!=0 && !in_vehicle() && !third_person_active();
+    let active=live && larp_arms() && !in_vehicle() && !third_person_active();
     let inv=q_conj(q_norm(q_mul(head,q_from_z_roll(-quat_to_ypr(head).2))));
     let hands=cs.grips.map(|pose|{
         let pose=pose?;

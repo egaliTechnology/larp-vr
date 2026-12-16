@@ -3566,7 +3566,7 @@ extern "system" fn render_attachment(entity:usize,out:*mut [[f32;4];4],flag:u8)-
     let original:extern "system" fn(usize,*mut [[f32;4];4],u8)->u8=
         unsafe{std::mem::transmute(PROP_MATRIX.load(Ordering::Acquire))};
     let result=original(entity,out,flag);
-    if result!=0 && larp_gpu::vr::tracked_hands()!=0 {
+    if result!=0 && larp_gpu::vr::larp_arms() {
         let lookup:extern "system" fn(u32)->usize =
             unsafe{std::mem::transmute(PROP_LOOKUP.load(Ordering::Acquire))};
         unsafe{larp_hle::arm_ik::attached(entity,out,lookup)};

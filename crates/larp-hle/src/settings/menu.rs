@@ -261,9 +261,9 @@ fn vr_choices(s: &State, r: VrRow) -> Vec<String> {
         VrRow::WristPitch => (-18..=18).map(|i| match i {
             0 => "Auto (0 deg)".into(), _ => format!("{:+} deg", i*5)
         }).collect(),
-        VrRow::TrackedHands => vec!["Off".into(), if larp_gpu::vr::tracked_hands()!=0 && !crate::firstperson::on() {
+        VrRow::TrackedHands => vec!["Off".into(), if larp_gpu::vr::larp_arms() && !crate::firstperson::on() {
             "Paused (third person)".into()
-        } else { "On (first person)".into() }],
+        } else { "On (first person)".into() }, "External mod (body mod arms)".into()],
         VrRow::FgHalfLock => {
             // Live from the headset: Quest 3 runs 72/80/90/96/100/120/144 Hz.
             let at = |div: f32| match larp_gpu::vr::display_hz() {
@@ -449,6 +449,15 @@ fn vr_apply(s: &mut State, r: VrRow, idx: usize) {
         VrRow::HybridFill => vr::set_hybrid_fill(idx as u32),
         VrRow::WristPitch => vr::set_wrist_pitch_deg(idx.min(36) as i32*5-90),
         VrRow::TrackedHands => {
+            if idx == 2 {
+                // An external body mod in mods\ moves the arms and aims with the hands:
+                // larp-vr's IK and motion aim off, the camera mode left as it is.
+                vr::set_motion_controls(false);
+                vr::set_tracked_hands(2);
+                s.menu.note = Some("An external body mod moves the arms (needs one in mods). Motion Controls turned off.".into());
+                vr::save_settings();
+                return;
+            }
             if idx != 0 {
                 if let Some(o) = s.opts.iter().position(|o| o.def.target == Target::FirstPerson) {
                     change(s,o,Some(1));
@@ -552,7 +561,7 @@ fn vr_row_meta(r: VrRow) -> (&'static str, &'static str) {
         VrRow::AfwNear => ("Disable AFW up close", "PureDark AFW with or without DLSS FG. Keep the real eye image inside this distance. Reduces hand trails but may add judder."),
         VrRow::HybridFill => ("Hybrid edge fill (experimental)", "Native AFW fallback only. Look for background at stereo edges using both eyes. PureDark output is unchanged."),
         VrRow::WristPitch => ("Wrist Pitch", "Adjust both hands relative to the OpenXR pointing pose. Negative tilts down, positive tilts up. Only affects skeletal IK and its visible attachments."),
-        VrRow::TrackedHands => ("6DoF Motion Controls", "Enables First Person and tracks both arms on foot. Third Person pauses tracking. Controller aiming is separate."),
+        VrRow::TrackedHands => ("6DoF Motion Controls", "On: larp-vr's arms (First Person, both arms on foot; Third Person pauses tracking). External mod: a body mod in mods moves the body, arms, guns in the hands and hand aim (larp-vr's arm IK and Motion Controls off)."),
         VrRow::FgHalfLock => ("FPS Lock (Refresh Divider)", "Caps the game's real FPS to the headset's live refresh divided by 2 or 3, read from OpenXR at any rate (72/80/90/96/100/120/144 Hz). 1/2 suits 2x frame generation or ASW; 1/3 suits 3x frame generation (e.g. OFXR Bridge). The game's own Frame-rate cap (60) still applies above it."),
         VrRow::FoveatedDlss => ("CheekyFoveated DLSS", "Runs NGX DLSS/DLAA only on the eye-tracked/center fovea subrect for large GPU savings."),
         VrRow::DlssNr => ("Cheeky DLSS-NR", "Optional NGX Neural Rendering sharpening/denoising pass inside the fovea."),
@@ -2280,7 +2289,7 @@ mod tests {
             (VrRow::CameraPrediction,"camera_prediction",1),
             (VrRow::AfwNear,"afw_near",5),
             (VrRow::HybridFill,"hybrid_fill",1),
-            (VrRow::TrackedHands,"skeletal_ik",1),
+            (VrRow::TrackedHands,"skeletal_ik",2),
         ] {
             assert_eq!(vr_current_idx(s,row),0);
             assert_eq!(vr_choices(s,row).len(),max+1);

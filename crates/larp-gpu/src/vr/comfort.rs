@@ -18,7 +18,17 @@ option!(PACING_TRACE, pacing_trace, set_pacing_trace, 1);
 option!(HUD_FOLLOW, hud_follow, set_hud_follow, 2);
 option!(AFW_NEAR, afw_near, set_afw_near, 5);
 option!(HYBRID_FILL, hybrid_fill, set_hybrid_fill, 1);
-option!(TRACKED_HANDS, tracked_hands, set_tracked_hands, 1);
+option!(TRACKED_HANDS, tracked_hands, set_tracked_hands, 2);
+/// `6DoF Motion Controls` = 1: larp-vr's own arm IK (first person).
+pub fn larp_arms() -> bool {
+    tracked_hands() == 1
+}
+/// `6DoF Motion Controls` = 2: an external body mod in `mods\` moves the arms; larp-vr's arm IK and
+/// motion aim stay off and the camera mode is left alone. Saved as `skeletal_ik = 2` in
+/// vr_settings.ini, which such a mod can read.
+pub fn external_arms() -> bool {
+    tracked_hands() == 2
+}
 static TIER: AtomicU32 = AtomicU32::new(0);
 pub fn adaptive_tier() -> u32 {
     TIER.load(Relaxed).min(limit(adaptive_lod()))

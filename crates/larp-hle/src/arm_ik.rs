@@ -120,16 +120,16 @@ pub fn camera(cam: Matrix) {
     if base == 0 {
         return;
     }
-    if vr::tracked_hands() == 0 && INSTANCE.load(Relaxed) == 0 {
+    if !vr::larp_arms() && INSTANCE.load(Relaxed) == 0 {
         return;
     }
-    let frame = if vr::tracked_hands() != 0 && crate::firstperson::on() && !vr::in_vehicle() {
+    let frame = if vr::larp_arms() && crate::firstperson::on() && !vr::in_vehicle() {
         capture(base, cam)
     } else {
         None
     };
     static SAMPLES: AtomicUsize = AtomicUsize::new(0);
-    if vr::tracked_hands() != 0 && SAMPLES.fetch_add(1, Relaxed) % 180 == 0 {
+    if vr::larp_arms() && SAMPLES.fetch_add(1, Relaxed) % 180 == 0 {
         vr::log_msg(&format!(
             "vr: IK camera first_person={} on_foot={} tracking={} targets={:?} matched={} rendered={}",
             crate::firstperson::on(),
@@ -843,7 +843,7 @@ fn primary(instance: usize, out: usize) -> bool {
 /// Called only for a live title palette build. The returned guard must remain
 /// on this thread until that build completes, then be dropped immediately.
 pub unsafe fn before(s: usize, out: usize) -> Option<Restore> {
-    if vr::tracked_hands() == 0 || s < 65536 {
+    if !vr::larp_arms() || s < 65536 {
         return None;
     }
     let instance = INSTANCE.load(Acquire);
@@ -1643,7 +1643,7 @@ impl Wrist {
 /// Called on the title's attachment thread with its verified record lookup,
 /// a live entity, and a successfully populated world transform.
 pub unsafe fn attached(entity: usize, out: *mut Matrix, lookup: extern "system" fn(u32) -> usize) {
-    if vr::tracked_hands() == 0
+    if !vr::larp_arms()
         || entity < 65536
         || out.is_null()
         || !crate::firstperson::on()
