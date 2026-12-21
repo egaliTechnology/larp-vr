@@ -21,6 +21,10 @@ Lucia tracking has been tested with simulated alternate skeletons. In-game confi
    - If placed next to your `Game\` folder, it launches immediately.
    - Otherwise, paste the path to your `Game` folder (or the game executable) once — `Launch-VR.cmd` saves it automatically to `game_path.txt` and `%LOCALAPPDATA%\larp\game_path.txt` for 1-click launches going forward.
 
+### OpenXR loader for standalone builds
+
+If the runtime is outside the usual install paths, place a compatible x64 `openxr_loader.dll` next to `larp.exe`. The loader selection honors `LARP_OPENXR_LOADER` first, then checks the executable folder. If the local loader is missing or lacks the OpenXR entry point, the host checks System32 explicitly before the usual Windows and SteamVR paths. When building a standalone ZIP, an optional loader staged in `target\release` is included at the archive root.
+
 ## PureDark AFW for LARP VR v0.9.8
 
 **AER + PureDark AFW + DLSS FG** is the default for new profiles. Existing profiles keep their selection. Change it in **F10 → VR → Stereo Projection**. Use DLSS Super Resolution or DLAA with a DLSS Frame Generation capable NVIDIA GPU. To upgrade, extract the standalone ZIP into a fresh folder. Your saved settings remain in `%LOCALAPPDATA%\larp`.
