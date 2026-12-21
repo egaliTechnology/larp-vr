@@ -75,7 +75,7 @@ fn fresh(r: &mut Record, new: (u32, u32)) -> Arc<Hosted> {
         hosted: Some(hosted.clone()),
         open: 0,
         issued: true,
-        done: (first..new.1).map(|level| (level, 0)).collect(),
+        done: smallvec::smallvec![level_mask(new)],
         name: Some(Name { first, ..BASE }),
         found: false,
         found_hashes: None,
@@ -371,7 +371,7 @@ fn partial_array_does_not_reserve_an_allocation_before_rejection() {
 
     // A valid array needs confirmation before it can displace the old one.
     let next = fresh(&mut r, (1, BASE.first));
-    r.changes[0].done.insert((1, 1));
+    mark_pieces(&mut r.changes[0].done, [(1, 1)]);
     let allocation = advance_ready(&mut store, HANDLE, &mut r).unwrap();
     assert!(Arc::ptr_eq(&next, &allocation.hosted));
     assert!(allocation.reserved(&r));
@@ -393,9 +393,7 @@ fn partial_array_growth_and_replacement_keep_the_complete_texture() {
         assert_base(&store, &r, &old, &hashes);
     }
     let full = fresh(&mut r, (0, levels));
-    r.changes[0]
-        .done
-        .extend((0..levels).map(|level| (level, 1)));
+    mark_pieces(&mut r.changes[0].done, (0..levels).map(|level| (level, 1)));
     let mut shows = 0;
     advance_with(&mut store, HANDLE, &mut r, |_, _, first, _, h, ops| {
         assert!(Arc::ptr_eq(&h, &full));
