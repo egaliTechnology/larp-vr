@@ -13,6 +13,10 @@ New-Item -ItemType Directory -Path $stage -Force | Out-Null
 
 # Core executable, launcher & optional drop-in installer scripts
 Copy-Item (Join-Path $repo "target\release\larp.exe") $stage -Force
+# OSR is a local component. Both files live beside the host executable.
+foreach ($file in @("ofxr_osr.dll", "RealVR.ini")) {
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot "osr\$file") -Destination $stage
+}
 $guiLauncher = Join-Path $repo "vr-launcher\target\release\LarpVRLauncher.exe"
 if (Test-Path $guiLauncher) {
     Copy-Item $guiLauncher $stage -Force
