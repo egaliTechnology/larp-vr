@@ -60,7 +60,7 @@ fn sync_cfg_to_ui(cfg: &LauncherConfig, ui: &MainWindow) {
     let vr_res_idx = config::VR_RESOLUTIONS
         .iter()
         .position(|r| r.eq_ignore_ascii_case(cfg.vr_resolution.trim()))
-        .unwrap_or(6) as i32;
+        .unwrap_or(7) as i32;
     let flat_res_idx = config::FLAT_RESOLUTIONS
         .iter()
         .position(|r| r.eq_ignore_ascii_case(cfg.flat_resolution.trim()))
