@@ -12,6 +12,14 @@ Close LARP. Move the old **shader-replace** folder outside the installation. Ext
 
 Lucia tracking has been tested with simulated alternate skeletons. In-game confirmation is pending. Hybrid can still show judder in some interiors.
 
+## Per-eye ray tracing history
+
+**Graphics & Advanced → FIX RT GI and Reflection flickering** is on by default for Synced Stereo and both AER modes with PureDark AFW. It keeps separate GI and reflection histories for the two eyes. In Synced Stereo the right eye traces its own screen probes while the two passes can still share world-space caches.
+
+The launcher and **F10 → VR Adv** save the same `rt_per_eye` preference in `vr_settings.ini`. The game reads it on startup, including launches through `Launch-VR.cmd`. Restart after changing the fix or switching into a supported projection from another mode. While the fix is selected the launcher hides **Deferred Command Lists** and the game disables deferred recording automatically. Turning the fix off restores the launcher's saved choice and exposes the original RT history controls in F10.
+
+This mode keeps the original accumulation lengths and bypasses the reflection history length override at startup. It requires the bundled temporal GI replacement and its descriptor tables. Incompatible input layouts fall back to the original pass. Set `RUST_LOG=warn,larp_gpu::xr=info` to check the GI and reflection history messages. A startup message alone does not confirm that the histories were used.
+
 ## Quick Start (Standalone — Only the Game Files Needed)
 
 1. Start your PCVR runtime (**SteamVR**, **Virtual Desktop / VDXR**, **Meta/Oculus**, etc.) and connect your headset.

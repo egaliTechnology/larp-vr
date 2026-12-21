@@ -175,6 +175,7 @@ enum VrRow {
     DlssNrStyle,
     Vrs,
     RayTracing,
+    RtPerEye,
     RtHistoryFix,
     RtReflHistory,
     TimeOfDay,
@@ -233,6 +234,7 @@ const VR_ADV_ROWS: &[VrRow] = &[
     VrRow::Vrs,
     VrRow::AdaptiveLod,
     VrRow::RayTracing,
+    VrRow::RtPerEye,
     VrRow::ConsoleProfile,
     VrRow::PerfOverlay,
     VrRow::TimeOfDay,
@@ -260,6 +262,10 @@ fn vr_rows_for(page: usize) -> Vec<VrRow> {
             .iter()
             .copied()
             .filter(|row| match row {
+                VrRow::RtPerEye => larp_gpu::xr::supported_mode(),
+                VrRow::RtHistoryFix | VrRow::RtReflHistory => {
+                    !larp_gpu::xr::supported_mode() || !larp_gpu::vr::rt_per_eye()
+                }
                 VrRow::HybridFill => !hybrid,
                 _ => true,
             })
@@ -430,6 +436,7 @@ fn vr_choices(s: &State, r: VrRow) -> Vec<String> {
             "GI Only (No Refl / RT Shadows)".into(),
             "Off (All RT Disabled)".into(),
         ],
+        VrRow::RtPerEye => vec!["Off".into(), "On".into()],
         VrRow::RtHistoryFix => vec![
             "Off (Game Default)".into(),
             "Reflections Only (Keep GI History)".into(),
@@ -513,6 +520,7 @@ fn vr_current_idx(s: &State, r: VrRow) -> usize {
         VrRow::DlssNrStyle => (vr::dlss_nr_style() as usize).min(2),
         VrRow::Vrs => (vr::vrs_mode() as usize).min(3),
         VrRow::RayTracing => (vr::rt_mode() as usize).min(3),
+        VrRow::RtPerEye => usize::from(vr::rt_per_eye()),
         VrRow::RtHistoryFix => (vr::rt_history_fix() as usize).min(2),
         VrRow::RtReflHistory => larp_gpu::vr::RT_REFL_HISTORY_STEPS
             .iter()
@@ -723,6 +731,10 @@ fn vr_apply(s: &mut State, r: VrRow, idx: usize) {
                 }
             }
         }
+        VrRow::RtPerEye => {
+            vr::set_rt_per_eye(idx != 0);
+            s.menu.note = Some("Per-eye RT saved. Restart the game to apply.".to_owned());
+        }
         VrRow::RtHistoryFix => {
             vr::set_rt_history_fix(idx as u32);
             s.menu.note = Some("RT Stereo History Fix saved — takes effect on next launch.".to_owned());
@@ -800,6 +812,7 @@ fn vr_row_meta(r: VrRow) -> (&'static str, &'static str) {
         VrRow::DlssNrStyle => ("DLSS-NR Style", "Selects DLSS 5 Neural Rendering style profile (Style A = 0, Style B = 1, Style C = 2). Applies live."),
         VrRow::Vrs => ("VR Variable Rate Shading", "D3D12 Tier 2 radial eye-tracked foveated shading rate on color passes."),
         VrRow::RayTracing => ("VR Ray Tracing", "Live RT toggle (Off uses an empty TLAS and skips BVH builds for max FPS with zero stale textures)."),
+        VrRow::RtPerEye => ("FIX RT GI and Reflection flickering", "Keeps GI and reflection histories separate for each eye. Automatically disables Deferred Command Lists. Restart to apply."),
         VrRow::RtHistoryFix => ("RT Stereo History Fix", "Restart to apply. True Stereo (AER / Synced) only. Shortens RT denoiser history to cut cross-eye ghosting while keeping GI shadows stable."),
         VrRow::RtReflHistory => ("RT Reflection History", "Restart to apply. Frames the RT reflection denoiser accumulates (4 frames = clean water + reduced ghosting; 1 = no accumulation)."),
         VrRow::TimeOfDay => ("Time of Day", "Instantly jumps the title's world clock to Morning, Afternoon, Evening (sunset), or Night."),
@@ -1885,15 +1898,17 @@ fn show_vr(s: &State, page: usize) {
         let cur = vr_current_idx(s, item).min(choices.len().saturating_sub(1));
         let label_tone = if selected { Tone::Heading } else { Tone::Text };
         let mut spans = vec![span(LABEL_AT, label, label_tone)];
+        let value_at = if matches!(item, VrRow::RtPerEye) { 39 } else { VALUE_AT };
         if let Some(e) = s.menu.edit.filter(|_| selected) {
             let txt = choices.get(e).map(String::as_str).unwrap_or("");
-            spans.push(span(VALUE_AT, format!("< {txt} >"), Tone::Value));
+            spans.push(span(value_at, format!("< {txt} >"), Tone::Value));
         } else {
             let txt = choices.get(cur).map(String::as_str).unwrap_or("");
-            spans.push(span(VALUE_AT, txt.to_owned(), Tone::Value));
+            spans.push(span(value_at, txt.to_owned(), Tone::Value));
         }
         let (when_txt, when_tone) = match item {
-            VrRow::Resolution | VrRow::ConsoleProfile | VrRow::RtHistoryFix | VrRow::RtReflHistory => ("restart", Tone::Dim),
+            VrRow::Resolution | VrRow::ConsoleProfile | VrRow::RtHistoryFix | VrRow::RtReflHistory
+            | VrRow::RtPerEye => ("restart", Tone::Dim),
             _ => ("now", Tone::Now),
         };
         spans.push(span(WHEN_AT, when_txt, when_tone));
@@ -2600,6 +2615,7 @@ mod tests {
         use larp_gpu::vr;
         // Menu confirmation writes settings. Isolate the file and global state.
         const CHILD: &str = "LARP_TEST_AUTO_AFW";
+        const RESTART: &str = "LARP_TEST_RT_MENU_RESTART";
         if std::env::var_os(CHILD).is_none() {
             let root = std::env::temp_dir().join(format!("larp-afw-{}", std::process::id()));
             std::fs::create_dir(&root).unwrap();
@@ -2616,11 +2632,25 @@ mod tests {
         }
         let root = std::path::PathBuf::from(std::env::var_os(CHILD).unwrap());
         assert_eq!(std::env::var_os("LOCALAPPDATA").unwrap(), root.as_os_str());
+        if std::env::var_os(RESTART).is_some() {
+            assert!(vr::active());
+            assert_eq!(vr::stereo_mode(), 2);
+            assert!(larp_gpu::xr::enabled());
+            assert!(vr_rows_for(VR_ADV_PAGE).iter().any(|r| matches!(r, VrRow::RtPerEye)));
+            return;
+        }
         crate::settings::load(root.join("settings.ini"));
         let mut guard = state();
         let s = guard.as_mut().unwrap();
         s.menu.page = VR_PAGE;
         vr::set_stereo_mode(3);
+        assert_eq!(vr_current_idx(s, VrRow::RtPerEye), 1);
+        assert!(vr_rows_for(VR_ADV_PAGE).iter().any(|r| matches!(r, VrRow::RtPerEye)));
+        assert!(!vr_rows_for(VR_ADV_PAGE).iter().any(|r| matches!(r, VrRow::RtHistoryFix | VrRow::RtReflHistory)));
+        vr_apply(s, VrRow::RtPerEye, 0);
+        assert!(vr_rows_for(VR_ADV_PAGE).iter().any(|r| matches!(r, VrRow::RtHistoryFix)));
+        assert!(std::fs::read_to_string(root.join("larp/vr_settings.ini")).unwrap().contains("rt_per_eye = 0\n"));
+        vr_apply(s, VrRow::RtPerEye, 1);
         vr::set_ofxr_mode(1);
         assert!(vr_choices(s, VrRow::OfxrMode).iter().all(|v| !v.contains("AFW")));
         assert_eq!(vr_choices(s, VrRow::StereoMode)[2], "AER + PureDark AFW");
@@ -2632,8 +2662,18 @@ mod tests {
         assert!(!vr_rows_for(VR_PAGE).iter().any(|r| matches!(r, VrRow::OfxrMode)));
         let saved = std::fs::read_to_string(root.join("larp/vr_settings.ini")).unwrap();
         assert!(saved.contains("stereo_mode = 2\n"));
+        assert!(saved.contains("rt_per_eye = 1\n"));
         assert!(saved.contains("ofxr_mode = 1\n"));
         let rows = vr_rows_for(VR_PAGE);
+        let restart = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+            .env(RESTART, "1")
+            .env_remove("LARP_TITLE_DENOISERS")
+            .env("LARP_VR", "1")
+            .output().unwrap();
+        let stdout = String::from_utf8_lossy(&restart.stdout);
+        assert!(restart.status.success() && stdout.contains("1 passed;"),
+            "{stdout}{}", String::from_utf8_lossy(&restart.stderr));
         assert!(rows.iter().any(|r| matches!(r, VrRow::AimEye)));
         assert!(rows.iter().any(|r| matches!(r, VrRow::HandMarkers)));
         assert!(!vr_rows_for(VR_PAGE).iter().any(|r| matches!(r, VrRow::FgHalfLock)));
@@ -2685,6 +2725,7 @@ mod tests {
         assert!(vr_rows_for(VR_PAGE).iter().any(|r| matches!(r, VrRow::OfxrMode)));
         for mode in [6,7] {
             vr_apply(s,VrRow::StereoMode,mode);
+            assert!(!vr_rows_for(VR_ADV_PAGE).iter().any(|r| matches!(r, VrRow::RtPerEye)));
             assert_eq!(vr_current_idx(s,VrRow::StereoMode),mode);
             assert!(vr::hybrid_selected() && vr::stereo_true() && vr::stereo_aer());
             assert_eq!(vr::afw_fg_selected(),mode==7);
