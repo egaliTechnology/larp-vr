@@ -179,14 +179,31 @@ pub(super) struct Follow {
     mode: u32,
 }
 impl Follow {
-    pub(super) fn update(
+    /// Comfortable deadzone in Lazy mode so the player can glance toward corner HUD elements
+    /// before the panel begins drifting to follow head rotation.
+    const DEAD_YAW_RAD: f32 = 15.0 * std::f32::consts::PI / 180.0;
+    const DEAD_PITCH_RAD: f32 = 10.0 * std::f32::consts::PI / 180.0;
+    /// Smooth exponential time constant (seconds) for normal Lazy head-following.
+    const TAU_LAZY_S: f32 = 0.30;
+    /// Faster gentle recenter time constant (seconds) when pulling the panel back to gaze
+    /// (e.g. opening the weapon wheel or aiming down sights).
+    const TAU_PULL_S: f32 = 0.12;
+
+    /// Updates and returns the 3D HUD panel's target `(yaw, pitch)` in `LOCAL` space.
+    /// - `mode == 0` (`Head`): tracks `(head_yaw, head_pitch)` immediately (0 lag).
+    /// - `mode == 1` (`Lazy`): holds inside a `+-15 deg` yaw / `+-10 deg` pitch deadzone and
+    ///   glides smoothly (`tau = 0.30 s`) beyond it; when `pull_to_gaze` is true, gently centers
+    ///   onto the player's current gaze (`tau = 0.12 s`).
+    /// - `mode == 2` (`Room`): stays anchored to `room_yp` (recentered forward direction).
+    pub(super) fn update_pose(
         &mut self,
         mode: u32,
         now: i64,
         generation: u32,
-        yaw: f32,
-        pitch: f32,
-    ) -> [f32; 2] {
+        head_yp: (f32, f32),
+        room_yp: (f32, f32),
+        pull_to_gaze: bool,
+    ) -> (f32, f32) {
         let dt = now.saturating_sub(self.time);
         if mode != self.mode || generation != self.generation || !(1..=150_000_000).contains(&dt) {
             self.anchor = None;
@@ -196,21 +213,49 @@ impl Follow {
         self.mode = mode;
         if mode == 0 {
             self.anchor = None;
+            return head_yp;
+        }
+        if mode == 2 {
+            self.anchor = Some(room_yp);
+            return room_yp;
+        }
+        let (yaw, pitch) = head_yp;
+        let (y, p) = self.anchor.get_or_insert((yaw, pitch));
+        let dt_s = (dt as f32 * 1e-9).clamp(0.0, 0.15);
+        let dy = wrap_pi(yaw - *y);
+        let dp = pitch - *p;
+        if pull_to_gaze {
+            let alpha = 1.0 - (-dt_s / Self::TAU_PULL_S).exp();
+            *y = wrap_pi(*y + dy * alpha);
+            *p += dp * alpha;
+        } else {
+            let alpha = 1.0 - (-dt_s / Self::TAU_LAZY_S).exp();
+            *y = wrap_pi(*y + (dy - dy.clamp(-Self::DEAD_YAW_RAD, Self::DEAD_YAW_RAD)) * alpha);
+            *p += (dp - dp.clamp(-Self::DEAD_PITCH_RAD, Self::DEAD_PITCH_RAD)) * alpha;
+        }
+        (*y, *p)
+    }
+
+    #[cfg(test)]
+    pub(super) fn update(
+        &mut self,
+        mode: u32,
+        now: i64,
+        generation: u32,
+        yaw: f32,
+        pitch: f32,
+    ) -> [f32; 2] {
+        if mode == 0 {
+            self.anchor = None;
+            self.time = now;
+            self.generation = generation;
+            self.mode = mode;
             return [0.; 2];
         }
-        let (y, p) = self
-            .anchor
-            .get_or_insert(if mode == 2 { (0., 0.) } else { (yaw, pitch) });
-        if mode == 1 {
-            let alpha = 1. - (-(dt as f32) * 1e-8).exp();
-            let dy = wrap_pi(yaw - *y);
-            let dp = pitch - *p;
-            *y = wrap_pi(*y + (dy - dy.clamp(-0.20, 0.20)) * alpha);
-            *p += (dp - dp.clamp(-0.12, 0.12)) * alpha;
-        }
+        let (ay, ap) = self.update_pose(mode, now, generation, (yaw, pitch), (0.0, 0.0), false);
         [
-            wrap_pi(yaw - *y).clamp(-1.5, 1.5).tan(),
-            (pitch - *p).clamp(-1.5, 1.5).tan(),
+            wrap_pi(yaw - ay).clamp(-1.5, 1.5).tan(),
+            (pitch - ap).clamp(-1.5, 1.5).tan(),
         ]
     }
 }
@@ -322,5 +367,23 @@ mod tests {
         assert_eq!(f.update(1, 55_555_556, 1, -2.5, 0.), [0.; 2]);
         assert!(f.update(2, 69_444_445, 1, 0.3, 0.)[0] > 0.3);
         assert_eq!(f.update(0, 83_333_334, 1, 0.3, 0.), [0.; 2]);
+    }
+
+    #[test]
+    fn hud_pose_holds_deadzone_glides_and_pulls_to_gaze() {
+        let mut f = Follow::default();
+        // Initial anchor locks onto starting head pose.
+        assert_eq!(f.update_pose(1, 1, 0, (0.0, 0.0), (0.0, 0.0), false), (0.0, 0.0));
+        // Small glance inside +-15 deg yaw / +-10 deg pitch keeps panel stationary.
+        let p_in = f.update_pose(1, 16_000_000, 0, (12.0_f32.to_radians(), 8.0_f32.to_radians()), (0.0, 0.0), false);
+        assert_eq!(p_in, (0.0, 0.0));
+        // Turning past deadzone (30 deg) smoothly advances the panel toward head yaw.
+        let p_out = f.update_pose(1, 32_000_000, 0, (30.0_f32.to_radians(), 0.0), (0.0, 0.0), false);
+        assert!(p_out.0 > 0.0 && p_out.0 < 15.0_f32.to_radians());
+        // Pull-to-gaze (weapon wheel / ADS) glides toward current gaze even inside the deadzone.
+        let p_pull = f.update_pose(1, 48_000_000, 0, (10.0_f32.to_radians(), 5.0_f32.to_radians()), (0.0, 0.0), true);
+        assert!(p_pull.0 > p_out.0 && p_pull.1 > 0.0);
+        // Room mode stays pinned to recentered room forward.
+        assert_eq!(f.update_pose(2, 64_000_000, 0, (0.8, 0.2), (-0.4, 0.0), false), (-0.4, 0.0));
     }
 }

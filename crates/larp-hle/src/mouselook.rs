@@ -336,6 +336,8 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
         tracing::info!(locked, "mouse aiming: LookInputBlock camera-look lock state changed");
     }
     let radial = radial_wheel_active();
+    let menu_open = vr_menu_screen_active();
+    let photo_mode = photo_mode_active();
     let vr_active = larp_gpu::vr::active();
     if block_locked && !vr_active {
         if locked {
@@ -347,11 +349,21 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
         // Keep full 3D stereo VR active while the radial weapon/equipment/radio wheel is open
         // instead of timing out into the distant 2D floating panel after 1.5 s.
         larp_gpu::vr::set_radial_wheel_open(radial);
-        larp_gpu::vr::mark_camera_hook_live();
+        larp_gpu::vr::set_menu_screen_open(menu_open);
+        larp_gpu::vr::set_photo_mode_open(photo_mode);
+        if !menu_open && !photo_mode {
+            larp_gpu::vr::mark_camera_hook_live();
+        }
     }
+    let vr_head_live = vr_active
+        && !radial
+        && !block_locked
+        && !menu_open
+        && !photo_mode
+        && larp_gpu::vr::head_on_live();
     let (vr_dh, vr_dp) = if !vr_active {
         (0.0, 0.0)
-    } else if radial || block_locked {
+    } else if radial || block_locked || menu_open || photo_mode || !vr_head_live {
         larp_gpu::vr::clear_head_delta();
         (0.0, 0.0)
     } else if larp_gpu::vr::synced_freeze_active() {
@@ -393,7 +405,6 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     } else {
         take_delta(block as usize, now_ms, scale)
     };
-    let vr_head_live = vr_active && !radial && !block_locked && larp_gpu::vr::head_tracking_live();
     if dx == 0 && dy == 0 && vr_dh == 0.0 && vr_dp == 0.0 && !vr_head_live {
         return;
     }
@@ -1043,6 +1054,51 @@ pub fn radial_wheel_active() -> bool {
 /// world (the weapon wheel included).
 pub fn menu_or_paused() -> Option<&'static str> {
     screen_shown(BASE.load(Ordering::Acquire), false)
+}
+
+/// True while GTA VI's Photo Studio (or another paused live-camera view that is neither the
+/// Pause Menu card nor the 3D Pause Map) is active, so VR drops to the flat 2D panel with
+/// true un-stretched `src` aspect and hands 100% of camera/FOV/DoF/stick input back.
+pub fn photo_mode_active() -> bool {
+    let base = SCREENS.load(Ordering::Acquire);
+    if base == 0 || map_active() {
+        return false;
+    }
+    // SAFETY: `SCREENS` is set only for the mapped image of [`BUILD`].
+    unsafe {
+        let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
+        if !ptr_ok(player) {
+            return false;
+        }
+        let byte = |rva: usize| *((base + rva) as *const u8);
+        let paused = (byte(USER_PAUSE) != 0 && !larp_gpu::vr::synced_freeze_active())
+            || byte(MENU_PAUSE) != 0
+            || byte(SYS_PAUSE) != 0;
+        if !paused {
+            return false;
+        }
+        if crate::vehicle::non_gameplay_director_active() {
+            return true;
+        }
+        if let Some((entries, count)) = hud_table(base)
+            && hud_comp_visible(base, entries, count, HUD_PAUSE_MENU) == Some(false)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// True when the title is showing a full-screen pause, map, or frontend menu (excluding radial
+/// wheels, live in-world shops, and Synced Sequential's Pass-1 pause freeze), allowing VR to
+/// switch immediately to the 3D menu panel without waiting for the 1.5 s camera-hook timeout.
+pub fn vr_menu_screen_active() -> bool {
+    let Some(reason) = menu_or_paused() else { return false };
+    match reason {
+        "user_pause" => !larp_gpu::vr::synced_freeze_active(),
+        "map" | "frontend" | "menu_pause" | "sys_pause" | "pause_menu" | "no_local_player" => true,
+        _ => false,
+    }
 }
 
 pub(crate) fn pad_screens_supported() -> bool {

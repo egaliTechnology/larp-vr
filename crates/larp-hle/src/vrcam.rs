@@ -318,12 +318,14 @@ unsafe extern "C" fn propagate_cam_frame_hook(
     let in_cutscene = crate::vehicle::is_cinematic_camera_active();
     larp_gpu::vr::set_in_cutscene(in_cutscene);
     let radial = crate::mouselook::radial_wheel_active();
+    let photo_mode = crate::mouselook::photo_mode_active();
     larp_gpu::vr::set_radial_wheel_open(radial);
-    if radial && !in_cutscene {
+    larp_gpu::vr::set_photo_mode_open(photo_mode);
+    if radial && !in_cutscene && !photo_mode {
         // Safety net in case `look_pull` pauses while a radial wheel is open.
         larp_gpu::vr::mark_camera_hook_live();
     }
-    if !frame.is_null() && larp_gpu::vr::head_tracking_live() && !in_cutscene {
+    if !frame.is_null() && larp_gpu::vr::head_on_live() && !in_cutscene && !photo_mode {
         let f = unsafe { &mut *frame };
 
         // 0. Disable the title's near-field camera Depth of Field (`[camFrame + 0xA0]`) AND set
@@ -700,8 +702,12 @@ unsafe extern "C" fn propagate_cam_frame_hook(
         if g.is_some() {
             *g = None;
         }
+        *AIM_ANCHOR_BASIS.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *AIM_PREV_GTA_YAW.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *LAST_DECOUPLED_YAW.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *SYNCED_PASS0_STATE.lock().unwrap_or_else(|e| e.into_inner()) = None;
         larp_gpu::vr::set_move_yaw_offset(0.0);
+        larp_gpu::vr::set_cam_residual(0.0, 0.0);
     }
 
     unsafe { orig(frame, cam, vp) };

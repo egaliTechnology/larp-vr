@@ -124,6 +124,7 @@ struct Shared {
     pso_splat: ID3D12PipelineState,
     pso_warp: ID3D12PipelineState,
     pso_clear: ID3D12PipelineState,
+    pso_hud_quad: ID3D12PipelineState,
     views: ID3D12DescriptorHeap,
     cpu: usize,
     gpu: u64,
@@ -220,6 +221,7 @@ impl Shared {
         let pso_splat = make_pso(windows::core::s!("CS_Splat"), "CS_Splat")?;
         let pso_warp = make_pso(windows::core::s!("CS_Warp"), "CS_Warp")?;
         let pso_clear = make_pso(windows::core::s!("CS_Clear"), "CS_Clear")?;
+        let pso_hud_quad = make_pso(windows::core::s!("CS_HudQuad"), "CS_HudQuad")?;
 
         let (cpu, gpu, step) = unsafe {
             (
@@ -228,7 +230,7 @@ impl Shared {
                 device.GetDescriptorHandleIncrementSize(kind),
             )
         };
-        Ok(Self { root, pso_splat, pso_warp, pso_clear, views, cpu, gpu, step, next: AtomicU32::new(0) })
+        Ok(Self { root, pso_splat, pso_warp, pso_clear, pso_hud_quad, views, cpu, gpu, step, next: AtomicU32::new(0) })
     }
 
     fn alloc_table(&self) -> (usize, u64) {
@@ -277,6 +279,8 @@ pub(crate) struct StereoResources {
     /// Persistent UAV eye textures (resting in `COPY_SOURCE`). Reused on repeated OpenXR frames
     /// when no new game frame arrived, skipping redundant 72/90Hz `CS_Splat` + `CS_Warp` dispatches!
     cache_eyes: [ID3D12Resource; 2],
+    /// Lazily-allocated staging UAV texture for `CS_HudQuad` (resting in `COPY_SOURCE`).
+    hud_stage: Option<(ID3D12Resource, u32, u32, DXGI_FORMAT)>,
     tag: u16,
     needs_clear: bool,
     last_splat_key: Option<(u64, u32, u32, u32, u32, u32, u32, u32, u32)>,
@@ -400,6 +404,7 @@ impl StereoResources {
             land_elems,
             dummy_tex,
             cache_eyes,
+            hud_stage: None,
             tag: 1,
             needs_clear: true,
             last_splat_key: None,
@@ -662,6 +667,159 @@ impl StereoResources {
         self.last_warp_key = Some(warp_key);
         Ok(false)
     }
+
+    /// Runs `CS_HudQuad` and copies the result into the OpenXR 3D HUD/Menu quad swapchain image.
+    /// - When `src_color` is `None`: gameplay transparent HUD mode (`ui_plane` only).
+    /// - When `src_color` is `Some`: opaque 3D Menu/Map panel mode (`src_color` + optional `ui_plane`).
+    /// `dst_starts_as_rt` indicates the swapchain's resting OpenXR state (`RENDER_TARGET` if
+    /// created with `COLOR_ATTACHMENT_BIT`, else `COMMON`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_hud_quad(
+        &mut self,
+        device: &ID3D12Device,
+        list: &ID3D12GraphicsCommandList,
+        src_color: Option<&ID3D12Resource>,
+        ui_plane: Option<&ID3D12Resource>,
+        dst_quad: &ID3D12Resource,
+        dst_fmt: DXGI_FORMAT,
+        dst_starts_as_rt: bool,
+        mut flags: u32,
+        gamma_lift: f32,
+        white_nits: f32,
+    ) -> Result<(), String> {
+        let sh = shared(device)?;
+        let dst_desc = unsafe { dst_quad.GetDesc() };
+        let w = (dst_desc.Width as u32).max(1);
+        let h = dst_desc.Height.max(1);
+        let uav_fmt = match dst_fmt {
+            DXGI_FORMAT_R8G8B8A8_TYPELESS | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => DXGI_FORMAT_R8G8B8A8_UNORM,
+            DXGI_FORMAT_B8G8R8A8_TYPELESS | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => DXGI_FORMAT_B8G8R8A8_UNORM,
+            other => other,
+        };
+        if dst_fmt != DXGI_FORMAT_R8G8B8A8_UNORM_SRGB && dst_fmt != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB {
+            flags |= F_OUT_LINEAR;
+        }
+        if src_color.is_some() {
+            flags |= F_HAS_UI;
+        } else {
+            flags &= !F_HAS_UI;
+        }
+        let need_alloc = match self.hud_stage.as_ref() {
+            Some((_, sw, sh_h, sf)) => *sw != w || *sh_h != h || *sf != uav_fmt,
+            None => true,
+        };
+        if need_alloc {
+            let tex = create_default_resource(
+                device,
+                &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Width: w as u64,
+                    Height: h,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: uav_fmt,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                    ..Default::default()
+                },
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )?;
+            self.hud_stage = Some((tex, w, h, uav_fmt));
+        }
+        let stage = &self.hud_stage.as_ref().unwrap().0;
+
+        let (cpu_base, gpu_base) = sh.alloc_table();
+        let slot = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu_base + (i * sh.step) as usize };
+        let dummy_srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
+            },
+        };
+        for i in 0..SRVS {
+            if i == 0 && let Some(src) = src_color {
+                let s_desc = unsafe { src.GetDesc() };
+                let s_srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: color_srv_format(s_desc.Format),
+                    ..dummy_srv
+                };
+                unsafe { device.CreateShaderResourceView(src, Some(&s_srv), slot(0)) };
+            } else if i == 2 && let Some(ui) = ui_plane {
+                let ui_desc = unsafe { ui.GetDesc() };
+                let ui_srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: color_srv_format(ui_desc.Format),
+                    ..dummy_srv
+                };
+                unsafe { device.CreateShaderResourceView(ui, Some(&ui_srv), slot(2)) };
+            } else {
+                unsafe { device.CreateShaderResourceView(&self.dummy_tex, Some(&dummy_srv), slot(i)) };
+            }
+        }
+        let dmap_uav_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_FLOAT,
+            ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV::default() },
+        };
+        let land_uav_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_UNKNOWN,
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_UAV {
+                    FirstElement: 0,
+                    NumElements: self.land_elems,
+                    StructureByteStride: 4,
+                    ..Default::default()
+                },
+            },
+        };
+        let stage_uav_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: uav_fmt,
+            ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV::default() },
+        };
+        unsafe {
+            device.CreateUnorderedAccessView(&self.dmap, None, Some(&dmap_uav_desc), slot(SRVS));
+            device.CreateUnorderedAccessView(&self.land, None, Some(&land_uav_desc), slot(SRVS + 1));
+            device.CreateUnorderedAccessView(stage, None, Some(&stage_uav_desc), slot(SRVS + 2));
+            device.CreateUnorderedAccessView(stage, None, Some(&stage_uav_desc), slot(SRVS + 3));
+        }
+
+        let constants = StereoConstants {
+            eye_w: w,
+            eye_h: h,
+            white_nits,
+            gamma_lift,
+            flags,
+            ..Default::default()
+        };
+        let dst_state = if dst_starts_as_rt {
+            D3D12_RESOURCE_STATE_RENDER_TARGET
+        } else {
+            D3D12_RESOURCE_STATE_COMMON
+        };
+        unsafe {
+            list.SetDescriptorHeaps(&[Some(sh.views.clone())]);
+            list.SetComputeRootSignature(&sh.root);
+            list.SetComputeRoot32BitConstants(0, CONSTANTS, std::ptr::from_ref(&constants).cast(), 0);
+            list.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu_base });
+            list.ResourceBarrier(&[transition(
+                stage,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            )]);
+            list.SetPipelineState(&sh.pso_hud_quad);
+            list.Dispatch(w.div_ceil(8), h.div_ceil(8), 1);
+            list.ResourceBarrier(&[
+                transition(stage, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                transition(dst_quad, dst_state, D3D12_RESOURCE_STATE_COPY_DEST),
+            ]);
+            list.CopyResource(dst_quad, stage);
+            list.ResourceBarrier(&[transition(dst_quad, D3D12_RESOURCE_STATE_COPY_DEST, dst_state)]);
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -674,6 +832,7 @@ mod tests {
             (windows::core::s!("CS_Splat"), "CS_Splat"),
             (windows::core::s!("CS_Warp"), "CS_Warp"),
             (windows::core::s!("CS_Clear"), "CS_Clear"),
+            (windows::core::s!("CS_HudQuad"), "CS_HudQuad"),
         ] {
             let bc = crate::host::compile(SOURCE, entry, windows::core::s!("cs_5_1"))
                 .unwrap_or_else(|e| panic!("vrstereo.hlsl {name} failed to compile: {e}"));
