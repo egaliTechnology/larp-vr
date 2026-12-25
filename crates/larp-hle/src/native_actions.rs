@@ -714,6 +714,10 @@ unsafe extern "C" fn input_update(_regs: *mut Regs) {
         let frame = FRAME_COUNT.fetch_add(1, Ordering::Relaxed);
         let world = crate::vehicle::in_world();
         let paused = crate::mouselook::menu_or_paused().is_some();
+        if larp_gpu::vr::active() {
+            larp_gpu::vr::set_menu_screen_open(crate::mouselook::vr_menu_screen_active());
+            larp_gpu::vr::set_photo_mode_open(crate::mouselook::photo_mode_active());
+        }
         let in_world = world && !paused;
         let world_seat = if world { crate::vehicle::seat() } else { Seat::None };
         let seat = if in_world { world_seat } else { Seat::None };

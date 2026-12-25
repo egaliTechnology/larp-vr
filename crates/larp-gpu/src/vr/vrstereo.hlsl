@@ -127,6 +127,63 @@ RWTexture2D<float4>     eye_r    : register(u3);
 
 SamplerState lin_clamp : register(s0);
 
+static const float2 RETICLE_HALF = float2(0.045, 0.08);
+static const float2 SPLIT_RETICLE_HALF = float2(0.018, 0.032);
+
+// Probes 24 dense points (~24 px spacing at 4K) just outside the tight 138x138 px
+// `SPLIT_RETICLE_HALF` box. Returns true when the perimeter has low, uniform alpha
+// (`a_max < 0.50` and `a_max - a_min < 0.08`), meaning any visible pixels inside are
+// an isolated center aiming dot/crosshair/hit-marker (even over a faint ADS vignette)
+// rather than a nearby interaction prompt (`[Δ] PICK UP`), wide banner, or sniper scope.
+bool is_isolated_center_reticle(out float4 bg_sample)
+{
+    static const float2 P = float2(0.019, 0.034);
+    float a_max = 0.0;
+    float a_min = 1.0;
+    bg_sample = float4(0.0, 0.0, 0.0, 0.0);
+    [unroll] for (int ix = -3; ix <= 3; ++ix)
+    {
+        float dx = (float)ix * (P.x / 3.0);
+        float4 st = ui_tex.SampleLevel(lin_clamp, float2(0.5 + dx, 0.5 - P.y), 0.0);
+        float4 sb = ui_tex.SampleLevel(lin_clamp, float2(0.5 + dx, 0.5 + P.y), 0.0);
+        a_max = max(a_max, max(st.a, sb.a));
+        if (st.a < a_min) { a_min = st.a; bg_sample = st; }
+        if (sb.a < a_min) { a_min = sb.a; bg_sample = sb; }
+    }
+    [unroll] for (int iy = -2; iy <= 2; ++iy)
+    {
+        float dy = (float)iy * (P.y / 3.0);
+        float4 sl = ui_tex.SampleLevel(lin_clamp, float2(0.5 - P.x, 0.5 + dy), 0.0);
+        float4 sr = ui_tex.SampleLevel(lin_clamp, float2(0.5 + P.x, 0.5 + dy), 0.0);
+        a_max = max(a_max, max(sl.a, sr.a));
+        if (sl.a < a_min) { a_min = sl.a; bg_sample = sl; }
+        if (sr.a < a_min) { a_min = sr.a; bg_sample = sr; }
+    }
+    return a_max < 0.50 && (a_max - a_min) < 0.08;
+}
+
+// Detects horizontal full-width black cinematic letterbox bars (both solid and fading in/out)
+// while leaving centered subtitles and opaque full-screen menus (`mid.a >= 0.50`) intact.
+bool is_letterbox_bar(float2 ui_uv, float4 h)
+{
+    if (h.a <= 0.05 || max(h.r, max(h.g, h.b)) >= 0.025)
+        return false;
+    float4 pl0 = ui_tex.SampleLevel(lin_clamp, float2(0.08, ui_uv.y), 0.0);
+    float4 pl1 = ui_tex.SampleLevel(lin_clamp, float2(0.28, ui_uv.y), 0.0);
+    float4 pl2 = ui_tex.SampleLevel(lin_clamp, float2(0.36, ui_uv.y), 0.0);
+    float4 pr0 = ui_tex.SampleLevel(lin_clamp, float2(0.64, ui_uv.y), 0.0);
+    float4 pr1 = ui_tex.SampleLevel(lin_clamp, float2(0.72, ui_uv.y), 0.0);
+    float4 pr2 = ui_tex.SampleLevel(lin_clamp, float2(0.92, ui_uv.y), 0.0);
+    float4 mid = ui_tex.SampleLevel(lin_clamp, float2(0.50, 0.50), 0.0);
+    bool left_blk  = (pl0.a > 0.05 && max(pl0.r, max(pl0.g, pl0.b)) < 0.025)
+                  || (pl1.a > 0.05 && max(pl1.r, max(pl1.g, pl1.b)) < 0.025)
+                  || (pl2.a > 0.05 && max(pl2.r, max(pl2.g, pl2.b)) < 0.025);
+    bool right_blk = (pr0.a > 0.05 && max(pr0.r, max(pr0.g, pr0.b)) < 0.025)
+                  || (pr1.a > 0.05 && max(pr1.r, max(pr1.g, pr1.b)) < 0.025)
+                  || (pr2.a > 0.05 && max(pr2.r, max(pr2.g, pr2.b)) < 0.025);
+    return left_blk && right_blk && mid.a < 0.50;
+}
+
 uint land_index(int e, int col, int row)
 {
     return (uint)row * (2u * eye_w) + (uint)e * eye_w + (uint)col;
@@ -972,50 +1029,60 @@ void CS_Warp(uint3 tid : SV_DispatchThreadID)
 
     // Composite separate UI plane (if larp captured one) at zero disparity, scaled inward toward
     // the center of the FOV by `ui_scale` so minimap, health, subtitles, and prompts sit inside
-    // the headset's sweet spot. When VR motion-control aiming is active, mask out the title's
-    // built-in white center-screen aim dot so only our 3D holographic reticle is shown.
-    if ((flags & F_HAS_UI) != 0u && wr_ui.z < -1e-4)
+    // the headset's sweet spot. When the main HUD is submitted on its own 3D OpenXR quad layer
+    // (`F_HAS_UI == 0 && F_FOLLOW != 0`), composite ONLY the isolated center aiming reticle here
+    // so head-tracked / gamepad aiming stays dead-locked to the camera's true line of fire.
+    if ((flags & (F_HAS_UI | F_FOLLOW)) != 0u && wr_ui.z < -1e-4)
     {
         float2 t_ui = float2(wr_ui.x, -wr_ui.y) / max(-wr_ui.z, 1e-6);
-        // Place the HUD/prompts at ~2.5 m convergence during immersive 3D gameplay instead of
-        // optical infinity so eyes fuse button prompts cleanly near close-up doors/NPCs/cars.
-        if ((flags & F_AMBIENT_FILL) != 0u && eye_half > 1e-4)
+        uint ui_w, ui_h;
+        ui_tex.GetDimensions(ui_w, ui_h);
+        float ui_aspect = max((float)ui_w, 1.0) / max((float)ui_h, 1.0);
+        float scene_aspect = tw / max(th, 1e-6);
+        // Fit the UI plane's native aspect ratio (16:9) inside the scene's tangent box (tw, th)
+        // so non-16:9 headset resolutions (1.08:1, 4:3, 1:1) never squish HUD/prompts/menus.
+        float2 ui_t = (scene_aspect < ui_aspect)
+            ? float2(tw, tw / ui_aspect)
+            : float2(th * ui_aspect, th);
+        float2 raw_uv = (t_ui / ui_t + 1.0) * 0.5;
+        if ((flags & F_HAS_UI) != 0u)
         {
-            t_ui.x += ((e == 0) ? -eye_half : eye_half) / 2.5;
-        }
-        float2 raw_uv = (t_ui / float2(tw, th) + 1.0) * 0.5;
-        float2 ui_uv = (flags & F_FOLLOW) != 0u ? raw_uv - unpack_h2(asuint(ui_scale))
-            : (raw_uv - 0.5) / max(ui_scale, 0.25) + 0.5;
-        if (ui_uv.x >= 0.0 && ui_uv.x <= 1.0 && ui_uv.y >= 0.0 && ui_uv.y <= 1.0)
-        {
-            float4 h = ui_tex.SampleLevel(lin_clamp, ui_uv, 0.0);
-            // The native marker includes translucent outlines and moving ticks.
-            // Cut the central HUD patch only while drawing its replacement.
-            if ((flags & F_HIDE_UI_CENTER) != 0u && all(abs(ui_uv - 0.5) < float2(0.045, 0.08)))
-                h = 0.0;
-            // Strip horizontal full-width black cinematic letterbox bars (both solid and fading
-            // in/out) from the HUD plane at ANY `hud_scale` (0.50..1.00). Probe outer, mid-outer,
-            // and inner-margin columns so bars shrunk by viewport HUD scaling are still caught
-            // while centered subtitles and full-screen menus (`mid.a >= 0.50`) remain intact!
-            if (h.a > 0.05 && max(h.r, max(h.g, h.b)) < 0.025)
+            // Place the HUD/prompts at ~2.5 m convergence during immersive 3D gameplay instead of
+            // optical infinity so eyes fuse button prompts cleanly near close-up doors/NPCs/cars.
+            if ((flags & F_AMBIENT_FILL) != 0u && eye_half > 1e-4)
             {
-                float4 pl0 = ui_tex.SampleLevel(lin_clamp, float2(0.08, ui_uv.y), 0.0);
-                float4 pl1 = ui_tex.SampleLevel(lin_clamp, float2(0.28, ui_uv.y), 0.0);
-                float4 pl2 = ui_tex.SampleLevel(lin_clamp, float2(0.36, ui_uv.y), 0.0);
-                float4 pr0 = ui_tex.SampleLevel(lin_clamp, float2(0.64, ui_uv.y), 0.0);
-                float4 pr1 = ui_tex.SampleLevel(lin_clamp, float2(0.72, ui_uv.y), 0.0);
-                float4 pr2 = ui_tex.SampleLevel(lin_clamp, float2(0.92, ui_uv.y), 0.0);
-                float4 mid = ui_tex.SampleLevel(lin_clamp, float2(0.50, 0.50), 0.0);
-                bool left_blk  = (pl0.a > 0.05 && max(pl0.r, max(pl0.g, pl0.b)) < 0.025)
-                              || (pl1.a > 0.05 && max(pl1.r, max(pl1.g, pl1.b)) < 0.025)
-                              || (pl2.a > 0.05 && max(pl2.r, max(pl2.g, pl2.b)) < 0.025);
-                bool right_blk = (pr0.a > 0.05 && max(pr0.r, max(pr0.g, pr0.b)) < 0.025)
-                              || (pr1.a > 0.05 && max(pr1.r, max(pr1.g, pr1.b)) < 0.025)
-                              || (pr2.a > 0.05 && max(pr2.r, max(pr2.g, pr2.b)) < 0.025);
-                if (left_blk && right_blk && mid.a < 0.50)
-                    h = 0.0;
+                t_ui.x += ((e == 0) ? -eye_half : eye_half) / 2.5;
+                raw_uv = (t_ui / ui_t + 1.0) * 0.5;
             }
-            c.rgb = c.rgb * (1.0 - h.a) + h.rgb;
+            float2 ui_uv = (flags & F_FOLLOW) != 0u ? raw_uv - unpack_h2(asuint(ui_scale))
+                : (raw_uv - 0.5) / max(ui_scale, 0.25) + 0.5;
+            if (ui_uv.x >= 0.0 && ui_uv.x <= 1.0 && ui_uv.y >= 0.0 && ui_uv.y <= 1.0)
+            {
+                float4 h = ui_tex.SampleLevel(lin_clamp, ui_uv, 0.0);
+                // The native marker includes translucent outlines and moving ticks.
+                // Cut the central HUD patch only while drawing its replacement.
+                if ((flags & F_HIDE_UI_CENTER) != 0u && all(abs(ui_uv - 0.5) < RETICLE_HALF))
+                    h = 0.0;
+                if (is_letterbox_bar(ui_uv, h))
+                    h = 0.0;
+                c.rgb = c.rgb * (1.0 - h.a) + h.rgb;
+            }
+        }
+        else if ((flags & F_HIDE_UI_CENTER) == 0u)
+        {
+            // Split-Reticle mode: main HUD lives on the 3D OpenXR quad; keep only the isolated
+            // center aiming dot/crosshair dead-locked on camera center at `ui_scale` pinpoint size.
+            float2 ui_uv = (raw_uv - 0.5) / max(ui_scale, 0.25) + 0.5;
+            if (all(abs(ui_uv - 0.5) < SPLIT_RETICLE_HALF))
+            {
+                float4 bg_sample;
+                if (is_isolated_center_reticle(bg_sample))
+                {
+                    float4 h = ui_tex.SampleLevel(lin_clamp, ui_uv, 0.0);
+                    if (h.a > bg_sample.a + 0.01)
+                        c.rgb = c.rgb * (1.0 - h.a) + h.rgb;
+                }
+            }
         }
     }
 
@@ -1096,4 +1163,94 @@ void CS_Clear(uint3 tid : SV_DispatchThreadID)
     if (tid.x >= 2u * eye_w || tid.y >= eye_h)
         return;
     land[tid.y * (2u * eye_w) + tid.x] = 0u;
+}
+
+// ---------------------------------------------------------------------------
+// Phase 3: Prepare the 3D OpenXR HUD / Menu quad swapchain (`eye_l` u2).
+// - Gameplay HUD mode (`F_HAS_UI == 0`): copies `ui_tex` (t2) with transparency, strips
+//   cinematic black letterbox bars, and masks out the center aiming reticle when either
+//   motion-aim (`F_HIDE_UI_CENTER`) or Split-Reticle (`F_FOLLOW`) is active.
+// - 3D Menu / Map Panel mode (`F_HAS_UI != 0`): composites `src` (t0, HDR->SDR + gamma)
+//   and `ui_tex` (t2, if bound) at matching UV into an opaque 4K 3D panel so Pause Menu,
+//   Main Menu, and 3D Pause Map terrain + blips stay 100% aligned and razor-sharp.
+// ---------------------------------------------------------------------------
+[numthreads(8, 8, 1)]
+void CS_HudQuad(uint3 tid : SV_DispatchThreadID)
+{
+    if (tid.x >= eye_w || tid.y >= eye_h)
+        return;
+
+    float2 uv = (float2(tid.xy) + 0.5) / float2(eye_w, eye_h);
+
+    if ((flags & F_HAS_UI) != 0u)
+    {
+        float2 src_uv = uv;
+        bool in_src = true;
+        if ((flags & F_FLAT) != 0u)
+        {
+            // Photo Studio mode: preserve `src`'s native aspect (pillarbox/letterbox inside the
+            // 16:9 panel) so the live viewfinder has zero stretch and matches saved PNGs 1:1.
+            uint sw, sh;
+            src.GetDimensions(sw, sh);
+            float src_aspect = float(max(sw, 1u)) / float(max(sh, 1u));
+            float dst_aspect = float(max(eye_w, 1u)) / float(max(eye_h, 1u));
+            if (src_aspect < dst_aspect - 0.01)
+            {
+                src_uv.x = (uv.x - 0.5) * (dst_aspect / src_aspect) + 0.5;
+                in_src = (src_uv.x >= 0.0 && src_uv.x <= 1.0);
+            }
+            else if (src_aspect > dst_aspect + 0.01)
+            {
+                src_uv.y = (uv.y - 0.5) * (src_aspect / dst_aspect) + 0.5;
+                in_src = (src_uv.y >= 0.0 && src_uv.y <= 1.0);
+            }
+        }
+        float4 c = in_src ? src.SampleLevel(lin_clamp, src_uv, 0.0) : float4(0.0, 0.0, 0.0, 1.0);
+        if (in_src)
+        {
+            if ((flags & F_HDR) != 0u)
+                c.rgb = hdr_to_sdr(c.rgb);
+            if (gamma_lift > 1.001)
+                c.rgb = pow(max(c.rgb, 0.0), 1.0 / gamma_lift);
+        }
+        uint ui_w, ui_h;
+        ui_tex.GetDimensions(ui_w, ui_h);
+        if (ui_w > 1u && ui_h > 1u)
+        {
+            float4 h = ui_tex.SampleLevel(lin_clamp, uv, 0.0);
+            c.rgb = c.rgb * (1.0 - h.a) + h.rgb;
+        }
+        if ((flags & F_OUT_LINEAR) != 0u)
+        {
+            float3 s = saturate(c.rgb);
+            c.rgb = lerp(s / 12.92, pow((s + 0.055) / 1.055, 2.4), step(0.04045, s));
+        }
+        eye_l[tid.xy] = float4(saturate(c.rgb), 1.0);
+        return;
+    }
+
+    float4 h = ui_tex.SampleLevel(lin_clamp, uv, 0.0);
+
+    if ((flags & F_HIDE_UI_CENTER) != 0u && all(abs(uv - 0.5) < RETICLE_HALF))
+    {
+        h = 0.0;
+    }
+    else if ((flags & F_FOLLOW) != 0u && all(abs(uv - 0.5) < SPLIT_RETICLE_HALF))
+    {
+        float4 bg_sample;
+        if (is_isolated_center_reticle(bg_sample))
+            h = bg_sample;
+    }
+
+    if (is_letterbox_bar(uv, h))
+        h = 0.0;
+
+    if ((flags & F_OUT_LINEAR) != 0u && h.a > 1e-4)
+    {
+        float3 s = saturate(h.rgb / h.a);
+        float3 lin = lerp(s / 12.92, pow((s + 0.055) / 1.055, 2.4), step(0.04045, s));
+        h.rgb = lin * h.a;
+    }
+
+    eye_l[tid.xy] = saturate(h);
 }

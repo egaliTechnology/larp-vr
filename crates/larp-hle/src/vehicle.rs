@@ -494,6 +494,21 @@ pub fn is_cinematic_camera_active() -> bool {
     active
 }
 
+/// True whenever a non-gameplay camera director (`CAM_DOMINANT_DIRECTOR != CAM_GAMEPLAY_DIRECTOR`)
+/// is currently dominant, even while paused (e.g. Photo Studio's scripted/free camera).
+pub fn non_gameplay_director_active() -> bool {
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return false;
+    }
+    // SAFETY: `.data` globals of build 1.0.2.1.
+    unsafe {
+        let dominant = ((base + CAM_DOMINANT_DIRECTOR) as *const u64).read_unaligned();
+        let gameplay = ((base + CAM_GAMEPLAY_DIRECTOR) as *const u64).read_unaligned();
+        ptr_ok(dominant) && ptr_ok(gameplay) && dominant != gameplay
+    }
+}
+
 /// True only when one of the dedicated `camCinematicDirector` instances (`0x098c_1470`
 /// or `0x098c_1478`) is actively rendering (excludes scripted minigame directors).
 pub fn is_true_cinematic_camera_active() -> bool {

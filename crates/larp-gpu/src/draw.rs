@@ -12254,13 +12254,7 @@ impl State {
     }
 
     fn vr_hud_viewport(&self, indexed: bool) -> Option<D3D12_VIEWPORT> {
-        if !crate::vr::active() || !crate::vr::head_tracking_live() {
-            return None;
-        }
-        let s = crate::vr::hud_scale();
-        if s >= 0.995 {
-            return None;
-        }
+        let s = crate::vr::hud_viewport_scale()?;
         if !indexed && self.depth == 0 {
             return None;
         }

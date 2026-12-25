@@ -209,6 +209,23 @@ static RECENTER_VK: AtomicI32 = AtomicI32::new(0x77);     // VK_F8
 static HEAD_DYAW_URAD: AtomicI32 = AtomicI32::new(0);
 static HEAD_DPITCH_URAD: AtomicI32 = AtomicI32::new(0);
 static HEAD_LIVE: AtomicBool = AtomicBool::new(false);
+/// True only during live head-tracked VR gameplay (`head_on` in `vr_worker_thread`:
+/// excludes pause menus, map, title screen, cutscenes, F10 overlay, and 3D Screen).
+static HEAD_ON: AtomicBool = AtomicBool::new(false);
+/// True while live gameplay HUD is submitted on its own 3D OpenXR quad layer, so
+/// `draw.rs::vr_hud_viewport()` renders `ui_tex` at full 100% 4K sharpness.
+static HUD_QUAD_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Latest 3D scene aspect ratio (`src_w / src_h * 10000`), used to auto-compensate
+/// gameplay `hud_scale` inside the 16:9 `3840x2160` UI plane.
+static SCENE_ASPECT_X10000: AtomicU32 = AtomicU32::new(17778);
+/// True while GTA VI's radial weapon/equipment/radio wheel (`HUD_QUICK_SELECT`) is open.
+static RADIAL_WHEEL_OPEN: AtomicBool = AtomicBool::new(false);
+/// True while GTA VI is on a full-screen pause, map, or frontend menu (instant Frame-0
+/// detection from `larp-hle::mouselook::vr_menu_screen_active()`).
+static MENU_SCREEN_OPEN: AtomicBool = AtomicBool::new(false);
+/// True while GTA VI's Photo Studio is active (instant Frame-0 detection from
+/// `larp-hle::mouselook::photo_mode_active()`).
+static PHOTO_MODE_OPEN: AtomicBool = AtomicBool::new(false);
 /// Signed residual `(target_yaw - cam_yaw, target_pitch - cam_pitch)` in micro-radians published by
 /// `vrcam::propagate_cam_frame_hook` so `mousehook` converges the title's body/camera to exact 1:1 without overshoot.
 static CAM_REM_YAW_URAD: AtomicI32 = AtomicI32::new(0);
@@ -237,6 +254,24 @@ pub fn set_in_cutscene(on: bool) {
 }
 pub fn in_cutscene() -> bool {
     IN_CUTSCENE.load(Ordering::Relaxed)
+}
+pub fn set_radial_wheel_open(on: bool) {
+    RADIAL_WHEEL_OPEN.store(on, Ordering::Relaxed);
+}
+pub fn radial_wheel_open() -> bool {
+    RADIAL_WHEEL_OPEN.load(Ordering::Relaxed)
+}
+pub fn set_menu_screen_open(on: bool) {
+    MENU_SCREEN_OPEN.store(on, Ordering::Relaxed);
+}
+pub fn menu_screen_open() -> bool {
+    MENU_SCREEN_OPEN.load(Ordering::Relaxed)
+}
+pub fn set_photo_mode_open(on: bool) {
+    PHOTO_MODE_OPEN.store(on, Ordering::Relaxed);
+}
+pub fn photo_mode_open() -> bool {
+    PHOTO_MODE_OPEN.load(Ordering::Relaxed)
 }
 pub fn set_gamepad_aiming(aiming: bool) {
     GAMEPAD_AIMING.store(aiming, Ordering::Relaxed);
@@ -1849,6 +1884,179 @@ impl FrameModes {
     }
 }
 
+/// Fits a separate UI plane of `ui_aspect` (e.g. 16:9) inside the scene's `(tw, th)` tangent
+/// box so `vrstereo.hlsl`, `hud_follow`, and `MAP_POINTER_UV` share identical UI coordinates.
+fn ui_tangents(tw: f32, th: f32, ui_aspect: f32) -> (f32, f32) {
+    if !ui_aspect.is_finite() || ui_aspect <= 1e-4 || th <= 1e-6 {
+        return (tw, th);
+    }
+    let scene_aspect = tw / th;
+    if scene_aspect < ui_aspect {
+        (tw, tw / ui_aspect)
+    } else {
+        (th * ui_aspect, th)
+    }
+}
+
+/// On non-cutscene, non-Photo-Studio floating menus/title/map (`!head_on && !in_cutscene && !photo_open && !overlay_open && display == 0`),
+/// widen the fallback floating screen to the UI plane's native aspect (16:9) at the chosen `menu_screen_deg`
+/// height so menus fill a readable cinema panel with zero vertical seam behind the pause card and
+/// 100% UV alignment on the 3D pause map. Cutscenes and Photo Studio stay un-cropped at native scene aspect.
+fn menu_panel_tangents(
+    tw: f32,
+    th: f32,
+    head_on: bool,
+    in_cutscene: bool,
+    photo_open: bool,
+    overlay_open: bool,
+    display_mode: u32,
+    ui_aspect: Option<f32>,
+) -> (f32, f32) {
+    if !head_on
+        && !in_cutscene
+        && !photo_open
+        && !overlay_open
+        && display_mode == 0
+        && let Some(ua) = ui_aspect
+        && ua.is_finite()
+        && ua > 0.1
+    {
+        return ((th * ua).clamp(0.25, 3.0), th);
+    }
+    (tw, th)
+}
+
+/// Pure helper for [`hud_viewport_scale`]: returns `None` outside live gameplay (so menus, map,
+/// title screen, and cutscenes render at full 100% UI size) and auto-compensates `hud_scale`
+/// for narrow headset aspects (1.08:1, 4:3) during live gameplay so vertical text height matches
+/// stock `larp-vr` with un-squished 16:9 width and sharper text, clamped cleanly at `1.0`.
+fn hud_viewport_scale_for(head_on: bool, base: f32, scene_aspect: f32) -> Option<f32> {
+    if !head_on || !base.is_finite() || base >= 0.995 {
+        return None;
+    }
+    const UI_ASPECT: f32 = 3840.0 / 2160.0;
+    let aspect = if scene_aspect.is_finite() { scene_aspect.clamp(0.5, 4.0) } else { UI_ASPECT };
+    let comp = if aspect < UI_ASPECT { UI_ASPECT / aspect } else { 1.0 };
+    let eff = (base * comp).min(1.0);
+    (eff < 0.995).then_some(eff)
+}
+
+/// Effective viewport scale inside the `3840x2160` UI plane for `draw.rs::vr_hud_viewport`.
+/// Returns `None` outside live head-tracked gameplay (pause menus, map, title screen, cutscenes)
+/// and whenever the 3D OpenXR HUD quad layer is active (so the quad gets full 100% 4K sharpness).
+pub(crate) fn hud_viewport_scale() -> Option<f32> {
+    if !active() || crate::overlay::menu_shown() || DISPLAY_MODE.load(Ordering::Relaxed) != 0 {
+        return None;
+    }
+    if HUD_QUAD_ACTIVE.load(Ordering::Acquire) {
+        return None;
+    }
+    let head_on = HEAD_ON.load(Ordering::Acquire) || fake_head_enabled();
+    let scene_aspect = SCENE_ASPECT_X10000.load(Ordering::Relaxed) as f32 * 1e-4;
+    hud_viewport_scale_for(head_on, hud_scale(), scene_aspect)
+}
+
+/// Physical distance (metres) of the 3D OpenXR gameplay HUD quad in `LOCAL` space.
+const HUD_QUAD_DIST_M: f32 = 2.0;
+/// Downward pitch bias (~5.5 deg, ~15% of panel height) so top-left and top-right HUD,
+/// weapon wheel, menu, and map elements drop comfortably into the headset's sweet spot.
+const HUD_QUAD_PITCH_BIAS_RAD: f32 = -5.5 * std::f32::consts::PI / 180.0;
+
+/// Computes the 3D `LOCAL`-space `XrPosef`, physical `(width_m, height_m)`, and horizontal
+/// half-FOV tangent `quad_tw` for a 16:9 OpenXR quad at [`HUD_QUAD_DIST_M`] with `hfov_deg` width.
+fn vr_quad_pose_and_size(
+    anchor_pos: [f32; 3],
+    panel_yaw: f32,
+    panel_pitch: f32,
+    hfov_deg: f32,
+    ui_aspect: f32,
+) -> (openxr::XrPosef, f32, f32, f32) {
+    let hy = panel_yaw * 0.5;
+    let hp = panel_pitch * 0.5;
+    let qy = XrQuaternionf { x: 0.0, y: hy.sin(), z: 0.0, w: hy.cos() };
+    let qp = XrQuaternionf { x: hp.sin(), y: 0.0, z: 0.0, w: hp.cos() };
+    let q = q_norm(q_mul(qy, qp));
+    let fwd = q_rotate(q, [0.0, 0.0, -HUD_QUAD_DIST_M]);
+    let pose = openxr::XrPosef {
+        orientation: q,
+        position: openxr::XrVector3f {
+            x: anchor_pos[0] + fwd[0],
+            y: anchor_pos[1] + fwd[1],
+            z: anchor_pos[2] + fwd[2],
+        },
+    };
+    let quad_tw = (hfov_deg.clamp(30.0, 110.0) * 0.5).to_radians().tan();
+    let aspect = if ui_aspect.is_finite() && ui_aspect > 0.2 { ui_aspect } else { 16.0 / 9.0 };
+    let width_m = 2.0 * HUD_QUAD_DIST_M * quad_tw;
+    let height_m = width_m / aspect;
+    (pose, width_m, height_m, quad_tw)
+}
+
+/// Computes the 3D `LOCAL`-space `XrPosef`, physical `(width_m, height_m)`, and horizontal
+/// half-FOV tangent `quad_tw` for the gameplay HUD quad at [`HUD_QUAD_DIST_M`].
+/// `hud_scale` in `[0.30..=1.00]` maps smoothly to `[60..=95]` deg horizontal FOV (`65 deg` at `0.40`).
+fn hud_quad_pose_and_size(
+    head_pos: [f32; 3],
+    panel_yaw: f32,
+    panel_pitch: f32,
+    hud_scale: f32,
+    ui_aspect: f32,
+) -> (openxr::XrPosef, f32, f32, f32) {
+    let s = hud_scale.clamp(0.30, 1.00);
+    let hfov_deg = 45.0 + 50.0 * s;
+    vr_quad_pose_and_size(head_pos, panel_yaw, panel_pitch, hfov_deg, ui_aspect)
+}
+
+/// Computes the 3D `LOCAL`-space `XrPosef` and physical `(width_m, height_m)` for the
+/// Pause Menu / Main Menu / Pause Map 3D panel at [`HUD_QUAD_DIST_M`].
+/// `menu_screen_deg = 55` maps to a comfortable `~65 deg` wide 16:9 panel (matching the
+/// gameplay 3D HUD panel) rather than ballooning to 85.6 deg.
+fn menu_quad_pose_and_size(
+    anchor_pos: [f32; 3],
+    panel_yaw: f32,
+    panel_pitch: f32,
+    menu_deg: u32,
+    ui_aspect: f32,
+) -> (openxr::XrPosef, f32, f32) {
+    let deg = if menu_deg > 0 { menu_deg as f32 } else { 55.0 };
+    let hfov_deg = (deg * 1.18).clamp(35.0, 105.0);
+    let (pose, w, h, _) = vr_quad_pose_and_size(anchor_pos, panel_yaw, panel_pitch, hfov_deg, ui_aspect);
+    (pose, w, h)
+}
+
+/// Intersects a `LOCAL`-space controller aim ray with a 3D `XrCompositionLayerQuad` facing `+Z`
+/// in its pose frame, returning normalized `[u, v]` in `0..=1` (top-left origin) on hit.
+fn quad_ray_uv(
+    ray_origin: [f32; 3],
+    ray_dir: [f32; 3],
+    quad_pose: openxr::XrPosef,
+    quad_w: f32,
+    quad_h: f32,
+) -> Option<[f32; 2]> {
+    if quad_w <= 1e-3 || quad_h <= 1e-3 {
+        return None;
+    }
+    let inv = q_conj(q_norm(quad_pose.orientation));
+    let org = q_rotate(inv, [
+        ray_origin[0] - quad_pose.position.x,
+        ray_origin[1] - quad_pose.position.y,
+        ray_origin[2] - quad_pose.position.z,
+    ]);
+    let dir = q_rotate(inv, ray_dir);
+    if org[2] <= 0.05 || dir[2] >= -0.05 {
+        return None;
+    }
+    let t = -org[2] / dir[2];
+    if !(0.05..=10.0).contains(&t) {
+        return None;
+    }
+    let hit_x = org[0] + t * dir[0];
+    let hit_y = org[1] + t * dir[1];
+    let u = 0.5 + hit_x / quad_w;
+    let v = 0.5 - hit_y / quad_h;
+    ((0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v)).then_some([u, v])
+}
+
 // Keep each eye's optical center in the same asymmetric frustum passed to
 // xrEndFrame. The game camera bounds (tw, th) only control source sampling.
 fn native_eye_tangents(fov: openxr::XrFovf) -> [f32; 4] {
@@ -2195,6 +2403,17 @@ fn fake_head_enabled() -> bool {
 
 pub fn head_tracking_live() -> bool {
     (HEAD_LIVE.load(Ordering::Relaxed) || fake_head_enabled()) && DISPLAY_MODE.load(Ordering::Relaxed) == 0 && !crate::overlay::menu_shown()
+}
+
+/// True only during live head-tracked VR gameplay (false on Pause Menu, Map, Photo Studio,
+/// Title Screen, Cutscenes, F10 overlay, and 3D Screen modes) so `vrcam` and `mouselook`
+/// hand 100% of camera orientation, FOV, Depth of Field, and stick input back to the title.
+pub fn head_on_live() -> bool {
+    (HEAD_ON.load(Ordering::Acquire) || fake_head_enabled())
+        && DISPLAY_MODE.load(Ordering::Relaxed) == 0
+        && !crate::overlay::menu_shown()
+        && !menu_screen_open()
+        && !photo_mode_open()
 }
 
 /// Optional automated frame capture (`LARP_VR_CAPTURE_DIR=<dir>`) for offline visual verification
@@ -3376,6 +3595,11 @@ fn submit_frame_inner(
 fn release_vr_input() {
     *VR_CONTROLLER.lock().unwrap_or_else(|e| e.into_inner()) = VrControllerState::default();
     set_kerosene_menu_open(false);
+    HEAD_ON.store(false, Ordering::Release);
+    HUD_QUAD_ACTIVE.store(false, Ordering::Release);
+    RADIAL_WHEEL_OPEN.store(false, Ordering::Release);
+    MENU_SCREEN_OPEN.store(false, Ordering::Release);
+    PHOTO_MODE_OPEN.store(false, Ordering::Release);
 }
 
 fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: u32) {
@@ -3533,6 +3757,10 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
     let mut governor = comfort::Governor::default();
     let mut trace = comfort::Trace::default();
     let mut follow = comfort::Follow::default();
+    let hud_quad_enabled = parse_bool_env("LARP_VR_HUD_QUAD", true);
+    let mut hud_quad_failed = false;
+    let mut last_hud_quad_key: Option<(u64, u32, u32, u32)> = None;
+    let mut menu_anchor: Option<(u32, [f32; 3], f32, f32)> = None;
     let mut continuity = cadence::Continuity::default();
     let mut stereo_holds = 0u32;
     let mut misses = [0u32; 5];
@@ -4009,7 +4237,22 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
             local_epoch: local_epoch(),
         };
 
-        let head_on = modes.display == 0 && camera_hook_recently_live() && !overlay_open && !in_cutscene();
+        let photo_open = photo_mode_open();
+        let head_on = modes.display == 0
+            && camera_hook_recently_live()
+            && !menu_screen_open()
+            && !photo_open
+            && !overlay_open
+            && !in_cutscene();
+        HEAD_ON.store(head_on, Ordering::Release);
+        static PREV_PHOTO_OPEN: AtomicBool = AtomicBool::new(false);
+        if PREV_PHOTO_OPEN.swap(photo_open, Ordering::Relaxed) != photo_open {
+            vr_log(&format!(
+                "vr: photo_mode={photo_open} (menu={}, cutscene={}, head_on={head_on})",
+                menu_screen_open(),
+                in_cutscene()
+            ));
+        }
         // Re-zero 6DoF origin whenever gameplay head-tracking starts (so headset sitting on desk
         // during loading never leaves the player 0.75 m too tall!).
         if head_on && !was_head_on && (if level { frame.raw_position_valid } else { frame.position_valid }) {
@@ -4023,8 +4266,26 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
         let real = FG_REAL_COPIES.load(Ordering::Relaxed);
         // Synced stereo produces two eye copies per game frame.
         governor.frame(frame.predicted_display_time,head_on && !stereo_synced() && frame.should_render,period_ns,real);
-        let hud_delta=follow.update(if head_on && frame.orientation_valid {hud_follow()}else{0},
-            frame.predicted_display_time,RECENTER_GEN.load(Ordering::Relaxed),yaw,pitch);
+        let (local_yaw, local_pitch, _) = quat_to_ypr(head_q);
+        let (ref_yaw, _, _) = quat_to_ypr(active_ref);
+        let hud_mode = if head_on && frame.orientation_valid { hud_follow() } else { 0 };
+        let pull_to_gaze = radial_wheel_open() || ADS_HELD.load(Ordering::Relaxed);
+        let (hud_panel_yaw, hud_panel_pitch) = follow.update_pose(
+            hud_mode,
+            frame.predicted_display_time,
+            RECENTER_GEN.load(Ordering::Relaxed),
+            (local_yaw, local_pitch),
+            (ref_yaw, 0.0),
+            pull_to_gaze,
+        );
+        let hud_delta = if hud_mode == 0 {
+            [0.0; 2]
+        } else {
+            [
+                wrap_pi(local_yaw - hud_panel_yaw).clamp(-1.5, 1.5).tan(),
+                (local_pitch - hud_panel_pitch).clamp(-1.5, 1.5).tan(),
+            ]
+        };
         was_head_on = head_on;
         let rot_mat = if head_on && frame.orientation_valid {
             let dead_rad = (HEAD_DEAD_X100.load(Ordering::Relaxed) as f32 * 0.01).to_radians();
@@ -4804,6 +5065,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
             }
 
             let aspect = src_w as f32 / src_h.max(1) as f32;
+            SCENE_ASPECT_X10000.store((aspect * 10_000.0).round().clamp(5000.0, 40_000.0) as u32, Ordering::Relaxed);
             let fallback_fov = {
                 let cf = cam_fov_deg();
                 if head_on && cf >= 55.0 { cf.to_radians() } else { 70.0_f32.to_radians() }
@@ -4835,9 +5097,14 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                     }
                 }
             }
+            let ui_aspect = ui_tex.as_ref().map(|ui| {
+                let udesc = unsafe { ui.GetDesc() };
+                (udesc.Width.max(1) as f32) / (udesc.Height.max(1) as f32)
+            });
             let fixed_tw = FIXED_TW_X1000.load(Ordering::Relaxed) as f32 * 0.001;
             let fscale = fov_scale();
-            let (tw, th) = modes.tangents(vfov, aspect, overlay_open, head_on, fixed_tw, fscale, hfov_clamp_deg(), menu_screen_deg());
+            let (base_tw, base_th) = modes.tangents(vfov, aspect, overlay_open, head_on, fixed_tw, fscale, hfov_clamp_deg(), menu_screen_deg());
+            let (tw, th) = menu_panel_tangents(base_tw, base_th, head_on, in_cutscene(), photo_open, overlay_open, modes.display, ui_aspect);
 
             let [out_l, in_l, top_l, bot_l] = native_eye_tangents(submit_fovs[0]);
             let [in_r, out_r, top_r, bot_r] = native_eye_tangents(submit_fovs[1]);
@@ -4915,65 +5182,216 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
             }
             // Ambient peripheral fill disabled: keep pure 1-layer opaque OpenXR at tight 0.5° FOV
             // for maximum foreground clarity and rock-solid SteamVR/VD ATW.
-            let mut ui_scale=1.0;
-            if ui_tex.is_some() {
-                flags |= F_HAS_UI;
-                if hud_delta != [0.;2] {
-                    flags |= stereo::F_FOLLOW;
-                    ui_scale=f32::from_bits(pack_f16x2(hud_delta[0]/(2.*tw), hud_delta[1]/(2.*th)));
-                }
-            }
+            let (ui_tw, ui_th) = match ui_aspect {
+                Some(ua) => ui_tangents(tw, th, ua),
+                None => (tw, th),
+            };
             if xr.eyes[0].format != windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM_SRGB {
                 flags |= F_OUT_LINEAR;
             }
             let in_veh_now = in_vehicle();
             // Draw only the title camera sample in the same scene coordinates
             // as the image. Preserve the measured position during camera movement.
-            let show = head_on && !overlay_open && !in_veh_now && motion_controls();
+            let show = head_on && !overlay_open && !in_veh_now && motion_controls() && !radial_wheel_open();
             let unarmed_fists = larp_arms() && !third_person_active() && attachment_axis().is_none();
             let sampled = !unarmed_fists && AIM_RETICLE_ACTIVE.load(Ordering::Acquire);
             let attached = larp_arms() && !third_person_active() && cs.active
                 && attachment_axis().is_some();
-            flags |= marker_flags(show,sampled,attached);
+            let marker = marker_flags(show, sampled, attached);
+            flags |= marker;
             if aim_dot() == 0 {
                 // The title's own flat crosshair stays hidden too.
                 flags &= !F_RETICLE;
             }
-            // VR Map / Menu pointer: when the floating menu/map screen is active (`!head_on`),
-            // intersect the right controller's aim ray with the floating screen plane (`z = -2 m`)
-            // to drive `menumouse::vr_pointer` and draw a stereo cursor dot on the screen.
-            let mut map_hit_tangent: Option<(f32, f32)> = None;
-            if !head_on && !overlay_open && cs.active && cs.right_aim_valid && tw > 1e-3 && th > 1e-3 {
-                let a = frame.views[0].pose.position;
-                let b = frame.views[1].pose.position;
-                let mid = [(a.x + b.x) * 0.5, (a.y + b.y) * 0.5, (a.z + b.z) * 0.5];
-                let inv = q_conj(q_norm(atw_render_q));
-                let org = if cs.right_pos_valid && frame.position_valid {
-                    q_rotate(inv, [cs.right_pos.x - mid[0], cs.right_pos.y - mid[1], cs.right_pos.z - mid[2]])
+
+            // 3D OpenXR world-space quad (`LOCAL` space):
+            // 1. Gameplay HUD (`want_hud_quad`): renders GTA VI's UI at full 100% 4K sharpness
+            //    at 2.0 m with smooth Head/Lazy/Room tracking, while ALWAYS keeping isolated
+            //    center aiming reticles camera-locked in `CS_Warp` at `hud_scale()` pinpoint size.
+            // 2. Pause Menu / Main Menu / Pause Map (`want_menu_quad`): composites `src + ui_tex`
+            //    at matching UV onto a gaze-anchored 4K 3D panel at 2.0 m (with 6DoF lean-in and
+            //    clean dark surround behind it). 3D Cutscenes stay on the un-cropped 1.08:1 screen.
+            let want_hud_quad = hud_quad_enabled
+                && !hud_quad_failed
+                && head_on
+                && !overlay_open
+                && frame.orientation_valid
+                && ui_tex.is_some();
+            let want_menu_quad = hud_quad_enabled
+                && !hud_quad_failed
+                && !head_on
+                && (!in_cutscene() || photo_open)
+                && !overlay_open
+                && modes.display == 0
+                && frame.orientation_valid;
+            let mut hud_quad_upload: Option<(ID3D12Resource, DXGI_FORMAT, bool, u32, bool)> = None;
+            let mut hud_quad_new_key: Option<(u64, u32, u32, u32)> = None;
+            let mut hud_quad_ready = false;
+            let mut menu_quad_ready = false;
+            let mut menu_quad_geom: Option<(openxr::XrPosef, f32, f32)> = None;
+            let mut split_reticle = false;
+
+            if want_hud_quad && let Some(ref ui) = ui_tex {
+                menu_anchor = None;
+                // Keep isolated center aiming reticles camera-locked in `CS_Warp` across all
+                // `HUD Follow` modes (Head/Lazy/Room) so head-tracked & gamepad aiming always
+                // align 1:1 with the rendered weapon & world pose (never drifting on the quad).
+                split_reticle = !radial_wheel_open() && (marker & F_HIDE_UI_CENTER) == 0;
+                let mut hq_flags = 0u32;
+                if (marker & F_HIDE_UI_CENTER) != 0 {
+                    hq_flags |= F_HIDE_UI_CENTER;
+                }
+                if split_reticle {
+                    hq_flags |= stereo::F_FOLLOW;
+                }
+                let udesc = unsafe { ui.GetDesc() };
+                let ui_w = (udesc.Width as u32).max(1);
+                let ui_h = udesc.Height.max(1);
+                let key = (copy_val, ui_w, ui_h, hq_flags);
+                if last_hud_quad_key == Some(key) {
+                    hud_quad_ready = true;
                 } else {
-                    [0.2, -0.25, -0.3]
+                    match xr.acquire_hud_quad_image(ui_w, ui_h) {
+                        Ok((q_tex, q_fmt, q_rt)) => {
+                            hud_quad_upload = Some((q_tex, q_fmt, q_rt, hq_flags, false));
+                            hud_quad_new_key = Some(key);
+                            hud_quad_ready = true;
+                        }
+                        Err(e) => {
+                            hud_quad_failed = true;
+                            vr_log(&format!("vr: 3D HUD quad unavailable, falling back to in-shader UI: {e}"));
+                        }
+                    }
+                }
+            } else if want_menu_quad {
+                let mut hq_flags = F_HAS_UI;
+                if is_hdr {
+                    hq_flags |= F_HDR;
+                }
+                if photo_open {
+                    // Preserve native `src` aspect (pillarbox/letterbox inside the 16:9 quad) so
+                    // Photo Studio's live viewfinder matches the saved PNG 1:1 with zero stretch.
+                    hq_flags |= F_FLAT;
+                }
+                let (qw, qh) = match ui_tex.as_ref() {
+                    Some(ui) => {
+                        let udesc = unsafe { ui.GetDesc() };
+                        ((udesc.Width as u32).max(1), udesc.Height.max(1))
+                    }
+                    None => (3840, 2160),
                 };
-                let dir = q_rotate(inv, q_rotate(q_norm(cs.right_aim_quat), [0.0, 0.0, -1.0]));
-                const SCREEN_Z: f32 = -2.0;
-                if dir[2] < -0.05 {
-                    let t = (SCREEN_Z - org[2]) / dir[2];
-                    if t > 0.05 && t < 10.0 {
-                        let tx = (org[0] + t * dir[0]) / (-SCREEN_Z);
-                        let ty = (org[1] + t * dir[1]) / (-SCREEN_Z);
-                        let u = 0.5 + tx / (2.0 * tw);
-                        let v = 0.5 - ty / (2.0 * th);
-                        if (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v) {
-                            *MAP_POINTER_UV.lock().unwrap_or_else(|e| e.into_inner()) =
-                                Some(([u, v], std::time::Instant::now()));
-                            map_hit_tangent = Some((tx, ty));
+                let key = (copy_val, qw, qh, hq_flags);
+                if last_hud_quad_key == Some(key) {
+                    menu_quad_ready = true;
+                } else {
+                    match xr.acquire_hud_quad_image(qw, qh) {
+                        Ok((q_tex, q_fmt, q_rt)) => {
+                            hud_quad_upload = Some((q_tex, q_fmt, q_rt, hq_flags, true));
+                            hud_quad_new_key = Some(key);
+                            menu_quad_ready = true;
+                        }
+                        Err(e) => {
+                            hud_quad_failed = true;
+                            vr_log(&format!("vr: 3D Menu quad unavailable, falling back to cinema screen: {e}"));
+                        }
+                    }
+                }
+            } else {
+                menu_anchor = None;
+            }
+
+            let mut ui_scale = 1.0;
+            if hud_quad_ready {
+                let (quad_pose, quad_w, quad_h, _) = hud_quad_pose_and_size(
+                    head_pos,
+                    hud_panel_yaw,
+                    hud_panel_pitch + HUD_QUAD_PITCH_BIAS_RAD,
+                    hud_scale(),
+                    ui_aspect.unwrap_or(16.0 / 9.0),
+                );
+                xr.set_hud_quad(true, quad_pose, quad_w, quad_h);
+                HUD_QUAD_ACTIVE.store(true, Ordering::Release);
+                if split_reticle {
+                    // `F_FOLLOW` without `F_HAS_UI` tells `CS_Warp` to composite ONLY the
+                    // isolated center aiming reticle at `hud_scale()` pinpoint size, locked
+                    // strictly to camera center `(0, 0)`.
+                    flags |= stereo::F_FOLLOW;
+                    ui_scale = hud_scale().clamp(0.30, 1.00);
+                }
+            } else if menu_quad_ready {
+                let rec_gen = RECENTER_GEN.load(Ordering::Relaxed);
+                let (_, anchor_pos, anchor_yaw, anchor_pitch) = match menu_anchor {
+                    Some(a) if a.0 == rec_gen => a,
+                    _ => {
+                        let a = (rec_gen, head_pos, local_yaw, local_pitch.clamp(-0.55, 0.55));
+                        menu_anchor = Some(a);
+                        a
+                    }
+                };
+                let (quad_pose, quad_w, quad_h) = menu_quad_pose_and_size(
+                    anchor_pos,
+                    anchor_yaw,
+                    (anchor_pitch + HUD_QUAD_PITCH_BIAS_RAD).clamp(-0.65, 0.55),
+                    menu_screen_deg(),
+                    ui_aspect.unwrap_or(16.0 / 9.0),
+                );
+                xr.set_hud_quad(true, quad_pose, quad_w, quad_h);
+                menu_quad_geom = Some((quad_pose, quad_w, quad_h));
+                HUD_QUAD_ACTIVE.store(true, Ordering::Release);
+            } else {
+                xr.set_hud_quad(false, openxr::XrPosef::IDENTITY, 1.0, 1.0);
+                HUD_QUAD_ACTIVE.store(false, Ordering::Release);
+                last_hud_quad_key = None;
+                if ui_tex.is_some() {
+                    flags |= F_HAS_UI;
+                    if hud_delta != [0.; 2] {
+                        flags |= stereo::F_FOLLOW;
+                        ui_scale = f32::from_bits(pack_f16x2(hud_delta[0] / (2. * ui_tw), hud_delta[1] / (2. * ui_th)));
+                    }
+                }
+            }
+            // VR Map / Menu pointer: intersect the right controller's aim ray with either
+            // our 3D Menu/Map quad in `LOCAL` space or the fallback floating screen (`z = -2 m`).
+            let mut map_hit_uv: Option<[f32; 2]> = None;
+            if !head_on && !overlay_open && cs.active && cs.right_aim_valid {
+                if let Some((q_pose, q_w, q_h)) = menu_quad_geom {
+                    let ray_org = if cs.right_pos_valid && frame.position_valid {
+                        [cs.right_pos.x, cs.right_pos.y, cs.right_pos.z]
+                    } else {
+                        let off = q_rotate(q_norm(head_q), [0.2, -0.25, -0.3]);
+                        [head_pos[0] + off[0], head_pos[1] + off[1], head_pos[2] + off[2]]
+                    };
+                    let ray_dir = q_rotate(q_norm(cs.right_aim_quat), [0.0, 0.0, -1.0]);
+                    map_hit_uv = quad_ray_uv(ray_org, ray_dir, q_pose, q_w, q_h);
+                } else if ui_tw > 1e-3 && ui_th > 1e-3 {
+                    let a = frame.views[0].pose.position;
+                    let b = frame.views[1].pose.position;
+                    let mid = [(a.x + b.x) * 0.5, (a.y + b.y) * 0.5, (a.z + b.z) * 0.5];
+                    let inv = q_conj(q_norm(atw_render_q));
+                    let org = if cs.right_pos_valid && frame.position_valid {
+                        q_rotate(inv, [cs.right_pos.x - mid[0], cs.right_pos.y - mid[1], cs.right_pos.z - mid[2]])
+                    } else {
+                        [0.2, -0.25, -0.3]
+                    };
+                    let dir = q_rotate(inv, q_rotate(q_norm(cs.right_aim_quat), [0.0, 0.0, -1.0]));
+                    const SCREEN_Z: f32 = -2.0;
+                    if dir[2] < -0.05 {
+                        let t = (SCREEN_Z - org[2]) / dir[2];
+                        if t > 0.05 && t < 10.0 {
+                            let tx = (org[0] + t * dir[0]) / (-SCREEN_Z);
+                            let ty = (org[1] + t * dir[1]) / (-SCREEN_Z);
+                            let u = 0.5 + tx / (2.0 * ui_tw);
+                            let v = 0.5 - ty / (2.0 * ui_th);
+                            if (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v) {
+                                map_hit_uv = Some([u, v]);
+                            }
                         }
                     }
                 }
             }
-            if map_hit_tangent.is_none() {
-                *MAP_POINTER_UV.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            }
-            let (reticle_tx,reticle_ty) = if flags & F_RETICLE != 0 {
+            *MAP_POINTER_UV.lock().unwrap_or_else(|e| e.into_inner()) =
+                map_hit_uv.map(|uv| (uv, std::time::Instant::now()));
+            let (reticle_tx, reticle_ty) = if flags & F_RETICLE != 0 {
                 (AIM_RETICLE_TX_1E6.load(Ordering::Relaxed) as f32 * 1e-6,
                  AIM_RETICLE_TY_1E6.load(Ordering::Relaxed) as f32 * 1e-6)
             } else { (0.,0.) };
@@ -4990,8 +5408,9 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                 vr_log(&format!("vr: reticle source={} HUD_layer={} offset=({reticle_tx:.3},{reticle_ty:.3})", ["off","camera"][source as usize],ui_tex.is_some()));
             }
 
-            let clamp_tw = tw;
-            let clamp_th = th;
+            let (warp_tw, warp_th) = if menu_quad_ready { (0.0, 0.0) } else { (tw, th) };
+            let clamp_tw = warp_tw;
+            let clamp_th = warp_th;
             // Aiming eye: ease the disparity split toward the chosen eye while ADS in first person
             // (~120 ms), so that eye sees the game's own camera and its sights line up.
             let aim_target = if head_on
@@ -5070,7 +5489,9 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                 last_warp_roll = roll;
                 roll
             };
-            let eff_rot = if head_on && !overlay_open {
+            let eff_rot = if menu_quad_ready {
+                [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+            } else if head_on && !overlay_open {
                 q_to_mat3(q_from_z_roll(eff_roll))
             } else {
                 rot_mat
@@ -5087,8 +5508,8 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                 near_z: depth_snap.as_ref().map_or(0.05, |d| d.near.max(0.001)),
                 k,
                 cap,
-                tw,
-                th,
+                tw: warp_tw,
+                th: warp_th,
                 out_l,
                 in_l,
                 top_l,
@@ -5397,6 +5818,21 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                     if midpoint || (use_osr && !osr_active) { 0 } else { copy_val },
                     depth_seq,
                 )?;
+                if let Some((ref q_tex, q_fmt, q_rt, hq_flags, is_menu)) = hud_quad_upload {
+                    let q_src = is_menu.then_some(left);
+                    stereo.record_hud_quad(
+                        &device,
+                        &list,
+                        q_src,
+                        ui_tex.as_ref(),
+                        q_tex,
+                        q_fmt,
+                        q_rt,
+                        hq_flags,
+                        c.gamma_lift,
+                        c.white_nits,
+                    )?;
+                }
                 if let Some((ref q_tex, q_fmt)) = kerosene_upload
                     && let Err(e) = kerosene.upload_to(&device, &list, q_tex, q_fmt)
                 {
@@ -5406,6 +5842,12 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                 Ok(hit)
             })();
 
+            if hud_quad_upload.is_some() {
+                xr.release_hud_quad_image();
+                if rec.is_ok() {
+                    last_hud_quad_key = hud_quad_new_key;
+                }
+            }
             if kerosene_upload.is_some() {
                 xr.release_quad_image();
             }
@@ -5609,6 +6051,11 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
                 }
                 }
             }
+        } else {
+            xr.set_hud_quad(false, openxr::XrPosef::IDENTITY, 1.0, 1.0);
+            HUD_QUAD_ACTIVE.store(false, Ordering::Release);
+            last_hud_quad_key = None;
+            menu_anchor = None;
         }
 
         let mut render_poses = [frame.views[0].pose, frame.views[1].pose];
@@ -5634,6 +6081,11 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
 
     meter.publish(elapsed_ms(), None);
     HEAD_LIVE.store(false, Ordering::Release);
+    HEAD_ON.store(false, Ordering::Release);
+    HUD_QUAD_ACTIVE.store(false, Ordering::Release);
+    RADIAL_WHEEL_OPEN.store(false, Ordering::Release);
+    MENU_SCREEN_OPEN.store(false, Ordering::Release);
+    PHOTO_MODE_OPEN.store(false, Ordering::Release);
     // A null fence event waits indefinitely. Never turn a display timeout
     // into an unbounded wait, or destroy a still-referenced output batch.
     // After an OSR -> AFW switch in mode 2 neither post processor owns
@@ -5703,6 +6155,90 @@ mod tests {
             assert_eq!(modes.tangents(fov,aspect,false,true,1.2,1.,0,0),(1.2,1.2/aspect));
             assert!((modes.tangents(fov,aspect,true,false,0.,1.,0,0).1-0.70).abs()<1e-6);
         }
+    }
+
+    #[test]
+    fn ui_tangents_preserve_aspect_without_clipping() {
+        let ui = 3840.0 / 2160.0;
+        for (tw, th) in [
+            (1.1763, 1.0913), // 1.08:1 (2880x2672)
+            (1.4551, 1.0913), // 4:3 (2560x1920)
+            (1.9401, 1.0913), // 16:9
+            (2.5464, 1.0913), // 21:9 ultrawide
+        ] {
+            let (utw, uth) = ui_tangents(tw, th, ui);
+            assert!(utw <= tw + 1e-5 && uth <= th + 1e-5, "exceeded scene box: ({utw},{uth}) vs ({tw},{th})");
+            assert!((utw / uth - ui).abs() < 1e-4, "wrong UI aspect: {}", utw / uth);
+        }
+    }
+
+    #[test]
+    fn hud_viewport_scale_skips_menus_and_compensates_gameplay_aspect() {
+        let ui = 3840.0 / 2160.0;
+        // Non-gameplay screens (pause menu, map, title, cutscenes) must never be shrunk by hud_scale.
+        assert_eq!(hud_viewport_scale_for(false, 0.40, 2688.0 / 2496.0), None);
+        // 1.08:1 gameplay at 0.40 -> compensated to ~0.6603 so vertical height equals 0.40 * th.
+        let s_hmd = hud_viewport_scale_for(true, 0.40, 2688.0 / 2496.0).unwrap();
+        assert!((s_hmd - 0.40 * ui / (2688.0 / 2496.0)).abs() < 1e-4);
+        // 4:3 gameplay at 0.40 -> compensated to 0.5333.
+        let s_43 = hud_viewport_scale_for(true, 0.40, 4.0 / 3.0).unwrap();
+        assert!((s_43 - 0.40 * ui / (4.0 / 3.0)).abs() < 1e-4);
+        // High hud_scale clamps smoothly to full width (None = 1.00, zero clipping).
+        assert_eq!(hud_viewport_scale_for(true, 0.70, 2688.0 / 2496.0), None);
+        // 16:9 is unchanged.
+        assert!((hud_viewport_scale_for(true, 0.40, ui).unwrap() - 0.40).abs() < 1e-5);
+    }
+
+    #[test]
+    fn menu_panel_widens_only_non_cutscene_floating_menus() {
+        let ui = Some(3840.0 / 2160.0);
+        let (tw, th) = (0.5606, 0.5206);
+        // Pause menu / title / map: widens to 16:9 at menu_screen_deg height.
+        let (mtw, mth) = menu_panel_tangents(tw, th, false, false, false, false, 0, ui);
+        assert!((mth - th).abs() < 1e-5 && (mtw / mth - 16.0 / 9.0).abs() < 1e-4);
+        // Cutscenes and Photo Studio keep native un-cropped 1.08:1 scene aspect.
+        assert_eq!(menu_panel_tangents(tw, th, false, true, false, false, 0, ui), (tw, th));
+        assert_eq!(menu_panel_tangents(tw, th, false, false, true, false, 0, ui), (tw, th));
+        // Gameplay, F10 overlay, and 3D Screen stay untouched.
+        assert_eq!(menu_panel_tangents(tw, th, true, false, false, false, 0, ui), (tw, th));
+        assert_eq!(menu_panel_tangents(tw, th, false, false, false, true, 0, ui), (tw, th));
+        assert_eq!(menu_panel_tangents(tw, th, false, false, false, false, 2, ui), (tw, th));
+    }
+
+    #[test]
+    fn hud_quad_pose_faces_viewer_and_scales_cleanly() {
+        let head = [0.2, 1.5, -0.3];
+        // Straight ahead at hud_scale=0.40 -> 65 deg HFOV at 2.0 m, 16:9 aspect.
+        let (pose, w, h, tw) = hud_quad_pose_and_size(head, 0.0, 0.0, 0.40, 16.0 / 9.0);
+        assert!((pose.position.x - head[0]).abs() < 1e-5);
+        assert!((pose.position.y - head[1]).abs() < 1e-5);
+        assert!((pose.position.z - (head[2] - HUD_QUAD_DIST_M)).abs() < 1e-5);
+        assert!((w / h - 16.0 / 9.0).abs() < 1e-4);
+        assert!((2.0 * tw.atan().to_degrees() - 65.0).abs() < 1e-3);
+
+        // Turning +90 deg left (+Y yaw) places quad at -X relative to head, facing back at head (+X).
+        let (pose_l, _, _, _) = hud_quad_pose_and_size(head, std::f32::consts::FRAC_PI_2, 0.0, 0.40, 16.0 / 9.0);
+        assert!((pose_l.position.x - (head[0] - HUD_QUAD_DIST_M)).abs() < 1e-4);
+        assert!((pose_l.position.z - head[2]).abs() < 1e-4);
+        let front = q_rotate(pose_l.orientation, [0.0, 0.0, 1.0]);
+        assert!((front[0] - 1.0).abs() < 1e-4 && front[1].abs() < 1e-4 && front[2].abs() < 1e-4);
+
+        // Pitching +30 deg up places quad above eye horizon while staying roll-level.
+        let (pose_u, _, _, _) = hud_quad_pose_and_size(head, 0.0, 30.0_f32.to_radians(), 1.0, 16.0 / 9.0);
+        assert!((pose_u.position.y - (head[1] + HUD_QUAD_DIST_M * 0.5)).abs() < 1e-4);
+        let right = q_rotate(pose_u.orientation, [1.0, 0.0, 0.0]);
+        assert!((right[0] - 1.0).abs() < 1e-4 && right[1].abs() < 1e-4);
+
+        // 3D Menu/Map quad at default menu_screen_deg=55 stays ~65 deg wide (not 85.6 deg)
+        // and intersects a forward controller ray dead-center at UV (0.5, 0.5).
+        let (mpose, mw, mh) = menu_quad_pose_and_size(head, 0.0, 0.0, 55, 16.0 / 9.0);
+        let m_hfov = 2.0 * (mw / (2.0 * HUD_QUAD_DIST_M)).atan().to_degrees();
+        assert!((m_hfov - 64.9).abs() < 0.2, "unexpected menu hfov: {m_hfov}");
+        assert!((mw / mh - 16.0 / 9.0).abs() < 1e-4);
+        let hit = quad_ray_uv(head, [0.0, 0.0, -1.0], mpose, mw, mh).unwrap();
+        assert!((hit[0] - 0.5).abs() < 1e-5 && (hit[1] - 0.5).abs() < 1e-5);
+        // Ray pointing behind the viewer returns None.
+        assert!(quad_ray_uv(head, [0.0, 0.0, 1.0], mpose, mw, mh).is_none());
     }
 
     #[test]
