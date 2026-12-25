@@ -317,6 +317,12 @@ unsafe extern "C" fn propagate_cam_frame_hook(
 
     let in_cutscene = crate::vehicle::is_cinematic_camera_active();
     larp_gpu::vr::set_in_cutscene(in_cutscene);
+    let radial = crate::mouselook::radial_wheel_active();
+    larp_gpu::vr::set_radial_wheel_open(radial);
+    if radial && !in_cutscene {
+        // Safety net in case `look_pull` pauses while a radial wheel is open.
+        larp_gpu::vr::mark_camera_hook_live();
+    }
     if !frame.is_null() && larp_gpu::vr::head_tracking_live() && !in_cutscene {
         let f = unsafe { &mut *frame };
 

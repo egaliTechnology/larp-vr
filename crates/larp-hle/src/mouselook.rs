@@ -343,7 +343,10 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
         }
         return;
     }
-    if vr_active && !radial {
+    if vr_active {
+        // Keep full 3D stereo VR active while the radial weapon/equipment/radio wheel is open
+        // instead of timing out into the distant 2D floating panel after 1.5 s.
+        larp_gpu::vr::set_radial_wheel_open(radial);
         larp_gpu::vr::mark_camera_hook_live();
     }
     let (vr_dh, vr_dp) = if !vr_active {

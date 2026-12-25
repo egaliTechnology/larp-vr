@@ -225,6 +225,8 @@ static THIRD_PERSON_ACTIVE: AtomicBool = AtomicBool::new(false);
 static THIRD_PERSON_AIMING: AtomicBool = AtomicBool::new(false);
 static IN_VEHICLE: AtomicBool = AtomicBool::new(false);
 static IN_CUTSCENE: AtomicBool = AtomicBool::new(false);
+/// True while GTA VI's radial weapon/equipment/radio wheel (`HUD_QUICK_SELECT`) is open.
+static RADIAL_WHEEL_OPEN: AtomicBool = AtomicBool::new(false);
 
 pub fn set_third_person_active(on: bool) {
     THIRD_PERSON_ACTIVE.store(on, Ordering::Relaxed);
@@ -243,6 +245,12 @@ pub fn set_in_cutscene(on: bool) {
 }
 pub fn in_cutscene() -> bool {
     IN_CUTSCENE.load(Ordering::Relaxed)
+}
+pub fn set_radial_wheel_open(on: bool) {
+    RADIAL_WHEEL_OPEN.store(on, Ordering::Relaxed);
+}
+pub fn radial_wheel_open() -> bool {
+    RADIAL_WHEEL_OPEN.load(Ordering::Relaxed)
 }
 pub fn set_gamepad_aiming(aiming: bool) {
     GAMEPAD_AIMING.store(aiming, Ordering::Relaxed);
@@ -3420,6 +3428,7 @@ fn submit_frame_inner(
 // ---------------------------------------------------------------------------
 
 fn release_vr_input() {
+    RADIAL_WHEEL_OPEN.store(false, Ordering::Release);
     *VR_CONTROLLER.lock().unwrap_or_else(|e| e.into_inner()) = VrControllerState::default();
     set_kerosene_menu_open(false);
     HEAD_ON.store(false, Ordering::Release);
@@ -4986,7 +4995,7 @@ fn vr_worker_thread(device: ID3D12Device, mailbox: Arc<VrMailbox>, src_max_dim: 
             let in_veh_now = in_vehicle();
             // Draw only the title camera sample in the same scene coordinates
             // as the image. Preserve the measured position during camera movement.
-            let show = head_on && !overlay_open && !in_veh_now && motion_controls();
+            let show = head_on && !overlay_open && !in_veh_now && motion_controls() && !radial_wheel_open();
             let unarmed_fists = larp_arms() && !third_person_active() && attachment_axis().is_none();
             let sampled = !unarmed_fists && AIM_RETICLE_ACTIVE.load(Ordering::Acquire);
             let attached = larp_arms() && !third_person_active() && cs.active
